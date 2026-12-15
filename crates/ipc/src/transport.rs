@@ -51,14 +51,14 @@ impl IpcEndpoint {
     }
 }
 
-pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
 ) -> Result<(), TransportError> {
-    let first: IpcRequest = read_frame(&mut stream).await?;
+    let first: IpcRequest = read_frame(stream).await?;
     match first {
         IpcRequest::Handshake { protocol_version } if protocol_version == PROTOCOL_VERSION => {
             write_frame(
-                &mut stream,
+                stream,
                 &IpcResponse::HandshakeOk {
                     protocol_version: PROTOCOL_VERSION,
                 },
@@ -67,7 +67,7 @@ pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
         IpcRequest::Handshake { protocol_version } => {
             write_frame(
-                &mut stream,
+                &mut *stream,
                 &IpcResponse::HandshakeRejected {
                     expected_version: PROTOCOL_VERSION,
                     actual_version: protocol_version,
@@ -86,7 +86,13 @@ pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
             });
         }
     }
+    Ok(())
+}
 
+pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+) -> Result<(), TransportError> {
+    handshake(&mut stream).await?;
     while let Ok(req) = read_frame::<_, IpcRequest>(&mut stream).await {
         let resp = match req {
             IpcRequest::Ping => IpcResponse::Pong,
@@ -106,10 +112,75 @@ pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
             IpcRequest::Handshake { .. } => IpcResponse::HandshakeOk {
                 protocol_version: PROTOCOL_VERSION,
             },
+            IpcRequest::AddDownload { .. }
+            | IpcRequest::ListDownloads
+            | IpcRequest::PauseDownload { .. }
+            | IpcRequest::ResumeDownload { .. }
+            | IpcRequest::RemoveDownload { .. }
+            | IpcRequest::Shutdown => IpcResponse::ServiceError {
+                reason: "service commands not supported by probe daemon".to_owned(),
+            },
         };
         write_frame(&mut stream, &resp).await?;
     }
     Ok(())
+}
+
+pub type ServiceHandler = std::sync::Arc<
+    dyn Fn(IpcRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub async fn handle_service_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    handler: ServiceHandler,
+) -> Result<(), TransportError> {
+    handshake(&mut stream).await?;
+    while let Ok(req) = read_frame::<_, IpcRequest>(&mut stream).await {
+        let resp = handler(req).await;
+        write_frame(&mut stream, &resp).await?;
+    }
+    Ok(())
+}
+
+/// Serves `handler` on `endpoint` forever (until accept fails or the future is dropped).
+pub async fn serve_ipc_endpoint(
+    endpoint: &IpcEndpoint,
+    handler: ServiceHandler,
+) -> Result<(), TransportError> {
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let IpcEndpoint::NamedPipe(name) = endpoint;
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(name)?;
+        loop {
+            server.connect().await?;
+            let next = ServerOptions::new().create(name)?;
+            let conn = std::mem::replace(&mut server, next);
+            let handler = std::sync::Arc::clone(&handler);
+            tokio::spawn(async move {
+                let _ = handle_service_stream(conn, handler).await;
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let IpcEndpoint::UnixSocket(path) = endpoint;
+        let _ = std::fs::remove_file(path);
+        let listener = tokio::net::UnixListener::bind(path)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        loop {
+            let (conn, _) = listener.accept().await?;
+            let handler = std::sync::Arc::clone(&handler);
+            tokio::spawn(async move {
+                let _ = handle_service_stream(conn, handler).await;
+            });
+        }
+    }
 }
 
 pub async fn client_roundtrip(

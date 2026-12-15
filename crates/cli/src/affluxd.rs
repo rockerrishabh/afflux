@@ -1,12 +1,22 @@
-use afflux_cli::{CliError, DownloadOptions, open_store_exclusive, reconcile, resume_download};
+use afflux_cli::{
+    CliError, DownloadOptions, daemon_endpoint, data_dir, download_dir, open_store_exclusive,
+    reconcile, resume_download,
+};
 use afflux_domain::JobState;
+use afflux_ipc::{DataDirLock, IpcRequest, IpcResponse, ServiceHandler, serve_ipc_endpoint};
+use afflux_service::{AddSpec, ServiceHandle};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Headless standalone entry point (Phase 1): reconciles the store on startup,
-/// then resumes every incomplete job sequentially and exits. The long-lived
-/// IPC daemon loop arrives with the service actor in a later slice.
+/// `affluxd` — Afflux headless daemon.
+///
+/// Default mode: long-lived service daemon. Holds the exclusive data-dir lock,
+/// reconciles the store, auto-resumes incomplete downloads, and serves the
+/// local IPC endpoint (`afflux` CLI and future UI clients connect here).
+/// `--once`: legacy standalone mode — reconcile, resume every incomplete job
+/// sequentially in-process, then exit.
 #[tokio::main]
 async fn main() {
     std::process::exit(match run().await {
@@ -19,6 +29,14 @@ async fn main() {
 }
 
 async fn run() -> Result<i32, CliError> {
+    if std::env::args().any(|a| a == "--once") {
+        run_once().await
+    } else {
+        run_daemon().await
+    }
+}
+
+async fn run_once() -> Result<i32, CliError> {
     let (mut store, _data_dir, _lock) = open_store_exclusive()?;
     let report = reconcile(&mut store)?;
     println!(
@@ -77,4 +95,106 @@ async fn run() -> Result<i32, CliError> {
         }
     }
     Ok(if failures > 0 { 1 } else { 0 })
+}
+
+fn service_handler(handle: ServiceHandle) -> ServiceHandler {
+    Arc::new(move |req| {
+        let handle = handle.clone();
+        Box::pin(async move {
+            match req {
+                IpcRequest::Ping => IpcResponse::Pong,
+                IpcRequest::Handshake { .. } => IpcResponse::HandshakeOk {
+                    protocol_version: afflux_ipc::PROTOCOL_VERSION,
+                },
+                IpcRequest::AddDownload {
+                    url,
+                    dir,
+                    name,
+                    segments,
+                } => match handle
+                    .add(AddSpec {
+                        url,
+                        dir: dir.map(PathBuf::from),
+                        name,
+                        segments,
+                    })
+                    .await
+                {
+                    Ok(job) => IpcResponse::ServiceJob { job },
+                    Err(reason) => IpcResponse::ServiceError { reason },
+                },
+                IpcRequest::ListDownloads => match handle.list().await {
+                    Ok(jobs) => IpcResponse::ServiceJobList { jobs },
+                    Err(reason) => IpcResponse::ServiceError { reason },
+                },
+                IpcRequest::PauseDownload { id } => match handle.pause(id).await {
+                    Ok(job) => IpcResponse::ServiceJob { job },
+                    Err(reason) => IpcResponse::ServiceError { reason },
+                },
+                IpcRequest::ResumeDownload { id } => match handle.resume(id).await {
+                    Ok(job) => IpcResponse::ServiceJob { job },
+                    Err(reason) => IpcResponse::ServiceError { reason },
+                },
+                IpcRequest::RemoveDownload { id } => match handle.remove(id).await {
+                    Ok(job) => IpcResponse::ServiceJob { job },
+                    Err(reason) => IpcResponse::ServiceError { reason },
+                },
+                IpcRequest::Shutdown => {
+                    handle.shutdown().await;
+                    IpcResponse::ShutdownOk
+                }
+                IpcRequest::SubmitCapture {
+                    handoff_id, url, ..
+                } => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        IpcResponse::CaptureAccepted { handoff_id }
+                    } else {
+                        IpcResponse::CaptureRejected {
+                            handoff_id,
+                            reason: "unsupported URL scheme".to_owned(),
+                        }
+                    }
+                }
+                IpcRequest::AbortProvisional { handoff_id } => IpcResponse::Aborted { handoff_id },
+            }
+        })
+    })
+}
+
+async fn run_daemon() -> Result<i32, CliError> {
+    let dir = data_dir();
+    std::fs::create_dir_all(dir.join("staging"))?;
+    let lock = DataDirLock::try_acquire(&dir)?;
+    let pid_path = dir.join("affluxd.pid");
+    std::fs::write(&pid_path, std::process::id().to_string())?;
+
+    let handle = ServiceHandle::start(dir.clone(), download_dir(), lock)
+        .await
+        .map_err(|e| CliError::Message(e.to_string()))?;
+    let endpoint = daemon_endpoint(&dir);
+    let mut shutdown_watch = handle.shutdown_watch();
+    let serve = serve_ipc_endpoint(&endpoint, service_handler(handle.clone()));
+
+    println!("affluxd: serving (pid {})", std::process::id());
+    tokio::select! {
+        result = serve => {
+            if let Err(err) = result {
+                let _ = std::fs::remove_file(&pid_path);
+                return Err(CliError::Message(format!("serve failed: {err}")));
+            }
+        }
+        ctrl = tokio::signal::ctrl_c() => {
+            if ctrl.is_ok() {
+                handle.shutdown().await;
+            }
+        }
+        changed = shutdown_watch.changed() => {
+            let _ = changed;
+            // Grace period so the ShutdownOk response can flush to the client
+            // before this process exits.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let _ = std::fs::remove_file(&pid_path);
+    Ok(0)
 }

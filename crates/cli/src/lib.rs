@@ -1,10 +1,11 @@
 pub use afflux_core::{DownloadOptions, DownloadOutcome};
 use afflux_core::{
-    EngineError, SegmentedDownloadRequest, build_http1_client, finalize_intent, probe,
-    resolve_authorized_destination, resume_segmented, sanitize_filename,
+    EngineError, SegmentedDownloadRequest, build_http1_client, probe, resolve_unique_destination,
+    resume_segmented, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, LockError};
+pub use afflux_service::{ReconcileReport, reconcile};
 use afflux_store::{JobSummary, Store, StoreError};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Lock(#[from] LockError),
+    #[error("service error: {0}")]
+    Service(#[from] afflux_service::ServiceError),
     #[error("{0}")]
     Message(String),
 }
@@ -84,6 +87,18 @@ pub fn download_dir() -> PathBuf {
 }
 
 /// Opens the store without taking the single-owner lock (read-only commands such as `list`).
+/// IPC endpoint for the daemon serving `dir`. The instance tag embeds a hash of
+/// the absolute data-dir path so distinct data dirs (and parallel tests) never
+/// collide on the OS pipe/socket name.
+#[must_use]
+pub fn daemon_endpoint(dir: &Path) -> afflux_ipc::IpcEndpoint {
+    use std::hash::{Hash, Hasher};
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    absolute.hash(&mut hasher);
+    afflux_ipc::IpcEndpoint::for_data_dir(dir, &format!("daemon-{:x}", hasher.finish()))
+}
+
 pub fn open_store() -> Result<(Store, PathBuf), CliError> {
     let dir = data_dir();
     std::fs::create_dir_all(dir.join("staging"))?;
@@ -99,38 +114,6 @@ pub fn open_store_exclusive() -> Result<(Store, PathBuf, DataDirLock), CliError>
     let lock = DataDirLock::try_acquire(&dir)?;
     let store = Store::open(&dir.join("afflux.db"))?;
     Ok((store, dir, lock))
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReconcileReport {
-    pub finalized: usize,
-    pub stale_paused: usize,
-}
-
-/// Startup recovery: finish pending finalization intents and mark jobs left in
-/// `Downloading` by a dead process as `Paused` (standalone mode has no live daemon).
-/// A failing intent is quarantined (warned, left `Finalizing` for a later retry)
-/// so one poisoned intent cannot brick every other command.
-pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, CliError> {
-    let mut report = ReconcileReport::default();
-    for intent in store.pending_finalization_intents()? {
-        match finalize_intent(store, &intent) {
-            Ok(()) => report.finalized += 1,
-            Err(err) => {
-                eprintln!(
-                    "warning: finalization intent for job {} quarantined: {err}",
-                    intent.download_id.0
-                );
-            }
-        }
-    }
-    for summary in store.list_jobs()? {
-        if summary.state == JobState::Downloading {
-            store.set_job_state(summary.download_id, summary.generation, JobState::Paused)?;
-            report.stale_paused += 1;
-        }
-    }
-    Ok(report)
 }
 
 #[must_use]
@@ -189,36 +172,6 @@ pub fn job_view(store: &Store, download_id: DownloadId) -> Result<JobView, CliEr
         .ok_or_else(|| CliError::Message(format!("job {download_id:?} not found")))
 }
 
-/// Resolves a sanitized filename inside `dir`, renaming (`name (1).ext`) on collision.
-pub fn resolve_unique_destination(dir: &Path, filename: &str) -> Result<PathBuf, CliError> {
-    std::fs::create_dir_all(dir)?;
-    let candidate = resolve_authorized_destination(dir, filename)
-        .map_err(|e| CliError::Message(e.to_string()))?;
-    if !candidate.exists() {
-        return Ok(candidate);
-    }
-    let stem = candidate
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
-    let ext = candidate
-        .extension()
-        .map(|s| s.to_string_lossy().into_owned());
-    for n in 1..10000u32 {
-        let name = match &ext {
-            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{stem} ({n})"),
-        };
-        let next = dir.join(&name);
-        if !next.exists() {
-            return Ok(next);
-        }
-    }
-    Err(CliError::Message(
-        "no available destination filename".to_owned(),
-    ))
-}
-
 fn install_progress(opts: &mut DownloadOptions, download_id: DownloadId) {
     if opts.on_progress.is_some() {
         return;
@@ -254,7 +207,8 @@ pub async fn add_download(
     let filename =
         sanitize_filename(&raw_name).unwrap_or_else(|_| format!("afflux-{}.bin", download_id.0));
     let dir = req.dir.clone().unwrap_or_else(download_dir);
-    let destination_path = resolve_unique_destination(&dir, &filename)?;
+    let destination_path = resolve_unique_destination(&dir, &filename)
+        .map_err(|e| CliError::Message(e.to_string()))?;
     let staging_path = data_dir
         .join("staging")
         .join(format!("{}.part", download_id.0));

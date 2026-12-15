@@ -74,6 +74,34 @@ pub fn resolve_authorized_destination(
     Ok(candidate)
 }
 
+/// Resolves `filename` inside `dir`, renaming (`name (1).ext`) on collision.
+/// Never returns a path that escapes `dir` (see `resolve_authorized_destination`).
+pub fn resolve_unique_destination(dir: &Path, filename: &str) -> Result<PathBuf, PathSafetyError> {
+    std::fs::create_dir_all(dir).map_err(|_| PathSafetyError::InvalidFilename)?;
+    let candidate = resolve_authorized_destination(dir, filename)?;
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    let stem = candidate
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    let ext = candidate
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned());
+    for n in 1..10000u32 {
+        let name = match &ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next = dir.join(&name);
+        if !next.exists() {
+            return Ok(next);
+        }
+    }
+    Err(PathSafetyError::InvalidFilename)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

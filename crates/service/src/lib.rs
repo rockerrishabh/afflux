@@ -1,0 +1,600 @@
+use afflux_core::{
+    DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest, build_http1_client,
+    download_segmented, finalize_intent, probe, resolve_unique_destination, resume_segmented,
+    sanitize_filename,
+};
+use afflux_domain::{DownloadId, Generation, JobState};
+use afflux_ipc::{DataDirLock, IpcJobView};
+use afflux_store::{JobSummary, Store, StoreError};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub const MAX_ACTIVE_DOWNLOADS: usize = 3;
+pub const DEFAULT_SEGMENTS: u32 = 8;
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
+    #[error("http error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+type Reply<T> = oneshot::Sender<Result<T, String>>;
+
+#[derive(Debug, Clone)]
+pub struct AddSpec {
+    pub url: String,
+    pub dir: Option<PathBuf>,
+    pub name: Option<String>,
+    pub segments: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub finalized: usize,
+    pub stale_paused: usize,
+}
+
+/// Startup recovery: finish pending finalization intents (quarantining failures
+/// so one poisoned intent cannot brick every other command) and mark jobs left
+/// in `Downloading` by a dead process as `Paused`.
+pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, ServiceError> {
+    let mut report = ReconcileReport::default();
+    for intent in store.pending_finalization_intents()? {
+        match finalize_intent(store, &intent) {
+            Ok(()) => report.finalized += 1,
+            Err(err) => {
+                eprintln!(
+                    "warning: finalization intent for job {} quarantined: {err}",
+                    intent.download_id.0
+                );
+            }
+        }
+    }
+    for summary in store.list_jobs()? {
+        if summary.state == JobState::Downloading {
+            store.set_job_state(summary.download_id, summary.generation, JobState::Paused)?;
+            report.stale_paused += 1;
+        }
+    }
+    Ok(report)
+}
+
+#[must_use]
+pub fn view_from_summary(s: &JobSummary) -> IpcJobView {
+    IpcJobView {
+        id: s.download_id.0,
+        state: format!("{:?}", s.state),
+        generation: s.generation.0,
+        url: s.url.clone(),
+        total_len: s.total_len,
+        bytes_committed: s.bytes_committed,
+        staging_path: s.staging_path.clone(),
+        destination_path: s.destination_path.clone(),
+    }
+}
+
+enum Command {
+    Add {
+        req: AddSpec,
+        reply: Reply<IpcJobView>,
+    },
+    List {
+        reply: oneshot::Sender<Result<Vec<IpcJobView>, String>>,
+    },
+    Pause {
+        id: u64,
+        reply: Reply<IpcJobView>,
+    },
+    Resume {
+        id: u64,
+        reply: Reply<IpcJobView>,
+    },
+    Remove {
+        id: u64,
+        reply: Reply<IpcJobView>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+    Finished {
+        id: u64,
+        outcome: Result<DownloadOutcome, String>,
+    },
+}
+
+struct Running {
+    cancel: Arc<AtomicBool>,
+    waiters: Vec<Reply<IpcJobView>>,
+}
+
+enum PendingWork {
+    Fresh {
+        id: u64,
+        url: String,
+        staging_path: PathBuf,
+        destination_path: PathBuf,
+        segments: u32,
+        waiters: Vec<Reply<IpcJobView>>,
+    },
+    Resume {
+        id: u64,
+        waiters: Vec<Reply<IpcJobView>>,
+    },
+}
+
+impl PendingWork {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Fresh { id, .. } | Self::Resume { id, .. } => *id,
+        }
+    }
+    fn waiters_mut(&mut self) -> &mut Vec<Reply<IpcJobView>> {
+        match self {
+            Self::Fresh { waiters, .. } | Self::Resume { waiters, .. } => waiters,
+        }
+    }
+    fn take_waiters(self) -> Vec<Reply<IpcJobView>> {
+        match self {
+            Self::Fresh { waiters, .. } | Self::Resume { waiters, .. } => waiters,
+        }
+    }
+}
+
+struct Actor {
+    store: Store,
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    default_download_dir: PathBuf,
+    tx: mpsc::Sender<Command>,
+    shutdown_tx: watch::Sender<bool>,
+    running: HashMap<u64, Running>,
+    pending: VecDeque<PendingWork>,
+    remove_on_finish: HashSet<u64>,
+}
+
+impl Actor {
+    fn view(&self, id: u64) -> Result<IpcJobView, String> {
+        self.store
+            .list_jobs()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .find(|s| s.download_id.0 == id)
+            .map(view_from_summary)
+            .ok_or_else(|| format!("job {id} not found"))
+    }
+
+    fn resolve_waiters(waiters: Vec<Reply<IpcJobView>>, result: Result<IpcJobView, String>) {
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+    }
+
+    fn spawn_fresh(
+        &mut self,
+        id: u64,
+        url: String,
+        staging_path: PathBuf,
+        destination_path: PathBuf,
+        segments: u32,
+        waiters: Vec<Reply<IpcJobView>>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running.insert(
+            id,
+            Running {
+                cancel: Arc::clone(&cancel),
+                waiters,
+            },
+        );
+        let tx = self.tx.clone();
+        let db_path = self.db_path.clone();
+        tokio::spawn(async move {
+            let result: Result<DownloadOutcome, ServiceError> = async {
+                let mut store = Store::open(&db_path)?;
+                let client = build_http1_client()?;
+                let opts = DownloadOptions {
+                    segments_count: segments.max(1),
+                    checkpoint_interval: Duration::from_millis(250),
+                    cancel,
+                    ..DownloadOptions::default()
+                };
+                Ok(download_segmented(
+                    &client,
+                    &mut store,
+                    &SegmentedDownloadRequest {
+                        download_id: DownloadId(id),
+                        generation: Generation(1),
+                        url: &url,
+                        staging_path: &staging_path,
+                        destination_path: &destination_path,
+                        segments_count: segments,
+                        per_origin_limit: 8,
+                    },
+                    &opts,
+                )
+                .await?)
+            }
+            .await;
+            let outcome = result.map_err(|e: ServiceError| e.to_string());
+            let _ = tx.send(Command::Finished { id, outcome }).await;
+        });
+    }
+
+    fn spawn_resume(&mut self, id: u64, waiters: Vec<Reply<IpcJobView>>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running.insert(
+            id,
+            Running {
+                cancel: Arc::clone(&cancel),
+                waiters,
+            },
+        );
+        let tx = self.tx.clone();
+        let db_path = self.db_path.clone();
+        tokio::spawn(async move {
+            let result: Result<DownloadOutcome, ServiceError> = async {
+                let mut store = Store::open(&db_path)?;
+                let client = build_http1_client()?;
+                let opts = DownloadOptions {
+                    checkpoint_interval: Duration::from_millis(250),
+                    cancel,
+                    ..DownloadOptions::default()
+                };
+                Ok(resume_segmented(&client, &mut store, DownloadId(id), &opts).await?)
+            }
+            .await;
+            let outcome = result.map_err(|e: ServiceError| e.to_string());
+            let _ = tx.send(Command::Finished { id, outcome }).await;
+        });
+    }
+
+    fn try_start_pending(&mut self) {
+        while self.running.len() < MAX_ACTIVE_DOWNLOADS {
+            let Some(work) = self.pending.pop_front() else {
+                break;
+            };
+            match work {
+                PendingWork::Fresh {
+                    id,
+                    url,
+                    staging_path,
+                    destination_path,
+                    segments,
+                    waiters,
+                } => self.spawn_fresh(id, url, staging_path, destination_path, segments, waiters),
+                PendingWork::Resume { id, waiters } => {
+                    // Skip if the job vanished or completed while queued.
+                    match self.view(id) {
+                        Ok(view) if view.state == "Complete" => {
+                            Self::resolve_waiters(waiters, Ok(view));
+                        }
+                        Ok(_) => self.spawn_resume(id, waiters),
+                        Err(e) => Self::resolve_waiters(waiters, Err(e)),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn prepare_fresh(&mut self, req: &AddSpec) -> Result<PendingWork, String> {
+        let download_id = self
+            .store
+            .allocate_download_id()
+            .map_err(|e| e.to_string())?;
+        let client = build_http1_client().map_err(|e| e.to_string())?;
+        let probed = probe(&client, &req.url).await.map_err(|e| e.to_string())?;
+        let raw_name = req
+            .name
+            .clone()
+            .or_else(|| probed.filename_hint.clone())
+            .unwrap_or_else(|| format!("afflux-{}.bin", download_id.0));
+        let filename = sanitize_filename(&raw_name)
+            .unwrap_or_else(|_| format!("afflux-{}.bin", download_id.0));
+        let dir = req
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.default_download_dir.clone());
+        let destination_path =
+            resolve_unique_destination(&dir, &filename).map_err(|e| e.to_string())?;
+        let staging_path = self
+            .data_dir
+            .join("staging")
+            .join(format!("{}.part", download_id.0));
+        if let Some(parent) = staging_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        Ok(PendingWork::Fresh {
+            id: download_id.0,
+            url: req.url.clone(),
+            staging_path,
+            destination_path,
+            segments: req.segments.max(1),
+            waiters: vec![],
+        })
+    }
+
+    fn handle_finished(&mut self, id: u64, outcome: Result<DownloadOutcome, String>) {
+        let Some(running) = self.running.remove(&id) else {
+            return;
+        };
+        if self.remove_on_finish.remove(&id) {
+            if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
+                let _ = std::fs::remove_file(&stored.staging_path);
+            }
+            let _ = self.store.delete_job(DownloadId(id));
+            Self::resolve_waiters(running.waiters, Err("download removed".to_owned()));
+        } else {
+            let result = match outcome {
+                Ok(_) => self.view(id),
+                Err(e) => Err(e),
+            };
+            Self::resolve_waiters(running.waiters, result);
+        }
+        self.try_start_pending();
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Command>) {
+        // Auto-resume incomplete jobs left by a previous process.
+        if let Ok(jobs) = self.store.list_jobs() {
+            for job in jobs {
+                if matches!(
+                    job.state,
+                    JobState::Paused
+                        | JobState::Failed
+                        | JobState::Queued
+                        | JobState::Probing
+                        | JobState::RetryScheduled
+                ) {
+                    self.pending.push_back(PendingWork::Resume {
+                        id: job.download_id.0,
+                        waiters: vec![],
+                    });
+                }
+            }
+        }
+        self.try_start_pending();
+
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Command::Add { req, reply } => {
+                    // Prepare first so the reply waiter is registered on the work item.
+                    match self.prepare_fresh(&req).await {
+                        Ok(mut work) => {
+                            work.waiters_mut().push(reply);
+                            self.pending.push_back(work);
+                            self.try_start_pending();
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
+                Command::List { reply } => {
+                    let _ = reply.send(
+                        self.store
+                            .list_jobs()
+                            .map(|jobs| jobs.iter().map(view_from_summary).collect())
+                            .map_err(|e| e.to_string()),
+                    );
+                }
+                Command::Pause { id, reply } => {
+                    if let Some(running) = self.running.get(&id) {
+                        running.cancel.store(true, Ordering::Relaxed);
+                        let _ = reply.send(self.view(id));
+                    } else if let Some(pos) = self.pending.iter().position(|w| w.id() == id) {
+                        let work = self.pending.remove(pos).expect("position checked");
+                        let waiters = work.take_waiters();
+                        let result = (|| {
+                            let stored = self
+                                .store
+                                .load_job(DownloadId(id))
+                                .map_err(|e| e.to_string())?
+                                .ok_or_else(|| format!("job {id} not found"))?;
+                            if stored.state == JobState::Complete {
+                                return Err("job already complete".to_owned());
+                            }
+                            self.store
+                                .set_job_state(DownloadId(id), stored.generation, JobState::Paused)
+                                .map_err(|e| e.to_string())?;
+                            self.view(id)
+                        })();
+                        Self::resolve_waiters(waiters, result.clone());
+                        let _ = reply.send(result);
+                    } else {
+                        let result = (|| {
+                            let stored = self
+                                .store
+                                .load_job(DownloadId(id))
+                                .map_err(|e| e.to_string())?
+                                .ok_or_else(|| format!("job {id} not found"))?;
+                            if stored.state == JobState::Complete {
+                                return Err("job already complete".to_owned());
+                            }
+                            self.store
+                                .set_job_state(DownloadId(id), stored.generation, JobState::Paused)
+                                .map_err(|e| e.to_string())?;
+                            self.view(id)
+                        })();
+                        let _ = reply.send(result);
+                    }
+                }
+                Command::Resume { id, reply } => {
+                    if let Some(running) = self.running.get_mut(&id) {
+                        running.waiters.push(reply);
+                    } else if let Some(work) = self.pending.iter_mut().find(|w| w.id() == id) {
+                        work.waiters_mut().push(reply);
+                    } else {
+                        match self.view(id) {
+                            Ok(view) if view.state == "Complete" => {
+                                let _ = reply.send(Ok(view));
+                            }
+                            Ok(_) => {
+                                self.pending.push_back(PendingWork::Resume {
+                                    id,
+                                    waiters: vec![reply],
+                                });
+                                self.try_start_pending();
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
+                }
+                Command::Remove { id, reply } => {
+                    if let Some(running) = self.running.get(&id) {
+                        running.cancel.store(true, Ordering::Relaxed);
+                        self.remove_on_finish.insert(id);
+                        let _ = reply.send(self.view(id));
+                    } else if let Some(pos) = self.pending.iter().position(|w| w.id() == id) {
+                        let work = self.pending.remove(pos).expect("position checked");
+                        Self::resolve_waiters(
+                            work.take_waiters(),
+                            Err("download removed".to_owned()),
+                        );
+                        let view = self.view(id);
+                        if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
+                            let _ = std::fs::remove_file(&stored.staging_path);
+                        }
+                        let _ = self.store.delete_job(DownloadId(id));
+                        let _ = reply.send(view);
+                    } else {
+                        let view = self.view(id);
+                        if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
+                            let _ = std::fs::remove_file(&stored.staging_path);
+                        }
+                        let _ = self.store.delete_job(DownloadId(id));
+                        let _ = reply.send(view);
+                    }
+                }
+                Command::Shutdown { reply } => {
+                    for running in self.running.values() {
+                        running.cancel.store(true, Ordering::Relaxed);
+                    }
+                    let mut waiters: Vec<Reply<IpcJobView>> = Vec::new();
+                    for (_, running) in self.running.drain() {
+                        waiters.extend(running.waiters);
+                    }
+                    while let Some(work) = self.pending.pop_front() {
+                        waiters.extend(work.take_waiters());
+                    }
+                    Self::resolve_waiters(waiters, Err("service shutting down".to_owned()));
+                    // Reply BEFORE signaling watchers so the ShutdownOk frame
+                    // can reach the client before the daemon main loop exits.
+                    let _ = reply.send(());
+                    let _ = self.shutdown_tx.send(true);
+                    break;
+                }
+                Command::Finished { id, outcome } => {
+                    self.handle_finished(id, outcome);
+                }
+            }
+        }
+    }
+}
+
+/// Cloneable handle to the service actor. Owns the command channel only;
+/// the `DataDirLock` passed to `start` is held by the actor for its lifetime.
+#[derive(Clone)]
+pub struct ServiceHandle {
+    tx: mpsc::Sender<Command>,
+    shutdown_watch: watch::Receiver<bool>,
+}
+
+impl ServiceHandle {
+    /// Starts the actor: reconciles the store, then auto-resumes incomplete jobs
+    /// (up to `MAX_ACTIVE_DOWNLOADS` concurrently).
+    pub async fn start(
+        data_dir: PathBuf,
+        default_download_dir: PathBuf,
+        lock: DataDirLock,
+    ) -> Result<Self, ServiceError> {
+        std::fs::create_dir_all(data_dir.join("staging"))?;
+        let db_path = data_dir.join("afflux.db");
+        let mut store = Store::open(&db_path)?;
+        reconcile(&mut store)?;
+        let (tx, rx) = mpsc::channel::<Command>(64);
+        let (shutdown_tx, shutdown_watch) = watch::channel(false);
+        let actor = Actor {
+            store,
+            data_dir,
+            db_path,
+            default_download_dir,
+            tx: tx.clone(),
+            shutdown_tx,
+            running: HashMap::new(),
+            pending: VecDeque::new(),
+            remove_on_finish: HashSet::new(),
+        };
+        // Keep the lock alive for exactly the actor's lifetime.
+        tokio::spawn(async move {
+            let _lock = lock;
+            actor.run(rx).await;
+        });
+        Ok(Self { tx, shutdown_watch })
+    }
+
+    #[must_use]
+    pub fn shutdown_watch(&self) -> watch::Receiver<bool> {
+        self.shutdown_watch.clone()
+    }
+
+    async fn call<T>(
+        &self,
+        cmd: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Command,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(cmd(reply_tx))
+            .await
+            .map_err(|_| "service actor stopped".to_owned())?;
+        reply_rx
+            .await
+            .map_err(|_| "service actor dropped reply".to_owned())?
+    }
+
+    pub async fn add(&self, req: AddSpec) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Add { req, reply }).await
+    }
+
+    pub async fn list(&self) -> Result<Vec<IpcJobView>, String> {
+        self.call(|reply| Command::List { reply }).await
+    }
+
+    pub async fn pause(&self, id: u64) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Pause { id, reply }).await
+    }
+
+    pub async fn resume(&self, id: u64) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Resume { id, reply }).await
+    }
+
+    pub async fn remove(&self, id: u64) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Remove { id, reply }).await
+    }
+
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Command::Shutdown { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+}

@@ -11,6 +11,7 @@ members = [
     "crates/updater",
     "crates/android-ffi",
     "crates/cli",
+    "crates/service",
 ]
 
 [workspace.package]

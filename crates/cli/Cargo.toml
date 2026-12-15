@@ -21,6 +21,7 @@ path = "src/affluxd.rs"
 [dependencies]
 afflux-core = { path = "../core" }
 afflux-ipc = { path = "../ipc" }
+afflux-service = { path = "../service" }
 afflux-domain = { workspace = true }
 afflux-store = { path = "../store" }
 reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
@@ -28,6 +29,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 afflux-testserver = { path = "../../testserver" }

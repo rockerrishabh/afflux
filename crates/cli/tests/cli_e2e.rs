@@ -34,6 +34,63 @@ async fn run_afflux(
         .expect("run afflux")
 }
 
+async fn wait_for_checkpoint(db_path: &std::path::Path, total: u64) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut committed = 0u64;
+    while std::time::Instant::now() < deadline {
+        if db_path.exists()
+            && let Ok(store) = Store::open(db_path)
+            && let Ok(jobs) = store.list_jobs()
+            && let Some(job) = jobs.first()
+        {
+            committed = job.bytes_committed;
+            if committed > 0 && committed < total {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    committed
+}
+
+async fn wait_for_pidfile(data_dir: &std::path::Path) -> u32 {
+    let pid_path = data_dir.join("affluxd.pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("affluxd pidfile never appeared");
+}
+
+async fn stop_daemon(data_dir: &std::path::Path, download_dir: &std::path::Path) {
+    let _ = run_afflux(data_dir, download_dir, &["stop"]).await;
+    let pid_path = data_dir.join("affluxd.pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pid_path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output();
+    }
+}
+
 #[tokio::test]
 async fn add_list_and_resume_complete_download() {
     let payload = deterministic_bytes(256 * 1024, 7);
@@ -86,10 +143,12 @@ async fn add_list_and_resume_complete_download() {
     );
     let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(view["state"], "Complete");
+
+    stop_daemon(data.path(), downloads.path()).await;
 }
 
 #[tokio::test]
-async fn killed_download_resumes_from_sqlite_checkpoint() {
+async fn killed_daemon_download_resumes_from_sqlite_checkpoint() {
     let payload = deterministic_bytes(512 * 1024, 23);
     let server = start_test_server(payload.clone(), payload.clone())
         .await
@@ -98,7 +157,8 @@ async fn killed_download_resumes_from_sqlite_checkpoint() {
     let downloads = tempdir().unwrap();
     let url = format!("{}/slow/30", server.base_url());
 
-    let mut child = afflux_command(
+    // CLI add blocks on the daemon waiter; the download itself runs in affluxd.
+    let mut add_child = afflux_command(
         data.path(),
         downloads.path(),
         &[
@@ -116,34 +176,25 @@ async fn killed_download_resumes_from_sqlite_checkpoint() {
     .spawn()
     .expect("spawn afflux add");
 
-    // Wait until the periodic checkpoint has durably committed some bytes.
-    let db_path = data.path().join("afflux.db");
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let mut committed = 0u64;
-    while std::time::Instant::now() < deadline {
-        if db_path.exists()
-            && let Ok(store) = Store::open(&db_path)
-            && let Ok(jobs) = store.list_jobs()
-            && let Some(job) = jobs.first()
-        {
-            committed = job.bytes_committed;
-            if committed > 0 && committed < payload.len() as u64 {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let committed = wait_for_checkpoint(&data.path().join("afflux.db"), payload.len() as u64).await;
     assert!(
         committed > 0 && committed < payload.len() as u64,
         "expected a partial checkpoint, got {committed}"
     );
 
-    child.start_kill().unwrap();
-    let _ = child.wait().await;
+    // Kill the daemon mid-download; the blocked CLI client exits with an IPC error.
+    let daemon_pid = wait_for_pidfile(data.path()).await;
+    kill_pid(daemon_pid);
+    let _ = add_child.wait().await;
 
-    // A fresh CLI invocation reconciles the stale Downloading job to Paused.
+    // A fresh CLI invocation reconciles the stale Downloading job to Paused
+    // (direct fallback, since the daemon is gone).
     let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list[0]["state"], "Paused");
     let partial: u64 = list[0]["bytes_committed"].as_u64().unwrap();
@@ -152,6 +203,7 @@ async fn killed_download_resumes_from_sqlite_checkpoint() {
         "partial={partial}"
     );
 
+    // Resume spawns a fresh daemon, which auto-resumes and completes the job.
     let out = run_afflux(data.path(), downloads.path(), &["resume", "1", "--json"]).await;
     assert!(
         out.status.success(),
@@ -162,78 +214,48 @@ async fn killed_download_resumes_from_sqlite_checkpoint() {
     assert_eq!(view["state"], "Complete");
     let dest = std::path::PathBuf::from(view["destination_path"].as_str().unwrap());
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    stop_daemon(data.path(), downloads.path()).await;
 }
 
 #[tokio::test]
-async fn second_mutating_process_rejected_while_download_running() {
-    let payload = deterministic_bytes(512 * 1024, 23);
-    let server = start_test_server(payload.clone(), payload.clone())
-        .await
-        .unwrap();
+async fn second_daemon_rejected_while_first_holds_lock() {
     let data = tempdir().unwrap();
     let downloads = tempdir().unwrap();
-    let url = format!("{}/slow/50", server.base_url());
 
-    let mut child = afflux_command(
-        data.path(),
-        downloads.path(),
-        &[
-            "add",
-            &url,
-            "--name",
-            "payload.bin",
-            "--segments",
-            "1",
-            "--json",
-        ],
-    )
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .expect("spawn afflux add");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_affluxd"))
+        .env("AFFLUX_DATA_DIR", data.path())
+        .env("AFFLUX_DOWNLOAD_DIR", downloads.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn affluxd");
+    let _pid = wait_for_pidfile(data.path()).await;
 
-    let db_path = data.path().join("afflux.db");
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let mut committed = 0u64;
-    while std::time::Instant::now() < deadline {
-        if db_path.exists()
-            && let Ok(store) = Store::open(&db_path)
-            && let Ok(jobs) = store.list_jobs()
-            && let Some(job) = jobs.first()
-        {
-            committed = job.bytes_committed;
-            if committed > 0 {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(committed > 0, "download never checkpointed");
-
-    // Read-only list works without the lock.
+    // Read-only list works while the daemon holds the lock.
     let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
     assert!(
         out.status.success(),
-        "list during download failed: {}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // A second mutating process is rejected cleanly.
-    let out = run_afflux(
-        data.path(),
-        downloads.path(),
-        &["add", &url, "--name", "second.bin", "--json"],
-    )
-    .await;
-    assert!(!out.status.success());
+    // A second daemon on the same data dir is rejected by the exclusive lock.
+    let second = Command::new(env!("CARGO_BIN_EXE_affluxd"))
+        .env("AFFLUX_DATA_DIR", data.path())
+        .env("AFFLUX_DOWNLOAD_DIR", downloads.path())
+        .output()
+        .await
+        .expect("run second affluxd");
+    assert!(!second.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("already owned"),
+        String::from_utf8_lossy(&second.stderr).contains("already owned"),
         "expected lock rejection, got: {}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&second.stderr)
     );
 
-    child.start_kill().unwrap();
-    let _ = child.wait().await;
+    stop_daemon(data.path(), downloads.path()).await;
+    let _ = daemon.wait().await;
 }
 
 #[tokio::test]

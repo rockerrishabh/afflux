@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -32,6 +32,35 @@ pub enum IpcRequest {
     AbortProvisional {
         handoff_id: String,
     },
+    AddDownload {
+        url: String,
+        dir: Option<String>,
+        name: Option<String>,
+        segments: u32,
+    },
+    ListDownloads,
+    PauseDownload {
+        id: u64,
+    },
+    ResumeDownload {
+        id: u64,
+    },
+    RemoveDownload {
+        id: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcJobView {
+    pub id: u64,
+    pub state: String,
+    pub generation: u64,
+    pub url: String,
+    pub total_len: Option<u64>,
+    pub bytes_committed: u64,
+    pub staging_path: String,
+    pub destination_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +84,16 @@ pub enum IpcResponse {
     Aborted {
         handoff_id: String,
     },
+    ServiceJob {
+        job: IpcJobView,
+    },
+    ServiceJobList {
+        jobs: Vec<IpcJobView>,
+    },
+    ServiceError {
+        reason: String,
+    },
+    ShutdownOk,
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(

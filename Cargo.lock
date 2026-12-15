@@ -42,6 +42,7 @@ dependencies = [
  "afflux-core",
  "afflux-domain",
  "afflux-ipc",
+ "afflux-service",
  "afflux-store",
  "afflux-testserver",
  "reqwest",
@@ -50,6 +51,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -113,6 +115,19 @@ dependencies = [
  "tokio",
  "url",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "afflux-service"
+version = "0.0.1"
+dependencies = [
+ "afflux-core",
+ "afflux-domain",
+ "afflux-ipc",
+ "afflux-store",
+ "reqwest",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
