@@ -491,7 +491,9 @@ pub async fn resume_segmented(
                 || !stored.identity.matches_equivalent(&probed.identity)
                 || !probed.identity.has_trustworthy_range_validator()));
     let new_gen = afflux_domain::Generation(stored.generation.0 + 1);
-    let leases = if restart || stored.segments.is_empty() {
+    // committed == 0 (e.g. browser-capture placeholder rows) repartitions
+    // from the fresh probe instead of keeping placeholder segments.
+    let leases = if restart || stored.segments.is_empty() || committed == 0 {
         leases_for(
             download_id,
             new_gen,

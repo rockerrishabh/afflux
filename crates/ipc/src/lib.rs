@@ -1,6 +1,9 @@
 pub mod lock;
+pub mod paths;
 pub mod protocol;
 pub mod transport;
+
+pub use paths::{daemon_endpoint, data_dir, download_dir};
 
 pub use lock::{DataDirLock, LockError};
 pub use protocol::{

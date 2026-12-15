@@ -56,7 +56,7 @@ async function reconcilePendingHandoffs(): Promise<void> {
       try {
         await ext.downloads.resume(rec.browserDownloadId);
       } catch (err) {
-        console.warn("[Afflux Gate 5] Could not resume dangling download", rec.browserDownloadId, err);
+        console.warn("[Afflux] Could not resume dangling download", rec.browserDownloadId, err);
       }
     }
     delete map[handoffId];
@@ -67,9 +67,9 @@ async function reconcilePendingHandoffs(): Promise<void> {
 async function pingNativeHost(): Promise<void> {
   try {
     const reply = await ext.runtime.sendNativeMessage(HOST_NAME, { type: "ping" });
-    console.log("[Afflux Gate 5] Native host reply:", reply);
+    console.log("[Afflux] Native host reply:", reply);
   } catch (err) {
-    console.error("[Afflux Gate 5] Native host error:", err);
+    console.error("[Afflux] Native host error:", err);
   }
 }
 
@@ -151,6 +151,9 @@ ext.action?.onClicked.addListener(() => {
 });
 
 ext.downloads.onCreated.addListener((item) => {
+  // The downloads API does not expose the HTTP method, so captures assume GET.
+  // POST downloads cannot be distinguished here yet (Phase 3 eligibility work);
+  // Afflux durably records accepted jobs before the browser copy is cancelled.
   const handoffId = `ext-${item.id}-${Date.now()}`;
   void executeHandoff(
     adapter,
@@ -164,6 +167,6 @@ ext.downloads.onCreated.addListener((item) => {
     },
     handoffId,
   ).then((outcome) => {
-    console.log("[Afflux Gate 5] Handoff outcome:", outcome);
+    console.log("[Afflux] Handoff outcome:", outcome);
   });
 });

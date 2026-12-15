@@ -6,7 +6,7 @@
   "permissions": ["downloads", "nativeMessaging", "storage", "cookies", "menus"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {
-    "default_title": "Afflux Gate 5 Ping"
+    "default_title": "Afflux"
   },
   "background": {
     "scripts": ["background.js"],

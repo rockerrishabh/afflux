@@ -1,4 +1,4 @@
-use afflux_ipc::{IpcEndpoint, IpcRequest, IpcResponse, PROTOCOL_VERSION};
+use afflux_ipc::{IpcRequest, IpcResponse, PROTOCOL_VERSION};
 use afflux_native_host::{
     BrowserMessage, HostReply, forward_with_autolaunch, read_native_message,
     validate_capture_message, write_native_message,
@@ -7,12 +7,12 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn probe_executable_sibling() -> Option<PathBuf> {
+fn daemon_executable_sibling() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let name = if cfg!(windows) {
-        "affluxd-probe.exe"
+        "affluxd.exe"
     } else {
-        "affluxd-probe"
+        "affluxd"
     };
     let candidate = exe.with_file_name(name);
     candidate.is_file().then_some(candidate)
@@ -25,10 +25,9 @@ async fn main() {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
-    let data_dir = std::env::temp_dir().join("afflux-phase0-probe");
-    let data_dir_str = data_dir.to_string_lossy().into_owned();
-    let endpoint = IpcEndpoint::for_data_dir(&data_dir, "phase0");
-    let probe_exe = probe_executable_sibling();
+    let data_dir = afflux_ipc::paths::data_dir();
+    let endpoint = afflux_ipc::paths::daemon_endpoint(&data_dir);
+    let daemon_exe = daemon_executable_sibling();
 
     while let Ok(Some(msg)) = read_native_message(&mut reader) {
         let reply = match msg {
@@ -44,7 +43,7 @@ async fn main() {
                 ..
             } => match validate_capture_message(&msg) {
                 Ok(()) => {
-                    if let Some(exe) = probe_exe.as_deref() {
+                    if let Some(exe) = daemon_exe.as_deref() {
                         let req = IpcRequest::SubmitCapture {
                             handoff_id: handoff_id.clone(),
                             url: url.clone(),
@@ -55,14 +54,7 @@ async fn main() {
                         match forward_with_autolaunch(
                             &endpoint,
                             Some(exe),
-                            &[
-                                "--data-dir",
-                                &data_dir_str,
-                                "--instance",
-                                "phase0",
-                                "--max-secs",
-                                "30",
-                            ],
+                            &[],
                             &req,
                             Duration::from_secs(8),
                         )
@@ -84,8 +76,12 @@ async fn main() {
                             },
                         }
                     } else {
-                        HostReply::Accepted {
+                        // Never accept without a daemon: acceptance tells the
+                        // browser to cancel its copy, which would lose the
+                        // download if Afflux never recorded a job.
+                        HostReply::Rejected {
                             handoff_id: handoff_id.clone(),
+                            reason: "affluxd not found next to native host".to_owned(),
                         }
                     }
                 }

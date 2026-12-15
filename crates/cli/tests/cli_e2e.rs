@@ -384,6 +384,74 @@ async fn limit_rate_paces_download_via_daemon() {
 }
 
 #[tokio::test]
+async fn capture_creates_durable_job_via_daemon() {
+    use afflux_ipc::{IpcRequest, IpcResponse, client_roundtrip};
+
+    let payload = deterministic_bytes(64 * 1024, 97);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_affluxd"))
+        .env("AFFLUX_DATA_DIR", data.path())
+        .env("AFFLUX_DOWNLOAD_DIR", downloads.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn affluxd");
+    let _pid = wait_for_pidfile(data.path()).await;
+
+    let url = format!("{}/slow/5", server.base_url());
+    let resp = client_roundtrip(
+        &afflux_cli::daemon_endpoint(data.path()),
+        &IpcRequest::SubmitCapture {
+            handoff_id: "cap-1".to_owned(),
+            url,
+            filename: Some("cap.bin".to_owned()),
+            referrer: None,
+            user_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(resp, IpcResponse::CaptureAccepted { .. }),
+        "expected durable capture acceptance, got {resp:?}"
+    );
+
+    // The job must exist in the store and complete with exact content.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let dest = loop {
+        let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let job = list
+            .as_array()
+            .unwrap()
+            .first()
+            .expect("capture job listed");
+        if job["state"] == "Complete" {
+            break std::path::PathBuf::from(job["destination_path"].as_str().unwrap());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capture job never completed: {job}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    stop_daemon(data.path(), downloads.path()).await;
+    let _ = daemon.wait().await;
+}
+
+#[tokio::test]
 async fn hash_flags_verify_and_reject() {
     let payload = deterministic_bytes(64 * 1024, 71);
     let server = start_test_server(payload.clone(), payload.clone())

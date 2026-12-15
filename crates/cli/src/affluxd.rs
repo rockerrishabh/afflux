@@ -29,6 +29,17 @@ async fn main() {
 }
 
 async fn run() -> Result<i32, CliError> {
+    // Accept --data-dir <path> (probe-style invocation) by mapping it onto
+    // the AFFLUX_DATA_DIR env var the rest of the process already honours.
+    let mut arg_iter = std::env::args().skip(1).peekable();
+    while let Some(arg) = arg_iter.next() {
+        if arg == "--data-dir"
+            && let Some(value) = arg_iter.next()
+        {
+            // SAFETY: startup, before any worker threads read the environment.
+            unsafe { std::env::set_var("AFFLUX_DATA_DIR", value) };
+        }
+    }
     if std::env::args().any(|a| a == "--once") {
         run_once().await
     } else {
@@ -169,14 +180,22 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     IpcResponse::ShutdownOk
                 }
                 IpcRequest::SubmitCapture {
-                    handoff_id, url, ..
+                    handoff_id,
+                    url,
+                    filename,
+                    ..
                 } => {
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        IpcResponse::CaptureAccepted { handoff_id }
-                    } else {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
                         IpcResponse::CaptureRejected {
                             handoff_id,
                             reason: "unsupported URL scheme".to_owned(),
+                        }
+                    } else {
+                        // Accept only after the job is durably recorded; the
+                        // browser may then safely cancel its own download.
+                        match handle.capture(url, filename).await {
+                            Ok(_) => IpcResponse::CaptureAccepted { handoff_id },
+                            Err(reason) => IpcResponse::CaptureRejected { handoff_id, reason },
                         }
                     }
                 }

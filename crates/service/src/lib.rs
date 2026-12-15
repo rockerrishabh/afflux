@@ -277,6 +277,11 @@ enum Command {
         id: u64,
         reply: Reply<IpcJobView>,
     },
+    Capture {
+        url: String,
+        filename: Option<String>,
+        reply: Reply<IpcJobView>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -518,6 +523,82 @@ impl Actor {
         })
     }
 
+    /// Creates a durable placeholder job for a browser capture and queues its
+    /// download. Replies only after the job row is persisted, so a browser may
+    /// safely cancel its own download once acknowledged.
+    fn handle_capture(&mut self, url: String, filename: Option<String>, reply: Reply<IpcJobView>) {
+        let result = (|| -> Result<DownloadId, String> {
+            let download_id = self
+                .store
+                .allocate_download_id()
+                .map_err(|e| e.to_string())?;
+            let raw_name = filename
+                .clone()
+                .filter(|f| !f.trim().is_empty())
+                .or_else(|| {
+                    url.split(['?', '#'])
+                        .next()
+                        .and_then(|u| u.rsplit('/').next())
+                        .map(str::to_owned)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| format!("afflux-{}.bin", download_id.0));
+            let filename = sanitize_filename(&raw_name)
+                .unwrap_or_else(|_| format!("afflux-{}.bin", download_id.0));
+            let destination_path =
+                resolve_unique_destination(&self.default_download_dir, &filename)
+                    .map_err(|e| e.to_string())?;
+            let staging_path = self
+                .data_dir
+                .join("staging")
+                .join(format!("{}.part", download_id.0));
+            if let Some(parent) = staging_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let identity = afflux_domain::RepresentationIdentity {
+                etag: None,
+                last_modified: None,
+                total_len: None,
+            };
+            let segments = [afflux_domain::SegmentLease {
+                download_id,
+                segment_id: afflux_domain::SegmentId(0),
+                generation: Generation(1),
+                start: 0,
+                end_exclusive: afflux_core::UNBOUNDED_END,
+                committed_cursor: 0,
+            }];
+            self.store
+                .create_http_job(&afflux_store::NewHttpJob {
+                    download_id,
+                    generation: Generation(1),
+                    url: &url,
+                    identity: &identity,
+                    expected_hash: None,
+                    staging_path: &staging_path.to_string_lossy(),
+                    destination_path: &destination_path.to_string_lossy(),
+                    segments: &segments,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(download_id)
+        })();
+        match result {
+            Ok(download_id) => {
+                self.pending.push_back(PendingWork::Resume {
+                    id: download_id.0,
+                    rate_limit_bps: None,
+                    expected_hash: None,
+                    waiters: vec![],
+                });
+                self.try_start_pending();
+                let _ = reply.send(self.view(download_id.0));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
     fn handle_finished(&mut self, id: u64, outcome: Result<DownloadOutcome, String>) {
         let Some(running) = self.running.remove(&id) else {
             return;
@@ -681,6 +762,13 @@ impl Actor {
                         let _ = reply.send(view);
                     }
                 }
+                Command::Capture {
+                    url,
+                    filename,
+                    reply,
+                } => {
+                    self.handle_capture(url, filename, reply);
+                }
                 Command::Shutdown { reply } => {
                     for running in self.running.values() {
                         running.cancel.store(true, Ordering::Relaxed);
@@ -812,6 +900,21 @@ impl ServiceHandle {
 
     pub async fn remove(&self, id: u64) -> Result<IpcJobView, String> {
         self.call(move |reply| Command::Remove { id, reply }).await
+    }
+
+    /// Durably records a browser capture as a new download job and returns
+    /// its view once persisted (the download itself proceeds asynchronously).
+    pub async fn capture(
+        &self,
+        url: String,
+        filename: Option<String>,
+    ) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Capture {
+            url,
+            filename,
+            reply,
+        })
+        .await
     }
 
     pub async fn shutdown(&self) {
