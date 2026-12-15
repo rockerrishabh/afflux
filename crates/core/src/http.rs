@@ -13,8 +13,11 @@ use reqwest::header::{
     LAST_MODIFIED, RANGE,
 };
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
@@ -34,6 +37,50 @@ pub enum EngineError {
     UnexpectedStatus(u16),
     #[error("checksum mismatch")]
     ChecksumMismatch,
+    #[error("download paused")]
+    Paused,
+    #[error("job not found: {0:?}")]
+    JobNotFound(afflux_domain::DownloadId),
+}
+
+/// Sentinel `end_exclusive` for unknown-length single-stream segments.
+pub const UNBOUNDED_END: u64 = i64::MAX as u64;
+
+#[derive(Clone)]
+pub struct DownloadOptions {
+    pub segments_count: u32,
+    pub per_origin_limit: usize,
+    pub checkpoint_interval: Duration,
+    pub cancel: Arc<AtomicBool>,
+    pub on_progress: Option<Arc<dyn Fn(u64, Option<u64>) + Send + Sync>>,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            segments_count: 8,
+            per_origin_limit: 8,
+            checkpoint_interval: Duration::from_secs(1),
+            cancel: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Completed(u64),
+    Paused(u64),
+    DestinationConflict(u64),
+}
+
+impl DownloadOutcome {
+    #[must_use]
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::Completed(b) | Self::Paused(b) | Self::DestinationConflict(b) => b,
+        }
+    }
 }
 
 pub fn build_http1_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -81,10 +128,72 @@ fn extract_identity(
     }
 }
 
-pub async fn probe_representation(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<(RepresentationIdentity, bool), EngineError> {
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub identity: RepresentationIdentity,
+    pub accepts_ranges: bool,
+    pub filename_hint: Option<String>,
+    pub final_url: String,
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn filename_from_disposition(value: &str) -> Option<String> {
+    let mut fallback = None;
+    for part in value.split(';') {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename*=") {
+            let raw = &part[part.len() - rest.len()..];
+            let encoded = raw.trim().trim_matches('"');
+            // RFC 5987: charset'lang'value
+            let encoded = encoded.splitn(3, '\'').last().unwrap_or(encoded);
+            return Some(percent_decode(encoded)).filter(|v| !v.is_empty());
+        }
+        if let Some(rest) = lower.strip_prefix("filename=") {
+            let raw = &part[part.len() - rest.len()..];
+            fallback = Some(raw.trim().trim_matches('"').to_owned());
+        }
+    }
+    fallback.filter(|v| !v.is_empty())
+}
+
+fn filename_hint(headers: &reqwest::header::HeaderMap, final_url: &str) -> Option<String> {
+    if let Some(cd) = headers
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(name) = filename_from_disposition(cd)
+    {
+        return Some(name);
+    }
+    let parsed = url::Url::parse(final_url).ok()?;
+    parsed
+        .path_segments()?
+        .rev()
+        .find(|s| !s.is_empty())
+        .map(percent_decode)
+        .filter(|v| !v.is_empty())
+}
+
+pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
     let resp = client
         .head(url)
         .header(ACCEPT_ENCODING, "identity")
@@ -98,8 +207,22 @@ pub async fn probe_representation(
         .get(reqwest::header::ACCEPT_RANGES)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
-    let id = extract_identity(resp.headers(), None);
-    Ok((id, accepts_ranges))
+    let identity = extract_identity(resp.headers(), None);
+    let hint = filename_hint(resp.headers(), resp.url().as_str());
+    Ok(ProbeResult {
+        identity,
+        accepts_ranges,
+        filename_hint: hint,
+        final_url: resp.url().to_string(),
+    })
+}
+
+pub async fn probe_representation(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(RepresentationIdentity, bool), EngineError> {
+    let result = probe(client, url).await?;
+    Ok((result.identity, result.accepts_ranges))
 }
 
 pub struct SegmentedDownloadRequest<'a> {
@@ -112,6 +235,313 @@ pub struct SegmentedDownloadRequest<'a> {
     pub per_origin_limit: usize,
 }
 
+fn leases_for(
+    download_id: afflux_domain::DownloadId,
+    generation: afflux_domain::Generation,
+    identity: &RepresentationIdentity,
+    accepts_ranges: bool,
+    segments_count: u32,
+) -> Vec<SegmentLease> {
+    match identity.total_len {
+        Some(total) => {
+            let parts = if accepts_ranges && identity.has_trustworthy_range_validator() {
+                segments_count.max(1)
+            } else {
+                1
+            };
+            partition_static(download_id, generation, total, parts)
+        }
+        None => vec![SegmentLease {
+            download_id,
+            segment_id: afflux_domain::SegmentId(0),
+            generation,
+            start: 0,
+            end_exclusive: UNBOUNDED_END,
+            committed_cursor: 0,
+        }],
+    }
+}
+
+struct RunSpec {
+    download_id: afflux_domain::DownloadId,
+    generation: afflux_domain::Generation,
+    url: String,
+    prior_identity: RepresentationIdentity,
+    leases: Vec<SegmentLease>,
+    staging_path: PathBuf,
+    destination_path: PathBuf,
+    total_len: Option<u64>,
+    truncate_staging: bool,
+}
+
+/// Fresh segmented download with periodic SQLite checkpointing and cancellation.
+pub async fn download_segmented(
+    client: &reqwest::Client,
+    store: &mut Store,
+    req: &SegmentedDownloadRequest<'_>,
+    opts: &DownloadOptions,
+) -> Result<DownloadOutcome, EngineError> {
+    let probed = probe(client, req.url).await?;
+    let leases = leases_for(
+        req.download_id,
+        req.generation,
+        &probed.identity,
+        probed.accepts_ranges,
+        opts.segments_count,
+    );
+    let staging_str = req.staging_path.to_string_lossy();
+    let dest_str = req.destination_path.to_string_lossy();
+    store.create_http_job(&NewHttpJob {
+        download_id: req.download_id,
+        generation: req.generation,
+        url: req.url,
+        identity: &probed.identity,
+        staging_path: &staging_str,
+        destination_path: &dest_str,
+        segments: &leases,
+    })?;
+    run_segments(
+        client,
+        store,
+        RunSpec {
+            download_id: req.download_id,
+            generation: req.generation,
+            url: req.url.to_owned(),
+            prior_identity: probed.identity.clone(),
+            leases,
+            staging_path: req.staging_path.to_owned(),
+            destination_path: req.destination_path.to_owned(),
+            total_len: probed.identity.total_len,
+            truncate_staging: probed.identity.total_len.is_none(),
+        },
+        opts,
+    )
+    .await
+}
+
+/// Resumes a stored download from committed segment cursors (generation bumps on restart).
+pub async fn resume_segmented(
+    client: &reqwest::Client,
+    store: &mut Store,
+    download_id: afflux_domain::DownloadId,
+    opts: &DownloadOptions,
+) -> Result<DownloadOutcome, EngineError> {
+    let stored = store
+        .load_job(download_id)?
+        .ok_or(EngineError::JobNotFound(download_id))?;
+    let committed: u64 = stored.segments.iter().map(|s| s.committed_cursor).sum();
+    if stored.state == JobState::Complete {
+        return Ok(DownloadOutcome::Completed(
+            stored.identity.total_len.unwrap_or(committed),
+        ));
+    }
+    if stored.state == JobState::Finalizing
+        && let Some(intent) = store
+            .pending_finalization_intents()?
+            .into_iter()
+            .find(|i| i.download_id == download_id)
+    {
+        let expected = intent.expected_len;
+        finalize_intent(store, &intent)?;
+        return Ok(match store.job_state(download_id)? {
+            Some(JobState::Complete) => DownloadOutcome::Completed(expected),
+            Some(JobState::DestinationConflict) => DownloadOutcome::DestinationConflict(expected),
+            _ => return Err(EngineError::ChecksumMismatch),
+        });
+    }
+
+    let probed = probe(client, &stored.url).await?;
+    let total_changed = stored.identity.total_len != probed.identity.total_len;
+    let restart = committed > 0
+        && (total_changed
+            || !stored.identity.matches_equivalent(&probed.identity)
+            || !probed.identity.has_trustworthy_range_validator());
+    let new_gen = afflux_domain::Generation(stored.generation.0 + 1);
+    let leases = if restart || stored.segments.is_empty() {
+        leases_for(
+            download_id,
+            new_gen,
+            &probed.identity,
+            probed.accepts_ranges,
+            opts.segments_count,
+        )
+    } else {
+        stored
+            .segments
+            .iter()
+            .map(|s| SegmentLease {
+                generation: new_gen,
+                ..*s
+            })
+            .collect()
+    };
+    store.reset_http_job(download_id, new_gen, &probed.identity, &leases)?;
+    run_segments(
+        client,
+        store,
+        RunSpec {
+            download_id,
+            generation: new_gen,
+            url: stored.url.clone(),
+            prior_identity: probed.identity.clone(),
+            leases,
+            staging_path: PathBuf::from(&stored.staging_path),
+            destination_path: PathBuf::from(&stored.destination_path),
+            total_len: probed.identity.total_len,
+            truncate_staging: restart,
+        },
+        opts,
+    )
+    .await
+}
+
+async fn run_segments(
+    client: &reqwest::Client,
+    store: &mut Store,
+    spec: RunSpec,
+    opts: &DownloadOptions,
+) -> Result<DownloadOutcome, EngineError> {
+    let target = match spec.total_len {
+        Some(total) => OsFileTarget::open_or_create(&spec.staging_path, total)?,
+        None => OsFileTarget::open_growing(&spec.staging_path, spec.truncate_staging)?,
+    };
+    let writer = Arc::new(FencedWriter::spawn(
+        spec.download_id,
+        spec.leases.clone(),
+        target,
+        16 * 1024 * 1024,
+    ));
+    let origin_sem = Arc::new(Semaphore::new(opts.per_origin_limit.max(1)));
+
+    let mut handles = Vec::new();
+    for lease in &spec.leases {
+        if lease.committed_cursor >= lease.end_exclusive {
+            continue;
+        }
+        handles.push(tokio::spawn(download_one_segment(
+            client.clone(),
+            spec.url.clone(),
+            spec.prior_identity.clone(),
+            *lease,
+            Arc::clone(&writer),
+            Arc::clone(&origin_sem),
+            Arc::clone(&opts.cancel),
+        )));
+    }
+
+    let starts: HashMap<afflux_domain::SegmentId, u64> = spec
+        .leases
+        .iter()
+        .map(|l| (l.segment_id, l.start))
+        .collect();
+    let committed_bytes = |snap: &[(afflux_domain::SegmentId, u64)]| -> u64 {
+        snap.iter()
+            .map(|(id, c)| c.saturating_sub(starts.get(id).copied().unwrap_or(0)))
+            .sum()
+    };
+    let checkpoint = |store: &mut Store,
+                      writer: &FencedWriter|
+     -> Result<Vec<(afflux_domain::SegmentId, u64)>, EngineError> {
+        let snap = writer.sync_barrier()?;
+        store.commit_segment_cursors(spec.download_id, spec.generation, &snap)?;
+        if let Some(cb) = &opts.on_progress {
+            cb(committed_bytes(&snap), spec.total_len);
+        }
+        Ok(snap)
+    };
+
+    let mut tick = tokio::time::interval(opts.checkpoint_interval.max(Duration::from_millis(10)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let _ = tick.tick().await;
+    while !handles.iter().all(|h| h.is_finished()) {
+        tokio::select! {
+            _ = tick.tick() => { let _ = checkpoint(store, &writer); }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+
+    let mut first_err: Option<EngineError> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(EngineError::Io(std::io::Error::other(join_err)));
+                }
+            }
+        }
+    }
+
+    let snap = checkpoint(store, &writer)?;
+    let snap_map: HashMap<afflux_domain::SegmentId, u64> = snap.into_iter().collect();
+    drop(writer);
+
+    let bounded_complete = spec.total_len.is_some()
+        && spec.leases.iter().all(|l| {
+            snap_map
+                .get(&l.segment_id)
+                .copied()
+                .unwrap_or(l.committed_cursor)
+                >= l.end_exclusive
+        });
+    let paused = opts.cancel.load(Ordering::Relaxed) && !bounded_complete;
+    if paused || matches!(first_err, Some(EngineError::Paused)) {
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Paused);
+        let bytes: u64 = spec
+            .leases
+            .iter()
+            .map(|l| {
+                snap_map
+                    .get(&l.segment_id)
+                    .copied()
+                    .unwrap_or(l.committed_cursor)
+                    .saturating_sub(l.start)
+            })
+            .sum();
+        return Ok(DownloadOutcome::Paused(bytes));
+    }
+    if let Some(err) = first_err {
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+        return Err(err);
+    }
+
+    let expected_len = spec.total_len.unwrap_or_else(|| {
+        spec.leases
+            .iter()
+            .map(|l| {
+                snap_map
+                    .get(&l.segment_id)
+                    .copied()
+                    .unwrap_or(l.committed_cursor)
+                    .saturating_sub(l.start)
+            })
+            .sum()
+    });
+    if spec.total_len.is_none() {
+        store.record_total_len(spec.download_id, expected_len)?;
+    }
+    let intent = FinalizationIntent {
+        download_id: spec.download_id,
+        generation: spec.generation,
+        staging_path: spec.staging_path.to_string_lossy().into_owned(),
+        destination_path: spec.destination_path.to_string_lossy().into_owned(),
+        expected_len,
+        sha256_hex: None,
+        collision_policy: CollisionPolicy::FailOnConflict,
+    };
+    store.record_finalization_intent(&intent)?;
+    finalize_intent(store, &intent)?;
+    Ok(match store.job_state(spec.download_id)? {
+        Some(JobState::DestinationConflict) => DownloadOutcome::DestinationConflict(expected_len),
+        _ => DownloadOutcome::Completed(expected_len),
+    })
+}
+
 /// Phase 0 Gate 1–3 reference segmented downloader demonstrating strict validation,
 /// fenced writer ownership, 4-cursor sync barrier, and atomic finalization intent.
 pub async fn download_static_segmented(
@@ -119,89 +549,39 @@ pub async fn download_static_segmented(
     store: &mut Store,
     req: &SegmentedDownloadRequest<'_>,
 ) -> Result<(), EngineError> {
-    let (identity, accepts_ranges) = probe_representation(client, req.url).await?;
-    let total_len = identity
-        .total_len
-        .ok_or_else(|| EngineError::RepresentationInvalidated("missing content-length".into()))?;
-
-    let use_parts = if accepts_ranges && identity.has_trustworthy_range_validator() {
-        req.segments_count.max(1)
-    } else {
-        1
+    let opts = DownloadOptions {
+        segments_count: req.segments_count,
+        per_origin_limit: req.per_origin_limit,
+        ..DownloadOptions::default()
     };
-    let leases = partition_static(req.download_id, req.generation, total_len, use_parts);
-    let staging_str = req.staging_path.to_string_lossy();
-    let dest_str = req.destination_path.to_string_lossy();
-    store.create_http_job(&NewHttpJob {
-        download_id: req.download_id,
-        generation: req.generation,
-        url: req.url,
-        identity: &identity,
-        staging_path: &staging_str,
-        destination_path: &dest_str,
-        segments: &leases,
-    })?;
-
-    let target = OsFileTarget::open_or_create(req.staging_path, total_len)?;
-    let writer = Arc::new(FencedWriter::spawn(
-        req.download_id,
-        leases.clone(),
-        target,
-        16 * 1024 * 1024,
-    ));
-    let origin_sem = Arc::new(Semaphore::new(req.per_origin_limit.max(1)));
-
-    let mut handles = Vec::with_capacity(leases.len());
-    for lease in leases {
-        let c = client.clone();
-        let u = req.url.to_owned();
-        let id_ref = identity.clone();
-        let w = Arc::clone(&writer);
-        let sem = Arc::clone(&origin_sem);
-
-        handles.push(tokio::spawn(async move {
-            download_one_segment(c, &u, &id_ref, lease, w, sem).await
-        }));
+    match download_segmented(client, store, req, &opts).await? {
+        DownloadOutcome::Completed(_) | DownloadOutcome::DestinationConflict(_) => Ok(()),
+        DownloadOutcome::Paused(_) => Err(EngineError::Paused),
     }
-
-    for h in handles {
-        h.await
-            .map_err(|e| EngineError::Io(std::io::Error::other(e)))??;
-    }
-
-    let durable_snap = writer.sync_barrier()?;
-    store.commit_segment_cursors(req.download_id, req.generation, &durable_snap)?;
-    drop(writer);
-
-    let intent = FinalizationIntent {
-        download_id: req.download_id,
-        generation: req.generation,
-        staging_path: staging_str.into_owned(),
-        destination_path: dest_str.into_owned(),
-        expected_len: total_len,
-        sha256_hex: None,
-        collision_policy: CollisionPolicy::FailOnConflict,
-    };
-    store.record_finalization_intent(&intent)?;
-    finalize_intent(store, &intent)?;
-    Ok(())
 }
 
 async fn download_one_segment(
     client: reqwest::Client,
-    url: &str,
-    prior: &RepresentationIdentity,
+    url: String,
+    prior: RepresentationIdentity,
     lease: SegmentLease,
     writer: Arc<FencedWriter>,
     origin_sem: Arc<Semaphore>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(), EngineError> {
     let _permit = origin_sem
         .acquire()
         .await
         .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Paused);
+    }
 
-    let mut req = client.get(url).header(ACCEPT_ENCODING, "identity");
-    let ranged = prior.has_trustworthy_range_validator() && lease.end_exclusive > lease.start;
+    let bounded = lease.end_exclusive != UNBOUNDED_END;
+    let mut req = client.get(&url).header(ACCEPT_ENCODING, "identity");
+    let ranged = prior.has_trustworthy_range_validator()
+        && lease.end_exclusive > lease.start
+        && (bounded || lease.committed_cursor > lease.start);
     if ranged {
         req = req.header(
             RANGE,
@@ -240,9 +620,9 @@ async fn download_one_segment(
             identity: resp_id,
         };
         match evaluate_ranged_response(
-            prior,
+            &prior,
             lease.committed_cursor,
-            Some(lease.end_exclusive),
+            bounded.then_some(lease.end_exclusive),
             &check,
         ) {
             ResumeDecision::AcceptPartial => {}
@@ -258,15 +638,22 @@ async fn download_one_segment(
 
     let mut cursor = lease.committed_cursor;
     while let Some(chunk) = resp.chunk().await? {
-        if cursor >= lease.end_exclusive {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Paused);
+        }
+        if bounded && cursor >= lease.end_exclusive {
             break;
         }
-        let allowed = ((lease.end_exclusive - cursor) as usize).min(chunk.len());
+        let allowed = if bounded {
+            ((lease.end_exclusive - cursor) as usize).min(chunk.len())
+        } else {
+            chunk.len()
+        };
         let slice = chunk[..allowed].to_vec();
         cursor = writer.write_chunk(lease.generation, lease.segment_id, cursor, slice)?;
     }
 
-    if cursor != lease.end_exclusive {
+    if bounded && cursor != lease.end_exclusive {
         return Err(EngineError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!(

@@ -44,6 +44,20 @@ impl OsFileTarget {
         }
         Ok(Self { file })
     }
+
+    /// Opens a growing (unknown-length) target without preallocation.
+    pub fn open_growing(path: &Path, truncate: bool) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if truncate {
+            file.set_len(0)?;
+        }
+        Ok(Self { file })
+    }
 }
 
 impl WriteTarget for OsFileTarget {

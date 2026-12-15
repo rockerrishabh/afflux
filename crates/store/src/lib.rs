@@ -9,5 +9,5 @@ pub use crypto::{KeyId, SecretBlob, SecretError, derive_portable_key, open_secre
 pub use keychain::load_or_init_desktop_key;
 pub use keychain::{MasterKeyError, derive_key_id, key_id_hex};
 pub use redaction::{redact_header_value, redact_url};
-pub use repo::{NewHttpJob, Store, StoreError};
+pub use repo::{JobSummary, NewHttpJob, Store, StoreError, StoredJob};
 pub use schema::MIGRATIONS;

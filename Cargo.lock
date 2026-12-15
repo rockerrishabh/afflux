@@ -36,6 +36,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "afflux-cli"
+version = "0.0.1"
+dependencies = [
+ "afflux-core",
+ "afflux-domain",
+ "afflux-store",
+ "afflux-testserver",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "afflux-core"
 version = "0.0.1"
 dependencies = [

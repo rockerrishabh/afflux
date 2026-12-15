@@ -101,6 +101,30 @@ fn str_to_policy(s: &str) -> Result<CollisionPolicy, StoreError> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSummary {
+    pub download_id: DownloadId,
+    pub state: JobState,
+    pub generation: Generation,
+    pub url: String,
+    pub total_len: Option<u64>,
+    pub staging_path: String,
+    pub destination_path: String,
+    pub bytes_committed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredJob {
+    pub download_id: DownloadId,
+    pub state: JobState,
+    pub generation: Generation,
+    pub url: String,
+    pub identity: RepresentationIdentity,
+    pub staging_path: String,
+    pub destination_path: String,
+    pub segments: Vec<SegmentLease>,
+}
+
 pub struct NewHttpJob<'a> {
     pub download_id: DownloadId,
     pub generation: Generation,
@@ -202,6 +226,184 @@ impl Store {
                     job.download_id.0 as i64,
                     seg.segment_id.0 as i64,
                     seg.generation.0 as i64,
+                    seg.start as i64,
+                    seg.end_exclusive as i64,
+                    seg.committed_cursor as i64,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn allocate_download_id(&self) -> Result<DownloadId, StoreError> {
+        let next: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM jobs", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(DownloadId(next as u64))
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<JobSummary>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT j.id, j.state, j.generation, h.url, h.total_len, d.staging_path,
+                    d.destination_path, COALESCE(SUM(s.committed_cursor - s.start_offset), 0)
+             FROM jobs j
+             JOIN http_transfers h ON h.download_id = j.id
+             JOIN destinations d ON d.download_id = j.id
+             LEFT JOIN segments s ON s.download_id = j.id
+             GROUP BY j.id ORDER BY j.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                DownloadId(row.get::<_, i64>(0)? as u64),
+                row.get::<_, String>(1)?,
+                Generation(row.get::<_, i64>(2)? as u64),
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)? as u64,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (download_id, state_s, generation, url, total, staging, destination, bytes) = item?;
+            out.push(JobSummary {
+                download_id,
+                state: str_to_state(&state_s)?,
+                generation,
+                url,
+                total_len: total.map(|v| v as u64),
+                staging_path: staging,
+                destination_path: destination,
+                bytes_committed: bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn load_job(&self, download_id: DownloadId) -> Result<Option<StoredJob>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT j.state, j.generation, h.url, h.etag, h.last_modified, h.total_len,
+                        d.staging_path, d.destination_path
+                 FROM jobs j
+                 JOIN http_transfers h ON h.download_id = j.id
+                 JOIN destinations d ON d.download_id = j.id
+                 WHERE j.id = ?1",
+                params![download_id.0 as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        Generation(row.get::<_, i64>(1)? as u64),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((state_s, generation, url, etag, last_modified, total, staging, destination)) =
+            row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(StoredJob {
+            download_id,
+            state: str_to_state(&state_s)?,
+            generation,
+            url,
+            identity: RepresentationIdentity {
+                etag,
+                last_modified,
+                total_len: total.map(|v| v as u64),
+            },
+            staging_path: staging,
+            destination_path: destination,
+            segments: self.load_segments(download_id)?,
+        }))
+    }
+
+    pub fn delete_job(&mut self, download_id: DownloadId) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM jobs WHERE id = ?1",
+            params![download_id.0 as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records the final total length for transfers probed without `Content-Length`.
+    pub fn record_total_len(
+        &mut self,
+        download_id: DownloadId,
+        total_len: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE http_transfers SET total_len = ?1 WHERE download_id = ?2",
+            params![total_len as i64, download_id.0 as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically replaces transfer identity + segments and bumps generation (resume/restart).
+    pub fn reset_http_job(
+        &mut self,
+        download_id: DownloadId,
+        generation: Generation,
+        identity: &RepresentationIdentity,
+        segments: &[SegmentLease],
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE jobs SET generation = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                generation.0 as i64,
+                state_to_str(JobState::Downloading),
+                now_epoch_secs(),
+                download_id.0 as i64,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::StaleGeneration {
+                download_id,
+                expected: generation,
+                actual: generation,
+            });
+        }
+        tx.execute(
+            "UPDATE http_transfers SET etag = ?1, last_modified = ?2, total_len = ?3
+             WHERE download_id = ?4",
+            params![
+                identity.etag,
+                identity.last_modified,
+                identity.total_len.map(|v| v as i64),
+                download_id.0 as i64,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM finalization_intents WHERE download_id = ?1",
+            params![download_id.0 as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id.0 as i64],
+        )?;
+        for seg in segments {
+            tx.execute(
+                "INSERT INTO segments (download_id, segment_id, generation, start_offset, end_exclusive, committed_cursor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    download_id.0 as i64,
+                    seg.segment_id.0 as i64,
+                    generation.0 as i64,
                     seg.start as i64,
                     seg.end_exclusive as i64,
                     seg.committed_cursor as i64,
