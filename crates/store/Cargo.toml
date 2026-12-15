@@ -1,0 +1,20 @@
+[package]
+name = "afflux-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+afflux-domain = { workspace = true }
+argon2 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+sha2.workspace = true
+thiserror = { workspace = true }
+url.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "4.2.0", features = ["windows-native-keyring-store", "apple-native-keyring-store", "zbus-secret-service-keyring-store"] }

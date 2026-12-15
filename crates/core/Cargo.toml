@@ -1,0 +1,22 @@
+[package]
+name = "afflux-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+afflux-domain = { version = "0.0.1", path = "../domain" }
+afflux-store = { version = "0.0.1", path = "../store" }
+bytes.workspace = true
+reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+afflux-testserver = { path = "../../testserver" }
+tempfile = "3.27.0"

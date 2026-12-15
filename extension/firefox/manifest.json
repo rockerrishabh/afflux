@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Afflux Download Manager",
+  "version": "0.0.1",
+  "description": "Capture downloads into Afflux.",
+  "permissions": ["downloads", "nativeMessaging", "storage", "cookies", "menus"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_title": "Afflux Gate 5 Ping"
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "afflux@afflux.invalid",
+      "strict_min_version": "115.0",
+      "update_url": "https://github.com/afflux/afflux/releases/latest/download/updates.json"
+    }
+  }
+}

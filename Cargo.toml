@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/domain",
+    "crates/store",
+    "crates/core",
+    "testserver",
+    "crates/ipc",
+    "crates/native-host",
+    "crates/media",
+    "crates/android-ffi",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.89"
+
+[workspace.dependencies]
+afflux-domain = { path = "crates/domain" }
+
+argon2 = "0.6.0"
+bytes = "1.12.2"
+chacha20poly1305 = "0.11.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "http1", "server"] }
+proptest = "1.12.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+    "stream",
+] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+url = "2.5.9"

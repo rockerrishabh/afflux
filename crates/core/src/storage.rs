@@ -1,0 +1,341 @@
+use afflux_domain::{DownloadId, Generation, SegmentError, SegmentId, SegmentLease};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum WriterError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("segment error: {0}")]
+    Segment(#[from] SegmentError),
+    #[error("unknown segment {0}")]
+    UnknownSegment(SegmentId),
+    #[error("writer thread disconnected")]
+    Disconnected,
+}
+
+/// Abstract durable write target enabling real OS files and Phase 0 power-cut simulation.
+pub trait WriteTarget: Send {
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    fn sync_data(&mut self) -> io::Result<()>;
+}
+
+pub struct OsFileTarget {
+    file: File,
+}
+
+impl OsFileTarget {
+    pub fn open_or_create(path: &Path, expected_len: u64) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let current_len = file.metadata()?.len();
+        if current_len != expected_len {
+            file.set_len(expected_len)?;
+        }
+        Ok(Self { file })
+    }
+}
+
+impl WriteTarget for OsFileTarget {
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut written = 0usize;
+            while written < buf.len() {
+                let n = self
+                    .file
+                    .seek_write(&buf[written..], offset + written as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "seek_write returned 0",
+                    ));
+                }
+                written += n;
+            }
+            Ok(())
+        }
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+/// Simulates sudden power loss by discarding all bytes written since the last `sync_data()`.
+#[derive(Debug, Clone)]
+pub struct PowerCutSimTarget {
+    durable: Arc<Mutex<Vec<u8>>>,
+    unflushed: Vec<u8>,
+}
+
+impl PowerCutSimTarget {
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        Self {
+            durable: Arc::new(Mutex::new(vec![0u8; len])),
+            unflushed: vec![0u8; len],
+        }
+    }
+
+    #[must_use]
+    pub fn durable_handle(&self) -> Arc<Mutex<Vec<u8>>> {
+        Arc::clone(&self.durable)
+    }
+}
+
+impl WriteTarget for PowerCutSimTarget {
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let start = offset as usize;
+        let end = start + buf.len();
+        if end > self.unflushed.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "past simulated file end",
+            ));
+        }
+        self.unflushed[start..end].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        let mut guard = self.durable.lock().unwrap();
+        guard.copy_from_slice(&self.unflushed);
+        Ok(())
+    }
+}
+
+struct ByteBudget {
+    max_bytes: usize,
+    used_bytes: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ByteBudget {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            used_bytes: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self, bytes: usize) {
+        let mut guard = self.used_bytes.lock().unwrap();
+        while *guard > 0 && *guard + bytes > self.max_bytes {
+            guard = self.cv.wait(guard).unwrap();
+        }
+        *guard += bytes;
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut guard = self.used_bytes.lock().unwrap();
+        *guard = guard.saturating_sub(bytes);
+        self.cv.notify_all();
+    }
+}
+
+enum WriterCmd {
+    Write {
+        generation: Generation,
+        segment_id: SegmentId,
+        offset: u64,
+        data: Vec<u8>,
+        reply: mpsc::SyncSender<Result<u64, WriterError>>,
+    },
+    FenceSegment {
+        generation: Generation,
+        segment_id: SegmentId,
+        new_end_exclusive: u64,
+        reply: mpsc::SyncSender<Result<u64, WriterError>>,
+    },
+    SyncBarrier {
+        reply: mpsc::SyncSender<Result<Vec<(SegmentId, u64)>, WriterError>>,
+    },
+    Shutdown,
+}
+
+/// Fenced, byte-bounded blocking writer enforcing `I-01`, `I-02`, `I-03`, and `I-13`.
+pub struct FencedWriter {
+    tx: SyncSender<WriterCmd>,
+    budget: Arc<ByteBudget>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl FencedWriter {
+    #[must_use]
+    pub fn spawn<T: WriteTarget + 'static>(
+        download_id: DownloadId,
+        leases: Vec<SegmentLease>,
+        mut target: T,
+        max_queued_bytes: usize,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(256);
+        let budget = ByteBudget::new(max_queued_bytes.max(4096));
+        let worker_budget = Arc::clone(&budget);
+
+        let join = thread::spawn(move || {
+            let mut seg_map: HashMap<SegmentId, SegmentLease> =
+                leases.into_iter().map(|l| (l.segment_id, l)).collect();
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WriterCmd::Write {
+                        generation,
+                        segment_id,
+                        offset,
+                        data,
+                        reply,
+                    } => {
+                        let len = data.len();
+                        let res = (|| {
+                            let lease = seg_map
+                                .get_mut(&segment_id)
+                                .ok_or(WriterError::UnknownSegment(segment_id))?;
+                            if lease.download_id != download_id {
+                                return Err(WriterError::UnknownSegment(segment_id));
+                            }
+                            let next_cursor = lease.authorize_write(
+                                generation,
+                                offset,
+                                len,
+                                lease.committed_cursor,
+                            )?;
+                            target.write_all_at(offset, &data)?;
+                            lease.committed_cursor = next_cursor;
+                            Ok(next_cursor)
+                        })();
+                        worker_budget.release(len);
+                        let _ = reply.send(res);
+                    }
+                    WriterCmd::FenceSegment {
+                        generation,
+                        segment_id,
+                        new_end_exclusive,
+                        reply,
+                    } => {
+                        let res = (|| {
+                            let lease = seg_map
+                                .get_mut(&segment_id)
+                                .ok_or(WriterError::UnknownSegment(segment_id))?;
+                            if lease.generation != generation {
+                                return Err(WriterError::Segment(SegmentError::StaleGeneration {
+                                    expected: lease.generation,
+                                    actual: generation,
+                                }));
+                            }
+                            if new_end_exclusive < lease.committed_cursor
+                                || new_end_exclusive > lease.end_exclusive
+                            {
+                                return Err(WriterError::Segment(SegmentError::InvalidBounds {
+                                    start: lease.start,
+                                    end_exclusive: lease.end_exclusive,
+                                    committed_cursor: new_end_exclusive,
+                                }));
+                            }
+                            lease.end_exclusive = new_end_exclusive;
+                            Ok(lease.committed_cursor)
+                        })();
+                        let _ = reply.send(res);
+                    }
+                    WriterCmd::SyncBarrier { reply } => {
+                        let res = target.sync_data().map_err(WriterError::from).map(|()| {
+                            let mut snap: Vec<(SegmentId, u64)> = seg_map
+                                .values()
+                                .map(|l| (l.segment_id, l.committed_cursor))
+                                .collect();
+                            snap.sort_by_key(|(id, _)| *id);
+                            snap
+                        });
+                        let _ = reply.send(res);
+                    }
+                    WriterCmd::Shutdown => break,
+                }
+            }
+        });
+
+        Self {
+            tx,
+            budget,
+            join: Some(join),
+        }
+    }
+
+    pub fn write_chunk(
+        &self,
+        generation: Generation,
+        segment_id: SegmentId,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<u64, WriterError> {
+        let len = data.len();
+        self.budget.acquire(len);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(WriterCmd::Write {
+                generation,
+                segment_id,
+                offset,
+                data,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.budget.release(len);
+            return Err(WriterError::Disconnected);
+        }
+        reply_rx.recv().map_err(|_| WriterError::Disconnected)?
+    }
+
+    pub fn fence_segment(
+        &self,
+        generation: Generation,
+        segment_id: SegmentId,
+        new_end_exclusive: u64,
+    ) -> Result<u64, WriterError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriterCmd::FenceSegment {
+                generation,
+                segment_id,
+                new_end_exclusive,
+                reply: reply_tx,
+            })
+            .map_err(|_| WriterError::Disconnected)?;
+        reply_rx.recv().map_err(|_| WriterError::Disconnected)?
+    }
+
+    pub fn sync_barrier(&self) -> Result<Vec<(SegmentId, u64)>, WriterError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriterCmd::SyncBarrier { reply: reply_tx })
+            .map_err(|_| WriterError::Disconnected)?;
+        reply_rx.recv().map_err(|_| WriterError::Disconnected)?
+    }
+}
+
+impl Drop for FencedWriter {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WriterCmd::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}

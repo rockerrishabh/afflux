@@ -1,0 +1,21 @@
+[package]
+name = "afflux-native-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+afflux-ipc = { version = "0.0.1", path = "../ipc" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0.157"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

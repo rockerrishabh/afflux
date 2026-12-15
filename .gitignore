@@ -1,0 +1,35 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / WebExtension / Desktop UI
+node_modules/
+dist/
+.vite/
+extension/dist/
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/build/
+apps/android/*/build/
+.idea/
+apps/android/local.properties
+*.apk
+*.aab
+*.so
+*.keystore
+*.jks
+apps/android/keystore.properties
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/java/uniffi/
+
+# Local runtime & secrets
+*.db
+*.db-shm
+*.db-wal
+*.part
+*.key
+.env
+.DS_Store
+Thumbs.db

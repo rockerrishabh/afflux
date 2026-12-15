@@ -1,0 +1,9 @@
+pub mod lock;
+pub mod protocol;
+pub mod transport;
+
+pub use lock::{DataDirLock, LockError};
+pub use protocol::{CodecError, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION};
+pub use transport::{
+    IpcEndpoint, TransportError, client_roundtrip, client_roundtrip_with_version, handle_ipc_stream,
+};
