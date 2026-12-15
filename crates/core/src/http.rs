@@ -191,6 +191,10 @@ impl DownloadOutcome {
     }
 }
 
+fn failpoint_hit(name: &str) -> bool {
+    std::env::var("AFFLUX_FAILPOINT").ok().as_deref() == Some(name)
+}
+
 pub fn build_http1_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .http1_only()
@@ -731,7 +735,15 @@ async fn run_segments_inner(
                       writer: &FencedWriter|
      -> Result<Vec<(afflux_domain::SegmentId, u64)>, EngineError> {
         let snap = writer.sync_barrier()?;
+        // Deterministic crash-injection points for the 100-kill suite
+        // (enabled only via AFFLUX_FAILPOINT env; see cli kill_suite test).
+        if failpoint_hit("after-sync-before-commit") {
+            std::process::exit(137);
+        }
         store.commit_segment_cursors(spec.download_id, spec.generation, &snap)?;
+        if failpoint_hit("after-commit") {
+            std::process::exit(137);
+        }
         if let Some(cb) = &opts.on_progress {
             cb(committed_bytes(&snap), spec.total_len);
         }
@@ -863,7 +875,13 @@ async fn run_segments_inner(
         sha256_hex,
         collision_policy: CollisionPolicy::FailOnConflict,
     };
+    if failpoint_hit("before-finalize-intent") {
+        std::process::exit(137);
+    }
     store.record_finalization_intent(&intent)?;
+    if failpoint_hit("after-finalize-intent") {
+        std::process::exit(137);
+    }
     finalize_intent(store, &intent)?;
     match store.job_state(spec.download_id)? {
         Some(JobState::Complete) => Ok(DownloadOutcome::Completed(expected_len)),

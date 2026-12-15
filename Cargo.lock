@@ -46,6 +46,7 @@ dependencies = [
  "afflux-store",
  "afflux-testserver",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
