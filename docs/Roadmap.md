@@ -137,7 +137,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 - [x] Local IPC (`crates/ipc`: Windows named pipe / Unix socket, current-user scoped, protocol version check) and exclusive data-directory file lock *(Verified 2026-12-15: protocol v2 handshake, per-data-dir daemon endpoint, `DataDirLock` held by `affluxd` + mutating CLI commands, service commands Add/List/Pause/Resume/Remove/Shutdown over IPC)*
 - [ ] `afflux` CLI (`add`, `list`, `pause`, `resume`, `remove`, JSON output) and `affluxd` headless entry point for Phase 1 standalone runs *(Progress 2026-12-15: daemon-backed `afflux` (auto-spawns `affluxd`, `stop` command, direct fallback) + long-lived `affluxd` IPC daemon with `--once` mode; kill-daemon → checkpoint → resume e2e-tested)*
 
-**Done when:** all invariants (`I-01`..`I-15`) pass layered verification (unit, property-based, fault injection, deterministic stage crash recovery, 100-kill test, and power-cut simulation).
+**Done when:** all invariants (`I-01`..`I-15`) pass layered verification (unit, property-based, fault injection, deterministic stage crash recovery, 100-kill test, and power-cut simulation). *(Progress 2026-12-15: 100-kill suite implemented and passing (env-gated locally, dedicated CI job; deterministic `AFFLUX_FAILPOINT` exits cover sync/commit/finalize windows, plus seeded transfer kills, cross-volume publication, and retry-path kills — final SHA-256 + SQLite integrity asserted every iteration). Remaining for the gate: proxies/credentials/IP-selection, coalesced service events + dedicated writer connection, dynamic segmentation, expired-link refresh beyond manual `--url`, and expanded power-cut simulation coverage.)*
 
 ## Phase 2: Desktop app (v0.2–v0.3)
 
