@@ -41,11 +41,12 @@ class MainActivity : ComponentActivity() {
         val crashFile = filesDir.resolve("last-crash.txt")
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            runCatching {
+            try {
                 crashFile.writeText(
                     "Uncaught on ${thread.name}: ${throwable.javaClass.name}: ${throwable.message}\n" +
                         throwable.stackTraceToString().take(1200),
                 )
+            } catch (_: Throwable) {
             }
             prevHandler?.uncaughtException(thread, throwable)
         }
@@ -89,8 +90,9 @@ class MainActivity : ComponentActivity() {
                                     "SAF probe: seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging}"
                                 } ?: "SAF returned null ParcelFileDescriptor"
                             } finally {
-                                runCatching {
+                                try {
                                     DocumentsContract.deleteDocument(contentResolver, uri)
+                                } catch (_: Throwable) {
                                 }
                             }
                         }.getOrElse { "SAF probe error: ${it.javaClass.simpleName}: ${it.message}" }
@@ -146,7 +148,10 @@ class MainActivity : ComponentActivity() {
                                         "MediaStore probe: seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging}"
                                     } ?: "MediaStore returned null ParcelFileDescriptor"
                                 } finally {
-                                    runCatching { contentResolver.delete(uri, null, null) }
+                                    try {
+                                        contentResolver.delete(uri, null, null)
+                                    } catch (_: Throwable) {
+                                    }
                                 }
                             }.getOrElse { "MediaStore probe error: ${it.javaClass.simpleName}: ${it.message}" }
                         }) {

@@ -69,14 +69,16 @@ class AffluxUserInitiatedJobService : JobService() {
             runGate6TransferLoop(
                 this,
                 notifyProgress = { tick, total ->
-                    runCatching {
+                    try {
                         builder.setContentText("Running UIDT job $tick/$total")
                             .setProgress(total, tick, false)
                         mgr.notify(UIDT_JOB_ID, builder.build())
+                    } catch (err: Throwable) {
+                        Log.w(GATE6_TAG, "notifyProgress failed", err)
                     }
                 },
                 onDone = {
-                    runCatching {
+                    try {
                         val doneNotif = NotificationCompat.Builder(this, CHANNEL_ID)
                             .setContentTitle("Afflux Gate 6 Complete")
                             .setContentText("Finished 15/15 ticks")
@@ -84,6 +86,8 @@ class AffluxUserInitiatedJobService : JobService() {
                             .setOngoing(false)
                             .build()
                         mgr.notify(UIDT_JOB_ID + 1, doneNotif)
+                    } catch (err: Throwable) {
+                        Log.w(GATE6_TAG, "completion notification failed", err)
                     }
                     jobFinished(params, false)
                 },
