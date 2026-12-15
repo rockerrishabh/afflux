@@ -210,6 +210,37 @@ class MainActivity : ComponentActivity() {
                         }) {
                             Text("Gate 7: Reopen Saved SAF URI")
                         }
+                        OutlinedButton(onClick = {
+                            val rawUri = safUriFile.takeIf { it.exists() }?.readText()?.trim()
+                            if (rawUri.isNullOrEmpty()) {
+                                status = "Gate 7 revoke: no saved SAF URI yet — tap Pick & Persist SAF URI first"
+                                return@OutlinedButton
+                            }
+                            val uri = Uri.parse(rawUri)
+                            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            val releaseMsg = runCatching {
+                                contentResolver.releasePersistableUriPermission(uri, flags)
+                                "released"
+                            }.getOrElse { "release failed: ${it.javaClass.simpleName}: ${it.message}" }
+                            status = runCatching {
+                                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                                    val report = probeFdCapabilities(pfd.fd)
+                                    "Gate 7 revoke+reopen ok ($releaseMsg): seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging} (URI=$rawUri) — provider reopened despite release"
+                                } ?: "Gate 7 revoke recovery: state=Waiting for storage permission (null FD)"
+                            }.getOrElse { err ->
+                                val stagingFile = filesDir.resolve("gate7-staging-fallback.part")
+                                val stagingOk = runCatching {
+                                    stagingFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                                    val len = stagingFile.length()
+                                    stagingFile.delete()
+                                    len == 4L
+                                }.getOrDefault(false)
+                                "Gate 7 recovery ok ($releaseMsg): state=Waiting for storage permission (${err.javaClass.simpleName}: ${err.message}); app-staging fallback=${if (stagingOk) "ready" else "failed"}"
+                            }
+                        }) {
+                            Text("Gate 7: Revoke Saved URI & Reopen")
+                        }
                         Button(onClick = {
                             status = "Gate 8: Updating yt-dlp & fetching video..."
                             Thread {
