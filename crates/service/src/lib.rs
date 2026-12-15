@@ -133,6 +133,9 @@ async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> 
             .map(|job| job.is_some())
             .unwrap_or(false);
         let opts = DownloadOptions {
+            segments_count: fresh
+                .as_ref()
+                .map_or(DEFAULT_SEGMENTS, |s| s.segments.max(1)),
             checkpoint_interval: Duration::from_millis(250),
             stall_timeout: policy.stall_timeout,
             rate_limiter: rate_limit_bps
