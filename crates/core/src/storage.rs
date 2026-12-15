@@ -158,7 +158,7 @@ pub enum PublishOutcome {
 pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOutcome> {
     #[cfg(unix)]
     {
-        return match std::fs::link(src, dest) {
+        return match std::fs::hard_link(src, dest) {
             Ok(()) => {
                 std::fs::remove_file(src)?;
                 Ok(PublishOutcome::Published)
@@ -190,10 +190,10 @@ pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOut
             return Ok(PublishOutcome::Published);
         }
         let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
+        match err.raw_os_error() {
             Some(80) | Some(183) => Ok(PublishOutcome::Conflict), // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
             _ => Err(err),
-        };
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -1,19 +1,18 @@
+pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
 use crate::rate_limit::TokenBucket;
-use crate::storage::{FencedWriter, OsFileTarget, PublishOutcome, WriterError, publish_no_clobber};
+use crate::storage::{FencedWriter, OsFileTarget, WriterError};
 use afflux_domain::http::{
     HttpRangeResponse, RepresentationIdentity, ResumeDecision, evaluate_ranged_response,
 };
 use afflux_domain::segment::partition_static;
 use afflux_domain::{
-    CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, ReconciliationDecision,
-    SegmentLease, reconcile_finalizing,
+    CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, SegmentLease,
 };
 use afflux_store::{NewHttpJob, Store, StoreError};
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
     LAST_MODIFIED, RANGE,
 };
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,92 +49,6 @@ pub enum EngineError {
 
 /// Sentinel `end_exclusive` for unknown-length single-stream segments.
 pub const UNBOUNDED_END: u64 = i64::MAX as u64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashKind {
-    Sha256,
-    Sha1,
-    Md5,
-    Blake3,
-}
-
-impl HashKind {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Sha256 => "sha256",
-            Self::Sha1 => "sha1",
-            Self::Md5 => "md5",
-            Self::Blake3 => "blake3",
-        }
-    }
-
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "sha256" | "sha-256" => Some(Self::Sha256),
-            "sha1" | "sha-1" => Some(Self::Sha1),
-            "md5" => Some(Self::Md5),
-            "blake3" => Some(Self::Blake3),
-            _ => None,
-        }
-    }
-}
-
-/// Streams `path` through the selected hash algorithm, returning lowercase hex.
-pub fn compute_hash_file(kind: HashKind, path: &Path) -> Result<String, EngineError> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut buf = [0u8; 64 * 1024];
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    Ok(match kind {
-        HashKind::Sha256 => {
-            let mut hasher = Sha256::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex(&hasher.finalize())
-        }
-        HashKind::Sha1 => {
-            use sha1::Digest as _;
-            let mut hasher = sha1::Sha1::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hex(&hasher.finalize())
-        }
-        HashKind::Md5 => {
-            let mut ctx = md5::Context::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                ctx.consume(&buf[..n]);
-            }
-            hex(&ctx.finalize().0)
-        }
-        HashKind::Blake3 => {
-            let mut hasher = blake3::Hasher::new();
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            hasher.finalize().to_hex().to_string()
-        }
-    })
-}
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
@@ -711,13 +624,15 @@ async fn run_segments_inner(
         }
         handles.push(tokio::spawn(download_one_segment(
             client.clone(),
-            spec.url.clone(),
-            spec.prior_identity.clone(),
-            spec.accepts_ranges,
-            *lease,
-            Arc::clone(&writer),
-            Arc::clone(&origin_sem),
-            opts.clone(),
+            SegmentTask {
+                url: spec.url.clone(),
+                prior: spec.prior_identity.clone(),
+                accepts_ranges: spec.accepts_ranges,
+                lease: *lease,
+                writer: Arc::clone(&writer),
+                origin_sem: Arc::clone(&origin_sem),
+                opts: opts.clone(),
+            },
         )));
     }
 
@@ -913,8 +828,7 @@ pub async fn download_static_segmented(
     }
 }
 
-async fn download_one_segment(
-    client: reqwest::Client,
+struct SegmentTask {
     url: String,
     prior: RepresentationIdentity,
     accepts_ranges: bool,
@@ -922,7 +836,21 @@ async fn download_one_segment(
     writer: Arc<FencedWriter>,
     origin_sem: Arc<Semaphore>,
     opts: DownloadOptions,
+}
+
+async fn download_one_segment(
+    client: reqwest::Client,
+    task: SegmentTask,
 ) -> Result<(), EngineError> {
+    let SegmentTask {
+        url,
+        prior,
+        accepts_ranges,
+        lease,
+        writer,
+        origin_sem,
+        opts,
+    } = task;
     let cancel = &opts.cancel;
     let stall_timeout = opts.stall_timeout;
     let _permit = origin_sem
@@ -1052,132 +980,4 @@ async fn download_one_segment(
         )));
     }
     Ok(())
-}
-
-pub fn finalize_intent(store: &mut Store, intent: &FinalizationIntent) -> Result<(), EngineError> {
-    let staging = Path::new(&intent.staging_path);
-    let dest = Path::new(&intent.destination_path);
-
-    let partial_exists = staging.exists();
-    let dest_exists = dest.exists();
-    let dest_matches = if dest_exists {
-        verify_file(dest, intent.expected_len, intent.sha256_hex.as_deref())?
-    } else {
-        false
-    };
-
-    match reconcile_finalizing(partial_exists, dest_exists, dest_matches) {
-        ReconciliationDecision::RetryFinalization => {
-            if !verify_file(staging, intent.expected_len, intent.sha256_hex.as_deref())? {
-                store.set_job_state(intent.download_id, intent.generation, JobState::Failed)?;
-                return Err(EngineError::ChecksumMismatch);
-            }
-            // Atomic no-clobber publication: a destination that appears in the
-            // gap is preserved and reported as a conflict, never overwritten.
-            match publish_no_clobber(staging, dest) {
-                Ok(PublishOutcome::Published) => {}
-                Ok(PublishOutcome::Conflict) => {
-                    store.set_job_state(
-                        intent.download_id,
-                        intent.generation,
-                        JobState::DestinationConflict,
-                    )?;
-                    return Ok(());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                    // Different volumes: copy to a unique temp file on the
-                    // destination volume, sync + verify, then publish.
-                    let parent = dest.parent().unwrap_or(Path::new("."));
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    let tmp = parent.join(format!(
-                        ".afflux-tmp-{}-{}-{nanos}",
-                        std::process::id(),
-                        intent.download_id.0
-                    ));
-                    let copied = (|| -> std::io::Result<bool> {
-                        std::fs::copy(staging, &tmp)?;
-                        std::fs::File::open(&tmp)?.sync_all()?;
-                        verify_file(&tmp, intent.expected_len, intent.sha256_hex.as_deref())
-                    })();
-                    match copied {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            store.set_job_state(
-                                intent.download_id,
-                                intent.generation,
-                                JobState::Failed,
-                            )?;
-                            return Err(EngineError::ChecksumMismatch);
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            return Err(e.into());
-                        }
-                    }
-                    match publish_no_clobber(&tmp, dest) {
-                        Ok(PublishOutcome::Published) => {
-                            std::fs::remove_file(staging)?;
-                        }
-                        Ok(PublishOutcome::Conflict) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            store.set_job_state(
-                                intent.download_id,
-                                intent.generation,
-                                JobState::DestinationConflict,
-                            )?;
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            return Err(e.into());
-                        }
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-            store.set_job_state(intent.download_id, intent.generation, JobState::Complete)?;
-        }
-        ReconciliationDecision::MarkComplete => {
-            store.set_job_state(intent.download_id, intent.generation, JobState::Complete)?;
-        }
-        ReconciliationDecision::EnterDestinationConflict => {
-            store.set_job_state(
-                intent.download_id,
-                intent.generation,
-                JobState::DestinationConflict,
-            )?;
-        }
-        ReconciliationDecision::InvestigateOrFail | ReconciliationDecision::MarkMissingOrFailed => {
-            store.set_job_state(intent.download_id, intent.generation, JobState::Failed)?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_file(path: &Path, expected_len: u64, sha256_hex: Option<&str>) -> std::io::Result<bool> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() != expected_len {
-        return Ok(false);
-    }
-    if let Some(expected_hex) = sha256_hex {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest = hasher.finalize();
-        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        return Ok(actual.eq_ignore_ascii_case(expected_hex));
-    }
-    Ok(true)
 }

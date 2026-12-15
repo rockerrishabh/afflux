@@ -229,7 +229,7 @@ async fn kill_suite_100() {
     let mut lcg: u64 = 0x1234_5678_9abc_def0;
     let mut next_frac = move |max_pct: u64| {
         lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((lcg >> 33) % (max_pct - 9) + 10) as u64 // 10..=max_pct percent
+        (lcg >> 33) % (max_pct - 9) + 10 // 10..=max_pct percent
     };
 
     for (idx, scenario) in scenarios.into_iter().enumerate() {
@@ -295,13 +295,12 @@ async fn kill_suite_100() {
 
         match scenario {
             Scenario::Transfer { .. } | Scenario::CrossVolume => {
-                let job_id = poll_until(
+                poll_until(
                     || newest_job_id(&data, prev_max_id).is_some(),
                     Duration::from_secs(20),
                     "job row",
                 )
                 .await;
-                let _ = job_id;
                 let job_id = newest_job_id(&data, prev_max_id).unwrap();
                 let cap_pct = if segments >= 8 || matches!(scenario, Scenario::CrossVolume) {
                     60

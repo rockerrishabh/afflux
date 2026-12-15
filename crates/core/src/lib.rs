@@ -1,3 +1,4 @@
+pub mod finalize;
 pub mod http;
 pub mod path_safety;
 pub mod rate_limit;
