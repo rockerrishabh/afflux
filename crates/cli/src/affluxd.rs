@@ -215,6 +215,11 @@ async fn run_daemon() -> Result<i32, CliError> {
     std::fs::write(&pid_path, std::process::id().to_string())?;
 
     let policy = RetryPolicy {
+        stall_timeout: std::env::var("AFFLUX_STALL_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(RetryPolicy::default().stall_timeout),
         global_rate_bps: std::env::var("AFFLUX_GLOBAL_LIMIT_BPS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
