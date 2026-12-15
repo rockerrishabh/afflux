@@ -126,7 +126,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 **Network**
 
-- [ ] Global, per-download, and per-connection token-bucket speed limits on body reads
+- [ ] Global, per-download, and per-connection token-bucket speed limits on body reads *(Progress 2026-12-15: hierarchical token buckets in `crates/core` applied per-connection → per-download → global on body reads (stall clock measures inter-chunk gaps only, so throttle waits never trip it); daemon-wide limits via `AFFLUX_GLOBAL_LIMIT_BPS`/`AFFLUX_CONNECTION_LIMIT_BPS`, per-download via `--limit-rate` on `add`/`resume`; timing-tested at service and CLI level)*
 - [ ] HTTP, HTTPS and SOCKS5 proxies, system proxy (full PAC deferred to v1.x)
 - [ ] Per-download isolated credential contexts (Basic/Digest login, bearer tokens, cookies, custom headers; origin-scoped across redirects)
 - [ ] IPv4/IPv6 selection
