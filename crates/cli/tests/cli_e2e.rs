@@ -232,8 +232,17 @@ async fn second_daemon_rejected_while_first_holds_lock() {
         .expect("spawn affluxd");
     let _pid = wait_for_pidfile(data.path()).await;
 
-    // Read-only list works while the daemon holds the lock.
-    let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+    // Read-only list works while the daemon holds the lock. Poll until the
+    // daemon is fully serving: during startup list may take the direct-store
+    // fallback and race the daemon's own store open/migrations.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let out = loop {
+        let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+        if out.status.success() || std::time::Instant::now() >= deadline {
+            break out;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     assert!(
         out.status.success(),
         "{}",
