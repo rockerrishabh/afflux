@@ -1,18 +1,33 @@
 name: Release
 
-# Tag-driven releases:
-#   ext-vX.Y.Z  -> Mozilla-signed (unlisted) Firefox extension + self-hosted updates.json
-#   vX.Y.Z      -> afflux/affluxd binaries (Win/Linux/macOS) + signed Android release APK
+# Tag-driven releases with a consolidated publish step:
+#   ext-vX.Y.Z        Mozilla-signed (unlisted) Firefox extension + updates.json
+#   ext-vX.Y.Z-rc.N   same, as GitHub prerelease (still AMO-signed; burns the version)
+#   vX.Y.Z            afflux/affluxd/native-host binaries (Win/Linux/macOS) + signed Android APK
+#   vX.Y.Z-rc.N       same, as GitHub prerelease (--latest=false)
+# Manual rehearsal: workflow_dispatch with a tag input and dry_run=true uploads
+# artifacts only and never creates/edits a GitHub release.
 #
 # Required secrets (Settings -> Secrets and variables -> Actions):
 #   WEB_EXT_API_KEY / WEB_EXT_API_SECRET   AMO API credentials (extension signing)
-#   AFFLUX_KEYSTORE_BASE64                 base64-encoded Android release keystore (optional; Android job skips with a warning when unset)
+#   AFFLUX_KEYSTORE_BASE64                 base64-encoded Android release keystore (Android job warns + skips when unset)
 #   AFFLUX_KEYSTORE_PASSWORD / AFFLUX_KEY_ALIAS / AFFLUX_KEY_PASSWORD
 # GITHUB_TOKEN is provided automatically (permissions: contents: write below).
 
 on:
   push:
     tags: ["ext-v*.*.*", "v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to rehearse (e.g. v0.1.0-rc.1 or ext-v0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Artifact-only rehearsal (do not create/edit a release)"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -21,35 +36,61 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate Tag
+    runs-on: ubuntu-26.04
+    outputs:
+      kind: ${{ steps.parse.outputs.kind }}
+      base_version: ${{ steps.parse.outputs.base_version }}
+      prerelease: ${{ steps.parse.outputs.prerelease }}
+      tag: ${{ steps.parse.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Parse and validate tag
+        id: parse
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          python3 - "$TAG" <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          tag = sys.argv[1]
+          kind = "ext" if tag.startswith("ext-v") else "app" if tag.startswith("v") else None
+          stripped = tag[6:] if kind == "ext" else tag[1:] if kind == "app" else ""
+          m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-rc\.(\d+))?", stripped)
+          if kind is None or not m:
+              print(f"::error::Tag {tag} is not ext-vX.Y.Z[-rc.N] or vX.Y.Z[-rc.N]")
+              sys.exit(1)
+          base, rc = m.group(1), m.group(2)
+          def check(path, actual):
+              if actual != base:
+                  print(f"::error::{path} version {actual} != tag base {base}")
+                  sys.exit(1)
+          if kind == "ext":
+              check("extension/package.json", json.loads(Path("extension/package.json").read_text())["version"])
+              check("extension/firefox/manifest.json", json.loads(Path("extension/firefox/manifest.json").read_text())["version"])
+              check("extension/chromium/manifest.json", json.loads(Path("extension/chromium/manifest.json").read_text())["version"])
+          else:
+              text = Path("Cargo.toml").read_text()
+              ws = re.search(r'\[workspace\.package\].*?^version = "([^"]+)"', text, re.S | re.M)
+              check("Cargo.toml [workspace.package]", ws.group(1) if ws else None)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"kind={kind}\nbase_version={base}\ntag={tag}\nprerelease={'true' if rc else 'false'}\n")
+          print(f"validated kind={kind} base={base} prerelease={bool(rc)}")
+          PY
+
   extension:
     name: Firefox Extension (unlisted)
-    if: startsWith(github.ref_name, 'ext-v')
+    needs: validate
+    if: needs.validate.outputs.kind == 'ext'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      - name: Verify tag matches extension versions
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME#ext-v}"
-          python3 - "$TAG" <<'PY'
-          import json, sys
-          from pathlib import Path
-          tag = sys.argv[1]
-          versions = {
-              "extension/package.json": json.loads(Path("extension/package.json").read_text())["version"],
-              "extension/firefox/manifest.json": json.loads(Path("extension/firefox/manifest.json").read_text())["version"],
-              "extension/chromium/manifest.json": json.loads(Path("extension/chromium/manifest.json").read_text())["version"],
-          }
-          mismatched = {p: v for p, v in versions.items() if v != tag}
-          if mismatched:
-              print(f"::error::Tag ext-v{tag} does not match versions: {mismatched}")
-              sys.exit(1)
-          print(f"Extension version {tag} verified")
-          PY
-          echo "EXT_VERSION=$TAG" >> "$GITHUB_ENV"
       - name: Build unsigned extension
         working-directory: extension
         run: |
@@ -64,13 +105,15 @@ jobs:
             echo "::error::WEB_EXT_API_KEY / WEB_EXT_API_SECRET secrets are not set (see workflow header)."
             exit 1
           fi
-          npx --yes web-ext sign \
+          npx --yes web-ext@10.10.0 sign \
             --source-dir extension/dist/firefox \
             --artifacts-dir extension/dist/signed \
             --channel unlisted \
             --api-key "$WEB_EXT_API_KEY" \
             --api-secret "$WEB_EXT_API_SECRET"
       - name: Package signed XPI and generate updates.json
+        env:
+          EXT_VERSION: ${{ needs.validate.outputs.base_version }}
         shell: bash
         run: |
           mkdir -p dist/release-out
@@ -90,23 +133,15 @@ jobs:
           Path("dist/release-out/updates.json").write_text(json.dumps(updates, indent=2) + "\n")
           print(f"updates.json generated for {version} sha256:{digest}")
           PY
-      - name: Publish GitHub release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Afflux Firefox extension ${EXT_VERSION}" \
-            --notes "Unlisted Mozilla-signed Firefox extension ${EXT_VERSION} (self-hosted updates via update_url)." || true
-          gh release upload "$GITHUB_REF_NAME" \
-            "dist/release-out/afflux-firefox-${EXT_VERSION}.xpi" \
-            dist/release-out/updates.json \
-            --repo "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ext-release
+          path: dist/release-out/
 
   binaries:
     name: CLI Binaries (${{ matrix.os }})
-    if: startsWith(github.ref_name, 'v') && !startsWith(github.ref_name, 'ext-v')
+    needs: validate
+    if: needs.validate.outputs.kind == 'app'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -120,52 +155,39 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-binaries
-      - name: Verify tag matches workspace version
+      - name: Build afflux, affluxd, afflux-native-host
+        run: cargo build --release -p afflux-cli -p afflux-native-host --bins
+      - name: Package and verify archive contents
+        env:
+          BIN_VERSION: ${{ needs.validate.outputs.base_version }}
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          python3 - "$TAG" <<'PY'
-          import re, sys
-          from pathlib import Path
-          tag = sys.argv[1]
-          text = Path("Cargo.toml").read_text()
-          match = re.search(r'\[workspace\.package\].*?^version = "([^"]+)"', text, re.S | re.M)
-          ws_version = match.group(1) if match else None
-          if ws_version != tag:
-              print(f"::error::Tag v{tag} does not match workspace version {ws_version} in Cargo.toml")
-              sys.exit(1)
-          print(f"Workspace version {tag} verified")
-          PY
-          echo "BIN_VERSION=$TAG" >> "$GITHUB_ENV"
-      - name: Build afflux and affluxd
-        run: cargo build --release -p afflux-cli --bin afflux --bin affluxd
-      - name: Package binaries
-        shell: bash
-        run: |
+          set -euo pipefail
           mkdir -p dist/release-out/stage
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/afflux.exe target/release/affluxd.exe dist/release-out/stage/
+            cp target/release/afflux.exe target/release/affluxd.exe target/release/afflux-native-host.exe dist/release-out/stage/
+            tar -a -cf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" -C dist/release-out/stage afflux.exe affluxd.exe afflux-native-host.exe
+            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip"
+            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "afflux.exe"
+            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "affluxd.exe"
+            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "afflux-native-host.exe"
           else
-            cp target/release/afflux target/release/affluxd dist/release-out/stage/
+            cp target/release/afflux target/release/affluxd target/release/afflux-native-host dist/release-out/stage/
+            tar -czf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" -C dist/release-out/stage afflux affluxd afflux-native-host
+            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz"
+            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "afflux"
+            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "affluxd"
+            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "afflux-native-host"
           fi
-          tar -czf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" -C dist/release-out/stage afflux affluxd afflux.exe affluxd.exe 2>/dev/null \
-            || tar -czf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" -C dist/release-out/stage afflux affluxd
-      - name: Publish GitHub release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Afflux ${BIN_VERSION}" \
-            --notes "Afflux ${BIN_VERSION} CLI binaries (afflux, affluxd)." || true
-          gh release upload "$GITHUB_REF_NAME" \
-            "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" \
-            --repo "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binaries-${{ matrix.os }}
+          path: dist/release-out/afflux-${{ needs.validate.outputs.base_version }}-*
 
   android:
     name: Android Release APK
-    if: startsWith(github.ref_name, 'v') && !startsWith(github.ref_name, 'ext-v')
+    needs: validate
+    if: needs.validate.outputs.kind == 'app'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,19 +231,117 @@ jobs:
         if: env.SKIP_ANDROID != 'true'
         env:
           AFFLUX_KEYSTORE_PASSWORD: ${{ secrets.AFFLUX_KEYSTORE_PASSWORD }}
-          AFFLUX_KEY_ALIAS: ${{ secrets.AFFLUX_KEY_ALIAS }}
+          AFFLUX_KEYSTORE_ALIAS: ${{ secrets.AFFLUX_KEY_ALIAS }}
           AFFLUX_KEY_PASSWORD: ${{ secrets.AFFLUX_KEY_PASSWORD }}
         run: python3 scripts/build_android.py --mode release
-      - name: Publish GitHub release assets
+      - name: Verify APK signatures against expected certificate
         if: env.SKIP_ANDROID != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Afflux ${GITHUB_REF_NAME#v}" \
-            --notes "Afflux ${GITHUB_REF_NAME#v} Android release APKs." || true
-          gh release upload "$GITHUB_REF_NAME" \
-            apps/android/app/build/outputs/apk/release/*.apk \
-            --repo "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          APKSIGNER="$(ls -d "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          EXPECTED="$(grep -v '^#' apps/android/signing-cert-sha256.txt | tr -d ' \r\n' | tr '[:lower:]' '[:upper:]')"
+          if [ -z "$EXPECTED" ]; then
+            echo "::error::Expected signing certificate fingerprint file is empty."
+            exit 1
+          fi
+          for apk in apps/android/app/build/outputs/apk/release/*.apk; do
+            echo "Verifying $apk"
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+            ACTUAL="$("$APKSIGNER" verify --print-certs "$apk" | grep -i 'SHA-256' | head -n 1 | awk '{print $NF}' | tr -d ': \r' | tr '[:lower:]' '[:upper:]')"
+            if [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "::error::$apk signer SHA-256 $ACTUAL != expected $EXPECTED (wrong keystore secret or unsigned APK)."
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.SKIP_ANDROID != 'true'
+        with:
+          name: android-apk
+          path: apps/android/app/build/outputs/apk/release/*.apk
+
+  publish:
+    name: Publish Release
+    needs: [validate, extension, binaries, android]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.validate.result == 'success' && ((needs.validate.outputs.kind == 'ext' && needs.extension.result == 'success') || (needs.validate.outputs.kind == 'app' && needs.binaries.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped'))) }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: "{ext-release,binaries-*,android-apk}"
+          path: dist/release-assets
+          merge-multiple: true
+      - name: Assemble and verify final asset set
+        env:
+          KIND: ${{ needs.validate.outputs.kind }}
+          BASE_VERSION: ${{ needs.validate.outputs.base_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/release-assets
+          ls -la
+          if [ "$KIND" = "ext" ]; then
+            test -f "afflux-firefox-${BASE_VERSION}.xpi"
+            test -f updates.json
+            python3 - <<'PY'
+          import json
+          u = json.load(open("updates.json"))
+          entry = next(iter(u["addons"].values()))["updates"][0]
+          assert entry["version"] == __import__("os").environ["BASE_VERSION"], entry
+          assert entry["update_hash"].startswith("sha256:")
+          print("updates.json ok:", entry["version"], entry["update_hash"])
+          PY
+          else
+            test -f "afflux-${BASE_VERSION}-windows-x86_64.zip"
+            tar -tzf "afflux-${BASE_VERSION}-Linux.tar.gz" | grep -qx affluxd
+            tar -tzf "afflux-${BASE_VERSION}-macOS.tar.gz" | grep -qx affluxd
+            # Keep the Firefox update channel alive across app releases:
+            # carry forward the newest ext release's updates.json so it
+            # remains served at releases/latest/download/updates.json.
+            LATEST_EXT="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[].tagName | select(startswith("ext-v"))] | sort_by(ltrimstr("ext-v") | split(".") | map(tonumber? // 0)) | last')"
+            if [ -n "$LATEST_EXT" ] && [ "$LATEST_EXT" != "null" ]; then
+              gh release download "$LATEST_EXT" --repo "$GITHUB_REPOSITORY" --pattern updates.json --dir .
+              echo "carried forward updates.json from $LATEST_EXT"
+            else
+              echo "::warning::No ext-v release found; updates.json continuity skipped."
+            fi
+          fi
+          # SHA256SUMS covers every published binary artifact (APKs optional when Android skipped).
+          shopt -s nullglob
+          files=(afflux-* *.apk)
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          KIND: ${{ needs.validate.outputs.kind }}
+          BASE_VERSION: ${{ needs.validate.outputs.base_version }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease --latest=false)
+          fi
+          NOTES="Afflux ${BASE_VERSION}."
+          if [ "$KIND" = "ext" ]; then
+            NOTES="Unlisted Mozilla-signed Firefox extension ${BASE_VERSION} (self-hosted updates via update_url https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/updates.json)."
+          else
+            CERT_FP="$(grep -v '^#' apps/android/signing-cert-sha256.txt | tr -d ' \r\n')"
+            NOTES="Afflux ${BASE_VERSION} CLI binaries (afflux, affluxd, afflux-native-host). Android signing certificate SHA-256: ${CERT_FP}."
+            if [ "$ANDROID_RESULT" != "success" ]; then
+              NOTES="${NOTES} WARNING: Android APK was not produced in this release (keystore secret missing or job skipped)."
+            fi
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Afflux ${TAG}" --notes "$NOTES" "${FLAGS[@]}"
+          fi
+          gh release upload "$TAG" dist/release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Uploaded assets:"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
