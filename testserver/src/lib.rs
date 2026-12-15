@@ -29,6 +29,7 @@ pub struct TestServerState {
     pub accepted_tcp_connections: AtomicUsize,
     pub active_connections: AtomicUsize,
     pub max_concurrent_connections: AtomicUsize,
+    pub stall_first_requests: AtomicUsize,
 }
 
 impl TestServerState {
@@ -41,11 +42,34 @@ impl TestServerState {
             accepted_tcp_connections: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
             max_concurrent_connections: AtomicUsize::new(0),
+            stall_first_requests: AtomicUsize::new(0),
         })
     }
 
     pub fn set_flipped(&self, flipped: bool) {
         self.flip_to_v2.store(flipped, Ordering::SeqCst);
+    }
+
+    /// Arms the `/stall-first/<delay_ms>` route: the next `n` GET requests
+    /// stall by `delay_ms` per chunk; subsequent requests are instant.
+    pub fn set_stall_first_requests(&self, n: usize) {
+        self.stall_first_requests.store(n, Ordering::SeqCst);
+    }
+
+    fn take_stall_token(&self) -> bool {
+        loop {
+            let cur = self.stall_first_requests.load(Ordering::SeqCst);
+            if cur == 0 {
+                return false;
+            }
+            if self
+                .stall_first_requests
+                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     #[must_use]
@@ -268,6 +292,49 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
             full_body(payload)
         };
         return builder.body(body).unwrap();
+    }
+
+    if let Some(delay_ms_str) = path.strip_prefix("/stall-first/") {
+        let stall_ms: u64 = delay_ms_str.parse().unwrap_or(2000);
+        let range = req
+            .headers()
+            .get(RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_range_header(v, total));
+        let (status, slice, content_range) = match range {
+            Some((s, e)) => (
+                StatusCode::PARTIAL_CONTENT,
+                payload.slice(s..=e),
+                Some(format!("bytes {s}-{e}/{total}")),
+            ),
+            None => (StatusCode::OK, payload.clone(), None),
+        };
+        let mut builder = Response::builder()
+            .status(status)
+            .header(ACCEPT_RANGES, "bytes")
+            .header(ETAG, &etag_val)
+            .header(LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+            .header(CONTENT_LENGTH, slice.len().to_string());
+        if let Some(cr) = content_range {
+            builder = builder.header(CONTENT_RANGE, cr);
+        }
+        if is_head {
+            return builder.body(empty_body()).unwrap();
+        }
+        let delay = if state.take_stall_token() {
+            Duration::from_millis(stall_ms)
+        } else {
+            Duration::ZERO
+        };
+        let stream = StreamAdapter(ChunkedThrottleStream {
+            data: slice,
+            cursor: 0,
+            chunk_size: 4096,
+            delay,
+            drop_after: None,
+            sleep: None,
+        });
+        return builder.body(stream.boxed()).unwrap();
     }
 
     if let Some(delay_ms_str) = path.strip_prefix("/slow/") {

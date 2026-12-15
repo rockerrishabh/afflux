@@ -14,3 +14,7 @@ afflux-store = { path = "../store" }
 reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+afflux-testserver = { path = "../../testserver" }
+tempfile = "3.27.0"

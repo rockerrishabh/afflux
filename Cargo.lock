@@ -125,7 +125,9 @@ dependencies = [
  "afflux-domain",
  "afflux-ipc",
  "afflux-store",
+ "afflux-testserver",
  "reqwest",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

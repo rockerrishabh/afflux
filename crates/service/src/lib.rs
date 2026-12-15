@@ -17,6 +17,131 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub const MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_SEGMENTS: u32 = 8;
 
+/// Retry policy for transient download failures (stalls, connection drops,
+/// premature EOF, HTTP 429/5xx). Attempts resume from durable SQLite
+/// checkpoints; fatal errors (representation invalidation, 4xx, checksum,
+/// store/writer failures) are never retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+    pub stall_timeout: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
+            stall_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+fn is_retryable(err: &EngineError) -> bool {
+    match err {
+        EngineError::Stalled(_) | EngineError::Http(_) | EngineError::Io(_) => true,
+        EngineError::UnexpectedStatus(status) => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+struct FreshSpec {
+    url: String,
+    staging_path: PathBuf,
+    destination_path: PathBuf,
+    segments: u32,
+}
+
+async fn backoff_sleep(delay: Duration, cancel: &AtomicBool) {
+    let mut remaining = delay;
+    while remaining > Duration::ZERO {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        tokio::time::sleep(slice).await;
+        remaining = remaining.saturating_sub(slice);
+    }
+}
+
+async fn run_with_retries(
+    db_path: PathBuf,
+    id: u64,
+    fresh: Option<FreshSpec>,
+    cancel: Arc<AtomicBool>,
+    policy: RetryPolicy,
+) -> Result<DownloadOutcome, String> {
+    let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
+    let client = build_http1_client().map_err(|e| e.to_string())?;
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt: u32 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let bytes = store
+                .list_jobs()
+                .map(|jobs| {
+                    jobs.iter()
+                        .find(|j| j.download_id.0 == id)
+                        .map_or(0, |j| j.bytes_committed)
+                })
+                .unwrap_or(0);
+            return Ok(DownloadOutcome::Paused(bytes));
+        }
+        let exists = store
+            .load_job(DownloadId(id))
+            .map(|job| job.is_some())
+            .unwrap_or(false);
+        let opts = DownloadOptions {
+            checkpoint_interval: Duration::from_millis(250),
+            stall_timeout: policy.stall_timeout,
+            cancel: Arc::clone(&cancel),
+            ..DownloadOptions::default()
+        };
+        let result = if exists {
+            resume_segmented(&client, &mut store, DownloadId(id), &opts).await
+        } else {
+            match &fresh {
+                Some(spec) => {
+                    download_segmented(
+                        &client,
+                        &mut store,
+                        &SegmentedDownloadRequest {
+                            download_id: DownloadId(id),
+                            generation: Generation(1),
+                            url: &spec.url,
+                            staging_path: &spec.staging_path,
+                            destination_path: &spec.destination_path,
+                            segments_count: spec.segments,
+                            per_origin_limit: 8,
+                        },
+                        &opts,
+                    )
+                    .await
+                }
+                None => Err(EngineError::JobNotFound(DownloadId(id))),
+            }
+        };
+        match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                if !is_retryable(&err) || attempt + 1 >= max_attempts {
+                    return Err(err.to_string());
+                }
+                let delay = policy
+                    .base_delay
+                    .checked_mul(1u32 << attempt.min(10))
+                    .unwrap_or(policy.max_delay)
+                    .min(policy.max_delay);
+                attempt += 1;
+                backoff_sleep(delay, &cancel).await;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ServiceError {
     #[error("io error: {0}")]
@@ -158,6 +283,7 @@ struct Actor {
     data_dir: PathBuf,
     db_path: PathBuf,
     default_download_dir: PathBuf,
+    retry_policy: RetryPolicy,
     tx: mpsc::Sender<Command>,
     shutdown_tx: watch::Sender<bool>,
     running: HashMap<u64, Running>,
@@ -201,34 +327,21 @@ impl Actor {
         );
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
+        let policy = self.retry_policy;
         tokio::spawn(async move {
-            let result: Result<DownloadOutcome, ServiceError> = async {
-                let mut store = Store::open(&db_path)?;
-                let client = build_http1_client()?;
-                let opts = DownloadOptions {
-                    segments_count: segments.max(1),
-                    checkpoint_interval: Duration::from_millis(250),
-                    cancel,
-                    ..DownloadOptions::default()
-                };
-                Ok(download_segmented(
-                    &client,
-                    &mut store,
-                    &SegmentedDownloadRequest {
-                        download_id: DownloadId(id),
-                        generation: Generation(1),
-                        url: &url,
-                        staging_path: &staging_path,
-                        destination_path: &destination_path,
-                        segments_count: segments,
-                        per_origin_limit: 8,
-                    },
-                    &opts,
-                )
-                .await?)
-            }
+            let outcome = run_with_retries(
+                db_path,
+                id,
+                Some(FreshSpec {
+                    url,
+                    staging_path,
+                    destination_path,
+                    segments,
+                }),
+                cancel,
+                policy,
+            )
             .await;
-            let outcome = result.map_err(|e: ServiceError| e.to_string());
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
     }
@@ -244,19 +357,9 @@ impl Actor {
         );
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
+        let policy = self.retry_policy;
         tokio::spawn(async move {
-            let result: Result<DownloadOutcome, ServiceError> = async {
-                let mut store = Store::open(&db_path)?;
-                let client = build_http1_client()?;
-                let opts = DownloadOptions {
-                    checkpoint_interval: Duration::from_millis(250),
-                    cancel,
-                    ..DownloadOptions::default()
-                };
-                Ok(resume_segmented(&client, &mut store, DownloadId(id), &opts).await?)
-            }
-            .await;
-            let outcome = result.map_err(|e: ServiceError| e.to_string());
+            let outcome = run_with_retries(db_path, id, None, cancel, policy).await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
     }
@@ -515,12 +618,22 @@ pub struct ServiceHandle {
 }
 
 impl ServiceHandle {
-    /// Starts the actor: reconciles the store, then auto-resumes incomplete jobs
-    /// (up to `MAX_ACTIVE_DOWNLOADS` concurrently).
+    /// Starts the actor with the default retry policy.
     pub async fn start(
         data_dir: PathBuf,
         default_download_dir: PathBuf,
         lock: DataDirLock,
+    ) -> Result<Self, ServiceError> {
+        Self::start_with_policy(data_dir, default_download_dir, lock, RetryPolicy::default()).await
+    }
+
+    /// Starts the actor: reconciles the store, then auto-resumes incomplete jobs
+    /// (up to `MAX_ACTIVE_DOWNLOADS` concurrently).
+    pub async fn start_with_policy(
+        data_dir: PathBuf,
+        default_download_dir: PathBuf,
+        lock: DataDirLock,
+        retry_policy: RetryPolicy,
     ) -> Result<Self, ServiceError> {
         std::fs::create_dir_all(data_dir.join("staging"))?;
         let db_path = data_dir.join("afflux.db");
@@ -533,6 +646,7 @@ impl ServiceHandle {
             data_dir,
             db_path,
             default_download_dir,
+            retry_policy,
             tx: tx.clone(),
             shutdown_tx,
             running: HashMap::new(),
