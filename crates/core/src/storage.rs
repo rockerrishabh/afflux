@@ -145,6 +145,66 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published,
+    Conflict,
+}
+
+/// Publishes `src` to `dest` atomically without ever replacing an existing
+/// destination. Same-volume only: cross-device destinations surface as an
+/// `io::Error` with kind `CrossesDevices` so callers can fall back to a
+/// copy-then-publish through a temporary file on the destination volume.
+pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOutcome> {
+    #[cfg(unix)]
+    {
+        return match std::fs::link(src, dest) {
+            Ok(()) => {
+                std::fs::remove_file(src)?;
+                Ok(PublishOutcome::Published)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PublishOutcome::Conflict),
+            Err(e) => Err(e),
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        fn wide(path: &Path) -> Vec<u16> {
+            let mut v: Vec<u16> = path.as_os_str().encode_wide().collect();
+            v.push(0);
+            v
+        }
+        let src_w = wide(src);
+        let dest_w = wide(dest);
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr() as windows_sys::core::PCWSTR,
+                dest_w.as_ptr() as windows_sys::core::PCWSTR,
+                MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(PublishOutcome::Published);
+        }
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(80) | Some(183) => Ok(PublishOutcome::Conflict), // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            _ => Err(err),
+        };
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if dest.exists() {
+            return Ok(PublishOutcome::Conflict);
+        }
+        std::fs::rename(src, dest)?;
+        Ok(PublishOutcome::Published)
+    }
+}
+
 /// Simulates sudden power loss by discarding all bytes written since the last `sync_data()`.
 #[derive(Debug, Clone)]
 pub struct PowerCutSimTarget {

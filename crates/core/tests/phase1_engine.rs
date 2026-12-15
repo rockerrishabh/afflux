@@ -206,6 +206,104 @@ async fn hash_verification_passes_and_mismatch_fails() {
     );
 }
 
+#[tokio::test]
+async fn resume_restarts_when_staging_deleted() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let payload = deterministic_bytes(256 * 1024, 83);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let staging = dir.path().join("file.part");
+    let dest = dir.path().join("file.bin");
+    let db_path = dir.path().join("afflux.db");
+    let url = format!("{}/slow/20", server.base_url());
+    let dl = DownloadId(9);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client = afflux_core::build_http1_client().unwrap();
+    let task = {
+        let cancel = Arc::clone(&cancel);
+        let url = url.clone();
+        let db_path = db_path.clone();
+        let staging = staging.clone();
+        let dest = dest.clone();
+        tokio::spawn(async move {
+            let mut store = Store::open(&db_path).unwrap();
+            let opts = DownloadOptions {
+                segments_count: 2,
+                per_origin_limit: 2,
+                cancel,
+                ..DownloadOptions::default()
+            };
+            download_segmented(
+                &client,
+                &mut store,
+                &SegmentedDownloadRequest {
+                    download_id: dl,
+                    generation: Generation(1),
+                    url: &url,
+                    staging_path: &staging,
+                    destination_path: &dest,
+                    segments_count: 2,
+                    per_origin_limit: 2,
+                },
+                &opts,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    cancel.store(true, Ordering::Relaxed);
+    let outcome = task.await.unwrap().unwrap();
+    assert!(matches!(outcome, afflux_core::DownloadOutcome::Paused(_)));
+    assert!(staging.exists());
+
+    // Deleting the staging file must not let resume fabricate zero-filled
+    // "committed" ranges: it restarts and reproduces the payload exactly.
+    std::fs::remove_file(&staging).unwrap();
+
+    let mut store = Store::open(&db_path).unwrap();
+    let client = afflux_core::build_http1_client().unwrap();
+    let opts = DownloadOptions::default();
+    let outcome = resume_segmented(&client, &mut store, dl, &opts)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        afflux_core::DownloadOutcome::Completed(_)
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[test]
+fn publish_no_clobber_never_overwrites() {
+    use afflux_core::{PublishOutcome, publish_no_clobber};
+
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src.bin");
+    let dest = dir.path().join("dest.bin");
+    std::fs::write(&src, b"new content").unwrap();
+    std::fs::write(&dest, b"pre-existing user file").unwrap();
+
+    assert_eq!(
+        publish_no_clobber(&src, &dest).unwrap(),
+        PublishOutcome::Conflict
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing user file");
+    assert!(src.exists(), "staging must survive a conflict");
+
+    let dest2 = dir.path().join("dest2.bin");
+    assert_eq!(
+        publish_no_clobber(&src, &dest2).unwrap(),
+        PublishOutcome::Published
+    );
+    assert_eq!(std::fs::read(&dest2).unwrap(), b"new content");
+    assert!(!src.exists());
+}
+
 #[test]
 fn free_space_reports_available_bytes() {
     let dir = tempdir().unwrap();

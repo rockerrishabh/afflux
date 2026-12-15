@@ -15,5 +15,6 @@ pub use path_safety::{
     PathSafetyError, resolve_authorized_destination, resolve_unique_destination, sanitize_filename,
 };
 pub use storage::{
-    FencedWriter, OsFileTarget, PowerCutSimTarget, WriteTarget, WriterError, free_space_bytes,
+    FencedWriter, OsFileTarget, PowerCutSimTarget, PublishOutcome, WriteTarget, WriterError,
+    free_space_bytes, publish_no_clobber,
 };

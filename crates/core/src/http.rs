@@ -1,5 +1,5 @@
 use crate::rate_limit::TokenBucket;
-use crate::storage::{FencedWriter, OsFileTarget, WriterError};
+use crate::storage::{FencedWriter, OsFileTarget, PublishOutcome, WriterError, publish_no_clobber};
 use afflux_domain::http::{
     HttpRangeResponse, RepresentationIdentity, ResumeDecision, evaluate_ranged_response,
 };
@@ -464,12 +464,32 @@ pub async fn resume_segmented(
         });
     }
 
+    // Staging must physically support the persisted checkpoint: a deleted or
+    // truncated `.part` would otherwise be re-extended with zero-filled holes
+    // inside supposedly-committed ranges. Bounded stages are allocated to
+    // exactly `total_len` at creation, so any other length means tampering.
+    let staging_meta = std::fs::metadata(&stored.staging_path).ok();
+    let max_cursor = stored
+        .segments
+        .iter()
+        .map(|s| s.committed_cursor)
+        .max()
+        .unwrap_or(0);
+    let staging_bad = committed > 0
+        && match (&stored.identity.total_len, &staging_meta) {
+            (Some(total), Some(meta)) => meta.len() != *total,
+            (Some(_), None) => true,
+            (None, Some(meta)) => meta.len() < max_cursor,
+            (None, None) => true,
+        };
+
     let probed = probe(client, &stored.url).await?;
     let total_changed = stored.identity.total_len != probed.identity.total_len;
-    let restart = committed > 0
-        && (total_changed
-            || !stored.identity.matches_equivalent(&probed.identity)
-            || !probed.identity.has_trustworthy_range_validator());
+    let restart = staging_bad
+        || (committed > 0
+            && (total_changed
+                || !stored.identity.matches_equivalent(&probed.identity)
+                || !probed.identity.has_trustworthy_range_validator()));
     let new_gen = afflux_domain::Generation(stored.generation.0 + 1);
     let leases = if restart || stored.segments.is_empty() {
         leases_for(
@@ -603,9 +623,25 @@ async fn run_segments(
     let mut tick = tokio::time::interval(opts.checkpoint_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let _ = tick.tick().await;
+    // Checkpoint failures are never silently swallowed: three consecutive
+    // failures abort the run (tasks are cancelled) and surface as an error
+    // with the job marked Failed, instead of losing unbounded progress.
+    let mut checkpoint_failures: u32 = 0;
+    let mut checkpoint_error: Option<EngineError> = None;
     while !handles.iter().all(|h| h.is_finished()) {
         tokio::select! {
-            _ = tick.tick() => { let _ = checkpoint(store, &writer); }
+            _ = tick.tick() => {
+                match checkpoint(store, &writer) {
+                    Ok(_) => checkpoint_failures = 0,
+                    Err(err) => {
+                        checkpoint_failures += 1;
+                        if checkpoint_failures >= 3 && checkpoint_error.is_none() {
+                            checkpoint_error = Some(err);
+                            opts.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(25)) => {}
         }
     }
@@ -625,6 +661,13 @@ async fn run_segments(
                 }
             }
         }
+    }
+
+    if let Some(err) = checkpoint_error {
+        let _ = checkpoint(store, &writer);
+        drop(writer);
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+        return Err(err);
     }
 
     let snap = checkpoint(store, &writer)?;
@@ -676,28 +719,44 @@ async fn run_segments(
         store.record_total_len(spec.download_id, expected_len)?;
     }
     // Content-hash verification over the staged bytes before finalizing.
+    // The verified SHA-256 is persisted in the intent so crash recovery can
+    // distinguish our staged file from an unrelated same-size destination.
+    let mut verified_sha256: Option<String> = None;
     if let Some((kind, expected_hex)) = &opts.expected_hash {
         let actual = compute_hash_file(*kind, &spec.staging_path)?;
         if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
             let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
             return Err(EngineError::ChecksumMismatch);
         }
+        if *kind == HashKind::Sha256 {
+            verified_sha256 = Some(actual.to_ascii_lowercase());
+        }
     }
+    let sha256_hex = match verified_sha256 {
+        Some(hex) => Some(hex),
+        None => Some(compute_hash_file(HashKind::Sha256, &spec.staging_path)?),
+    };
     let intent = FinalizationIntent {
         download_id: spec.download_id,
         generation: spec.generation,
         staging_path: spec.staging_path.to_string_lossy().into_owned(),
         destination_path: spec.destination_path.to_string_lossy().into_owned(),
         expected_len,
-        sha256_hex: None,
+        sha256_hex,
         collision_policy: CollisionPolicy::FailOnConflict,
     };
     store.record_finalization_intent(&intent)?;
     finalize_intent(store, &intent)?;
-    Ok(match store.job_state(spec.download_id)? {
-        Some(JobState::DestinationConflict) => DownloadOutcome::DestinationConflict(expected_len),
-        _ => DownloadOutcome::Completed(expected_len),
-    })
+    match store.job_state(spec.download_id)? {
+        Some(JobState::Complete) => Ok(DownloadOutcome::Completed(expected_len)),
+        Some(JobState::DestinationConflict) => {
+            Ok(DownloadOutcome::DestinationConflict(expected_len))
+        }
+        other => {
+            let _ = other;
+            Err(EngineError::ChecksumMismatch)
+        }
+    }
 }
 
 /// Phase 0 Gate 1–3 reference segmented downloader demonstrating strict validation,
@@ -875,21 +934,70 @@ pub fn finalize_intent(store: &mut Store, intent: &FinalizationIntent) -> Result
                 store.set_job_state(intent.download_id, intent.generation, JobState::Failed)?;
                 return Err(EngineError::ChecksumMismatch);
             }
-            match std::fs::rename(staging, dest) {
-                Ok(()) => {}
+            // Atomic no-clobber publication: a destination that appears in the
+            // gap is preserved and reported as a conflict, never overwritten.
+            match publish_no_clobber(staging, dest) {
+                Ok(PublishOutcome::Published) => {}
+                Ok(PublishOutcome::Conflict) => {
+                    store.set_job_state(
+                        intent.download_id,
+                        intent.generation,
+                        JobState::DestinationConflict,
+                    )?;
+                    return Ok(());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                    // Staging and destination on different volumes: copy, verify, then remove.
-                    std::fs::copy(staging, dest)?;
-                    if !verify_file(dest, intent.expected_len, intent.sha256_hex.as_deref())? {
-                        let _ = std::fs::remove_file(dest);
-                        store.set_job_state(
-                            intent.download_id,
-                            intent.generation,
-                            JobState::Failed,
-                        )?;
-                        return Err(EngineError::ChecksumMismatch);
+                    // Different volumes: copy to a unique temp file on the
+                    // destination volume, sync + verify, then publish.
+                    let parent = dest.parent().unwrap_or(Path::new("."));
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let tmp = parent.join(format!(
+                        ".afflux-tmp-{}-{}-{nanos}",
+                        std::process::id(),
+                        intent.download_id.0
+                    ));
+                    let copied = (|| -> std::io::Result<bool> {
+                        std::fs::copy(staging, &tmp)?;
+                        std::fs::File::open(&tmp)?.sync_all()?;
+                        verify_file(&tmp, intent.expected_len, intent.sha256_hex.as_deref())
+                    })();
+                    match copied {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            store.set_job_state(
+                                intent.download_id,
+                                intent.generation,
+                                JobState::Failed,
+                            )?;
+                            return Err(EngineError::ChecksumMismatch);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e.into());
+                        }
                     }
-                    std::fs::remove_file(staging)?;
+                    match publish_no_clobber(&tmp, dest) {
+                        Ok(PublishOutcome::Published) => {
+                            std::fs::remove_file(staging)?;
+                        }
+                        Ok(PublishOutcome::Conflict) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            store.set_job_state(
+                                intent.download_id,
+                                intent.generation,
+                                JobState::DestinationConflict,
+                            )?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e.into());
+                        }
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
