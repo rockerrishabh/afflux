@@ -302,6 +302,57 @@ fn filename_hint(headers: &reqwest::header::HeaderMap, final_url: &str) -> Optio
         .filter(|v| !v.is_empty())
 }
 
+async fn probe_via_get(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
+    // Fallback for servers rejecting HEAD (405/501): a 1-byte ranged GET
+    // reveals identity + range support without transferring the body.
+    let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        client
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, "bytes=0-0")
+            .send(),
+    )
+    .await
+    .map_err(|_| EngineError::Stalled(Duration::from_secs(30)))??;
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let final_url = resp.url().to_string();
+    let hint = filename_hint(&headers, &final_url);
+    let cr_total = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_content_range(v).map(|(_, _, total)| total))
+        .or_else(|| {
+            headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|t| t.trim().parse::<u64>().ok())
+        });
+    match status {
+        206 => Ok(ProbeResult {
+            identity: extract_identity(&headers, cr_total),
+            accepts_ranges: true,
+            filename_hint: hint,
+            final_url,
+        }),
+        200 => Ok(ProbeResult {
+            identity: extract_identity(&headers, None),
+            accepts_ranges: false,
+            filename_hint: hint,
+            final_url,
+        }),
+        416 => Ok(ProbeResult {
+            identity: extract_identity(&headers, cr_total),
+            accepts_ranges: true,
+            filename_hint: hint,
+            final_url,
+        }),
+        other => Err(EngineError::UnexpectedStatus(other)),
+    }
+}
+
 pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
     let resp = tokio::time::timeout(
         Duration::from_secs(30),
@@ -309,8 +360,13 @@ pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, E
     )
     .await
     .map_err(|_| EngineError::Stalled(Duration::from_secs(30)))??;
+    let status = resp.status().as_u16();
+    if status == 405 || status == 501 {
+        drop(resp);
+        return probe_via_get(client, url).await;
+    }
     if !resp.status().is_success() {
-        return Err(EngineError::UnexpectedStatus(resp.status().as_u16()));
+        return Err(EngineError::UnexpectedStatus(status));
     }
     let accepts_ranges = resp
         .headers()
@@ -372,6 +428,7 @@ fn leases_for(
     }
 }
 
+#[derive(Clone)]
 struct RunSpec {
     download_id: afflux_domain::DownloadId,
     generation: afflux_domain::Generation,
@@ -382,6 +439,7 @@ struct RunSpec {
     destination_path: PathBuf,
     total_len: Option<u64>,
     truncate_staging: bool,
+    accepts_ranges: bool,
 }
 
 /// Fresh segmented download with periodic SQLite checkpointing and cancellation.
@@ -427,6 +485,7 @@ pub async fn download_segmented(
             destination_path: req.destination_path.to_owned(),
             total_len: probed.identity.total_len,
             truncate_staging: probed.identity.total_len.is_none(),
+            accepts_ranges: probed.accepts_ranges,
         },
         opts,
     )
@@ -543,6 +602,7 @@ pub async fn resume_segmented(
             destination_path: PathBuf::from(&stored.destination_path),
             total_len: probed.identity.total_len,
             truncate_staging: restart,
+            accepts_ranges: probed.accepts_ranges,
         },
         &effective_opts,
     )
@@ -554,6 +614,61 @@ async fn run_segments(
     store: &mut Store,
     spec: RunSpec,
     opts: &DownloadOptions,
+) -> Result<DownloadOutcome, EngineError> {
+    match run_segments_inner(client, store, spec.clone(), opts, true).await {
+        Err(err @ EngineError::RepresentationInvalidated(_)) => {
+            // One controlled restart: re-probe, reset segments at a new
+            // generation, discard the staging file, and run fresh.
+            let Ok(probed) = probe(client, &spec.url).await else {
+                return Err(err);
+            };
+            let new_gen = afflux_domain::Generation(spec.generation.0 + 1);
+            let leases = leases_for(
+                spec.download_id,
+                new_gen,
+                &probed.identity,
+                probed.accepts_ranges,
+                opts.segments_count,
+            );
+            let _ = std::fs::remove_file(&spec.staging_path);
+            let stored_hash = opts
+                .expected_hash
+                .as_ref()
+                .map(|(kind, hex)| (kind.as_str().to_owned(), hex.clone()));
+            store.reset_http_job(
+                spec.download_id,
+                new_gen,
+                &probed.identity,
+                stored_hash.as_ref(),
+                &leases,
+            )?;
+            run_segments_inner(
+                client,
+                store,
+                RunSpec {
+                    generation: new_gen,
+                    prior_identity: probed.identity.clone(),
+                    leases,
+                    total_len: probed.identity.total_len,
+                    truncate_staging: probed.identity.total_len.is_none(),
+                    accepts_ranges: probed.accepts_ranges,
+                    ..spec
+                },
+                opts,
+                false,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+async fn run_segments_inner(
+    client: &reqwest::Client,
+    store: &mut Store,
+    spec: RunSpec,
+    opts: &DownloadOptions,
+    _allow_restart: bool,
 ) -> Result<DownloadOutcome, EngineError> {
     // Free-space pre-flight for bounded downloads: fail before allocating
     // the sparse `.part` when the staging volume cannot hold the remainder.
@@ -594,6 +709,7 @@ async fn run_segments(
             client.clone(),
             spec.url.clone(),
             spec.prior_identity.clone(),
+            spec.accepts_ranges,
             *lease,
             Arc::clone(&writer),
             Arc::clone(&origin_sem),
@@ -783,6 +899,7 @@ async fn download_one_segment(
     client: reqwest::Client,
     url: String,
     prior: RepresentationIdentity,
+    accepts_ranges: bool,
     lease: SegmentLease,
     writer: Arc<FencedWriter>,
     origin_sem: Arc<Semaphore>,
@@ -800,7 +917,8 @@ async fn download_one_segment(
 
     let bounded = lease.end_exclusive != UNBOUNDED_END;
     let mut req = client.get(&url).header(ACCEPT_ENCODING, "identity");
-    let ranged = prior.has_trustworthy_range_validator()
+    let ranged = accepts_ranges
+        && prior.has_trustworthy_range_validator()
         && lease.end_exclusive > lease.start
         && (bounded || lease.committed_cursor > lease.start);
     if ranged {

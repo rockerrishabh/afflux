@@ -304,6 +304,49 @@ fn publish_no_clobber_never_overwrites() {
     assert!(!src.exists());
 }
 
+#[tokio::test]
+async fn probe_falls_back_when_head_rejected() {
+    let payload = deterministic_bytes(32 * 1024, 97);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let client = afflux_core::build_http1_client().unwrap();
+    let url = format!("{}/no-head", server.base_url());
+    let probed = afflux_core::probe(&client, &url).await.unwrap();
+    assert!(probed.accepts_ranges);
+    assert_eq!(probed.identity.total_len, Some(payload.len() as u64));
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+    let opts = DownloadOptions {
+        segments_count: 2,
+        per_origin_limit: 2,
+        ..DownloadOptions::default()
+    };
+    let outcome = download_segmented(
+        &client,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(42),
+            generation: Generation(1),
+            url: &url,
+            staging_path: &dir.path().join("file.part"),
+            destination_path: &dest,
+            segments_count: 2,
+            per_origin_limit: 2,
+        },
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        afflux_core::DownloadOutcome::Completed(_)
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
 #[test]
 fn free_space_reports_available_bytes() {
     let dir = tempdir().unwrap();

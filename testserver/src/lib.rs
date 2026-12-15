@@ -272,6 +272,13 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
     };
     let total = payload.len();
 
+    if path == "/no-head" && is_head {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(empty_body())
+            .unwrap();
+    }
+
     if path == "/redirect" {
         return Response::builder()
             .status(StatusCode::FOUND)
