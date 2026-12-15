@@ -271,6 +271,7 @@ enum Command {
         id: u64,
         rate_limit_bps: Option<u64>,
         expected_hash: Option<(String, String)>,
+        url: Option<String>,
         reply: Reply<IpcJobView>,
     },
     Remove {
@@ -623,14 +624,16 @@ impl Actor {
         // Auto-resume incomplete jobs left by a previous process.
         if let Ok(jobs) = self.store.list_jobs() {
             for job in jobs {
-                if matches!(
-                    job.state,
-                    JobState::Paused
-                        | JobState::Failed
-                        | JobState::Queued
-                        | JobState::Probing
-                        | JobState::RetryScheduled
-                ) {
+                if job.auto_resume
+                    && matches!(
+                        job.state,
+                        JobState::Paused
+                            | JobState::Failed
+                            | JobState::Queued
+                            | JobState::Probing
+                            | JobState::RetryScheduled
+                    )
+                {
                     self.pending.push_back(PendingWork::Resume {
                         id: job.download_id.0,
                         rate_limit_bps: None,
@@ -668,6 +671,13 @@ impl Actor {
                 Command::Pause { id, reply } => {
                     if let Some(running) = self.running.get(&id) {
                         running.cancel.store(true, Ordering::Relaxed);
+                        if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
+                            let _ = self.store.set_auto_resume(
+                                DownloadId(id),
+                                stored.generation,
+                                false,
+                            );
+                        }
                         let _ = reply.send(self.view(id));
                     } else if let Some(pos) = self.pending.iter().position(|w| w.id() == id) {
                         let work = self.pending.remove(pos).expect("position checked");
@@ -683,6 +693,9 @@ impl Actor {
                             }
                             self.store
                                 .set_job_state(DownloadId(id), stored.generation, JobState::Paused)
+                                .map_err(|e| e.to_string())?;
+                            self.store
+                                .set_auto_resume(DownloadId(id), stored.generation, false)
                                 .map_err(|e| e.to_string())?;
                             self.view(id)
                         })();
@@ -701,6 +714,9 @@ impl Actor {
                             self.store
                                 .set_job_state(DownloadId(id), stored.generation, JobState::Paused)
                                 .map_err(|e| e.to_string())?;
+                            self.store
+                                .set_auto_resume(DownloadId(id), stored.generation, false)
+                                .map_err(|e| e.to_string())?;
                             self.view(id)
                         })();
                         let _ = reply.send(result);
@@ -710,8 +726,25 @@ impl Actor {
                     id,
                     rate_limit_bps,
                     expected_hash,
+                    url,
                     reply,
                 } => {
+                    // Apply expired-link refresh + re-enable auto-resume at command time.
+                    if let Some(new_url) = &url {
+                        if !(new_url.starts_with("http://") || new_url.starts_with("https://")) {
+                            let _ = reply.send(Err("unsupported URL scheme".to_owned()));
+                            continue;
+                        }
+                        if let Err(e) = self.store.set_http_url(DownloadId(id), new_url) {
+                            let _ = reply.send(Err(e.to_string()));
+                            continue;
+                        }
+                    }
+                    if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
+                        let _ = self
+                            .store
+                            .set_auto_resume(DownloadId(id), stored.generation, true);
+                    }
                     if let Some(running) = self.running.get_mut(&id) {
                         running.waiters.push(reply);
                     } else if let Some(work) = self.pending.iter_mut().find(|w| w.id() == id) {
@@ -888,11 +921,13 @@ impl ServiceHandle {
         id: u64,
         rate_limit_bps: Option<u64>,
         expected_hash: Option<(String, String)>,
+        url: Option<String>,
     ) -> Result<IpcJobView, String> {
         self.call(move |reply| Command::Resume {
             id,
             rate_limit_bps,
             expected_hash,
+            url,
             reply,
         })
         .await

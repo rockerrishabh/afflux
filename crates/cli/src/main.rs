@@ -17,7 +17,7 @@ afflux — Afflux download manager (Phase 1 CLI)
 USAGE:
   afflux add <url> [--dir DIR] [--name NAME] [--segments N] [--limit-rate RATE] [--sha256 HEX|--sha1 HEX|--md5 HEX|--blake3 HEX] [--json]
   afflux list [--json]
-  afflux resume <id> [--limit-rate RATE] [--sha256 HEX|--sha1 HEX|--md5 HEX|--blake3 HEX] [--json]
+  afflux resume <id> [--url NEW_URL] [--limit-rate RATE] [--sha256 HEX|--sha1 HEX|--md5 HEX|--blake3 HEX] [--json]
   afflux pause <id> [--json]
   afflux remove <id> [--json]
   afflux stop
@@ -188,6 +188,19 @@ struct ParsedAdd {
 
 fn hash_flag_kind(flag: &str) -> Option<afflux_core::HashKind> {
     afflux_core::HashKind::from_name(flag.strip_prefix("--")?)
+}
+
+fn parse_resume_url(args: &[String]) -> Result<Option<String>, CliError> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--url" {
+            let raw = iter
+                .next()
+                .ok_or_else(|| CliError::Message("--url requires a value".to_owned()))?;
+            return Ok(Some(raw.clone()));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_resume_hash(args: &[String]) -> Result<Option<(afflux_core::HashKind, String)>, CliError> {
@@ -428,6 +441,7 @@ async fn run() -> Result<i32, CliError> {
                         rate_limit_bps,
                         hash_kind: hash.as_ref().map(|(kind, _)| kind.as_str().to_owned()),
                         hash_value: hash.as_ref().map(|(_, hex)| hex.clone()),
+                        url: parse_resume_url(&rest)?,
                     },
                 )
                 .await?;
@@ -527,7 +541,9 @@ async fn run() -> Result<i32, CliError> {
             if let Some(hash) = parse_resume_hash(&rest)? {
                 opts.expected_hash = Some(hash);
             }
-            let (view, _outcome) = resume_download(&mut store, id, &mut opts).await?;
+            let url_override = parse_resume_url(&rest)?;
+            let (view, _outcome) =
+                resume_download(&mut store, id, url_override.as_deref(), &mut opts).await?;
             print_view(&view, json)?;
         }
         "pause" => {

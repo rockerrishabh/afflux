@@ -182,8 +182,15 @@ pub async fn add_download(
 pub async fn resume_download(
     store: &mut Store,
     download_id: DownloadId,
+    url_override: Option<&str>,
     opts: &mut DownloadOptions,
 ) -> Result<(JobView, DownloadOutcome), CliError> {
+    if let Some(url) = url_override {
+        store.set_http_url(download_id, url)?;
+    }
+    if let Some(stored) = store.load_job(download_id)? {
+        store.set_auto_resume(download_id, stored.generation, true)?;
+    }
     install_progress(opts, download_id);
     let client = build_http1_client()?;
     let outcome = resume_segmented(&client, store, download_id, opts).await?;
@@ -201,6 +208,7 @@ pub fn pause_job(store: &mut Store, download_id: DownloadId) -> Result<JobView, 
         )));
     }
     store.set_job_state(download_id, stored.generation, JobState::Paused)?;
+    store.set_auto_resume(download_id, stored.generation, false)?;
     job_view(store, download_id)
 }
 

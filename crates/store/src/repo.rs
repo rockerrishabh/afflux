@@ -111,6 +111,8 @@ pub struct JobSummary {
     pub staging_path: String,
     pub destination_path: String,
     pub bytes_committed: u64,
+    /// False after an explicit user pause: startup must not auto-resume.
+    pub auto_resume: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +256,7 @@ impl Store {
     pub fn list_jobs(&self) -> Result<Vec<JobSummary>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT j.id, j.state, j.generation, h.url, h.total_len, d.staging_path,
-                    d.destination_path, COALESCE(SUM(s.committed_cursor - s.start_offset), 0)
+                    d.destination_path, COALESCE(SUM(s.committed_cursor - s.start_offset), 0), j.auto_resume
              FROM jobs j
              JOIN http_transfers h ON h.download_id = j.id
              JOIN destinations d ON d.download_id = j.id
@@ -271,11 +273,22 @@ impl Store {
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, i64>(7)? as u64,
+                row.get::<_, i64>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for item in rows {
-            let (download_id, state_s, generation, url, total, staging, destination, bytes) = item?;
+            let (
+                download_id,
+                state_s,
+                generation,
+                url,
+                total,
+                staging,
+                destination,
+                bytes,
+                auto_resume,
+            ) = item?;
             out.push(JobSummary {
                 download_id,
                 state: str_to_state(&state_s)?,
@@ -285,6 +298,7 @@ impl Store {
                 staging_path: staging,
                 destination_path: destination,
                 bytes_committed: bytes,
+                auto_resume: auto_resume != 0,
             });
         }
         Ok(out)
@@ -585,6 +599,41 @@ impl Store {
                 actual: generation,
             });
         }
+        Ok(())
+    }
+
+    /// Sets whether startup may auto-resume this job (false after explicit user pause).
+    pub fn set_auto_resume(
+        &mut self,
+        download_id: DownloadId,
+        generation: Generation,
+        auto_resume: bool,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET auto_resume = ?1, updated_at = ?2 WHERE id = ?3 AND generation = ?4",
+            params![
+                if auto_resume { 1 } else { 0 },
+                now_epoch_secs(),
+                download_id.0 as i64,
+                generation.0 as i64,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::StaleGeneration {
+                download_id,
+                expected: generation,
+                actual: generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// Replaces the download URL (expired-link refresh on resume).
+    pub fn set_http_url(&mut self, download_id: DownloadId, url: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE http_transfers SET url = ?1 WHERE download_id = ?2",
+            params![url, download_id.0 as i64],
+        )?;
         Ok(())
     }
 

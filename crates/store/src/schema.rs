@@ -74,4 +74,10 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     ALTER TABLE http_transfers ADD COLUMN expected_hash TEXT;
     ",
     ),
+    (
+        3,
+        r"
+    ALTER TABLE jobs ADD COLUMN auto_resume INTEGER NOT NULL DEFAULT 1;
+    ",
+    ),
 ];

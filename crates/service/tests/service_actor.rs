@@ -103,6 +103,141 @@ async fn exhausted_stall_retries_leave_failed_job() {
 }
 
 #[tokio::test]
+async fn user_pause_survives_service_restart() {
+    let payload = deterministic_bytes(256 * 1024, 37);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let url = format!("{}/slow/200", server.base_url());
+
+    let lock = DataDirLock::try_acquire(data.path()).unwrap();
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        fast_policy(3),
+    )
+    .await
+    .unwrap();
+
+    let add_task = {
+        let service = service.clone();
+        let url = url.clone();
+        let downloads_path = downloads.path().to_path_buf();
+        tokio::spawn(async move {
+            service
+                .add(AddSpec {
+                    url,
+                    dir: Some(downloads_path),
+                    name: Some("payload.bin".to_owned()),
+                    segments: 1,
+                    rate_limit_bps: None,
+                    expected_hash: None,
+                })
+                .await
+        })
+    };
+
+    // Wait for progress, then pause.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let jobs = service.list().await.unwrap();
+        if jobs.first().map(|j| j.bytes_committed) == Some(0) {
+            // not started yet
+        } else if !jobs.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "job never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let paused_view = service.pause(1).await.unwrap();
+    assert!(paused_view.bytes_committed < payload.len() as u64);
+
+    // Wait until the engine acknowledges the pause in persisted state.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let jobs = service.list().await.unwrap();
+        if jobs.first().map(|j| j.state.as_str()) == Some("Paused") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "job never paused");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = add_task.await;
+    service.shutdown().await;
+
+    // Restart the service on the same data dir: user-paused job must stay paused.
+    let lock = loop {
+        match DataDirLock::try_acquire(data.path()) {
+            Ok(lock) => break lock,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        fast_policy(3),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = service.list().await.unwrap();
+    assert_eq!(jobs[0].state, "Paused", "user pause must survive restart");
+    assert!(jobs[0].bytes_committed < payload.len() as u64);
+
+    let view = service.resume(1, None, None, None).await.unwrap();
+    assert_eq!(view.state, "Complete");
+    assert_eq!(std::fs::read(&view.destination_path).unwrap(), payload);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_with_url_override_uses_new_url() {
+    let payload = deterministic_bytes(64 * 1024, 43);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    server.state.set_stall_first_requests(99);
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let lock = DataDirLock::try_acquire(data.path()).unwrap();
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        fast_policy(1),
+    )
+    .await
+    .unwrap();
+
+    let bad_url = format!("{}/stall-first/2000", server.base_url());
+    let failed = service
+        .add(AddSpec {
+            url: bad_url,
+            dir: Some(downloads.path().to_path_buf()),
+            name: Some("payload.bin".to_owned()),
+            segments: 1,
+            rate_limit_bps: None,
+            expected_hash: None,
+        })
+        .await;
+    assert!(failed.is_err());
+
+    let good_url = format!("{}/slow/5", server.base_url());
+    let view = service
+        .resume(1, None, None, Some(good_url.clone()))
+        .await
+        .unwrap();
+    assert_eq!(view.state, "Complete");
+    assert_eq!(view.url, good_url);
+    assert_eq!(std::fs::read(&view.destination_path).unwrap(), payload);
+    service.shutdown().await;
+}
+
+#[tokio::test]
 async fn global_rate_limit_paces_download() {
     let payload = deterministic_bytes(64 * 1024, 31);
     let server = start_test_server(payload.clone(), payload.clone())

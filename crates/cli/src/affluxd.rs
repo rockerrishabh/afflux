@@ -95,7 +95,7 @@ async fn run_once() -> Result<i32, CliError> {
     let mut failures = 0;
     for (id, state, url) in &resumable {
         println!("affluxd: resuming #{id} ({state}) {url}");
-        match resume_download(&mut store, afflux_domain::DownloadId(*id), &mut opts).await {
+        match resume_download(&mut store, afflux_domain::DownloadId(*id), None, &mut opts).await {
             Ok((view, _outcome)) => {
                 println!("affluxd: #{} -> {}", view.id, view.state);
             }
@@ -155,6 +155,7 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     rate_limit_bps,
                     hash_kind,
                     hash_value,
+                    url,
                 } => {
                     match handle
                         .resume(
@@ -164,6 +165,7 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                                 (Some(kind), Some(hex)) => Some((kind, hex)),
                                 _ => None,
                             },
+                            url,
                         )
                         .await
                     {
