@@ -128,10 +128,10 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
             return None;
         }
         let stat = unsafe { stat.assume_init() };
-        // macOS statvfs fields are u32; Linux/Android use u64.
+        // Darwin statvfs: f_bavail is u32 while f_frsize is u64; Linux/Android use u64 for both.
         #[cfg(target_os = "macos")]
         {
-            return Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)));
+            Some(u64::from(stat.f_bavail).saturating_mul(stat.f_frsize))
         }
         #[cfg(not(target_os = "macos"))]
         {
