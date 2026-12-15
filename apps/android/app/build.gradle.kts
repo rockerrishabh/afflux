@@ -29,6 +29,17 @@ val hasReleaseSigning =
 android {
     namespace = "dev.afflux.app"
     compileSdk = 37
+    System.getenv("ANDROID_NDK_HOME")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { ndkDir ->
+            val propsFile = File(ndkDir, "source.properties")
+            if (propsFile.isFile) {
+                val props = Properties().apply { propsFile.inputStream().use { load(it) } }
+                props.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    ndkVersion = it
+                }
+            }
+        }
 
     defaultConfig {
         applicationId = "dev.afflux.app"
@@ -71,6 +82,11 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            keepDebugSymbols += setOf(
+                "**/libffmpeg.zip.so",
+                "**/libpython.zip.so",
+                "**/libjnidispatch.so",
+            )
         }
     }
 
