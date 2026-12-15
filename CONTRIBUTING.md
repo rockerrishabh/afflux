@@ -19,5 +19,5 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
-pwsh -File scripts/check_guardrails.ps1
+python scripts/check_guardrails.py
 ```
