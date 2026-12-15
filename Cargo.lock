@@ -41,6 +41,7 @@ version = "0.0.1"
 dependencies = [
  "afflux-core",
  "afflux-domain",
+ "afflux-ipc",
  "afflux-store",
  "afflux-testserver",
  "reqwest",

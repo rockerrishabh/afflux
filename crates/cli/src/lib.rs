@@ -4,6 +4,7 @@ use afflux_core::{
     resolve_authorized_destination, resume_segmented, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
+use afflux_ipc::{DataDirLock, LockError};
 use afflux_store::{JobSummary, Store, StoreError};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ pub enum CliError {
     Http(#[from] reqwest::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Lock(#[from] LockError),
     #[error("{0}")]
     Message(String),
 }
@@ -80,11 +83,22 @@ pub fn download_dir() -> PathBuf {
     data_dir().join("downloads")
 }
 
+/// Opens the store without taking the single-owner lock (read-only commands such as `list`).
 pub fn open_store() -> Result<(Store, PathBuf), CliError> {
     let dir = data_dir();
     std::fs::create_dir_all(dir.join("staging"))?;
     let store = Store::open(&dir.join("afflux.db"))?;
     Ok((store, dir))
+}
+
+/// Opens the store holding the exclusive data-dir lock (all mutating commands and `affluxd`).
+/// The lock is non-blocking: a second owner fails immediately with `LockError::AlreadyOwned`.
+pub fn open_store_exclusive() -> Result<(Store, PathBuf, DataDirLock), CliError> {
+    let dir = data_dir();
+    std::fs::create_dir_all(dir.join("staging"))?;
+    let lock = DataDirLock::try_acquire(&dir)?;
+    let store = Store::open(&dir.join("afflux.db"))?;
+    Ok((store, dir, lock))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -95,11 +109,20 @@ pub struct ReconcileReport {
 
 /// Startup recovery: finish pending finalization intents and mark jobs left in
 /// `Downloading` by a dead process as `Paused` (standalone mode has no live daemon).
+/// A failing intent is quarantined (warned, left `Finalizing` for a later retry)
+/// so one poisoned intent cannot brick every other command.
 pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, CliError> {
     let mut report = ReconcileReport::default();
     for intent in store.pending_finalization_intents()? {
-        finalize_intent(store, &intent)?;
-        report.finalized += 1;
+        match finalize_intent(store, &intent) {
+            Ok(()) => report.finalized += 1,
+            Err(err) => {
+                eprintln!(
+                    "warning: finalization intent for job {} quarantined: {err}",
+                    intent.download_id.0
+                );
+            }
+        }
     }
     for summary in store.list_jobs()? {
         if summary.state == JobState::Downloading {

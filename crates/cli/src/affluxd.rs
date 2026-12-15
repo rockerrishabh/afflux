@@ -1,4 +1,4 @@
-use afflux_cli::{CliError, DownloadOptions, open_store, reconcile, resume_download};
+use afflux_cli::{CliError, DownloadOptions, open_store_exclusive, reconcile, resume_download};
 use afflux_domain::JobState;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ async fn main() {
 }
 
 async fn run() -> Result<i32, CliError> {
-    let (mut store, _data_dir) = open_store()?;
+    let (mut store, _data_dir, _lock) = open_store_exclusive()?;
     let report = reconcile(&mut store)?;
     println!(
         "affluxd: reconciled ({} finalized, {} stale paused)",

@@ -163,3 +163,143 @@ async fn killed_download_resumes_from_sqlite_checkpoint() {
     let dest = std::path::PathBuf::from(view["destination_path"].as_str().unwrap());
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }
+
+#[tokio::test]
+async fn second_mutating_process_rejected_while_download_running() {
+    let payload = deterministic_bytes(512 * 1024, 23);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let url = format!("{}/slow/50", server.base_url());
+
+    let mut child = afflux_command(
+        data.path(),
+        downloads.path(),
+        &[
+            "add",
+            &url,
+            "--name",
+            "payload.bin",
+            "--segments",
+            "1",
+            "--json",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn afflux add");
+
+    let db_path = data.path().join("afflux.db");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut committed = 0u64;
+    while std::time::Instant::now() < deadline {
+        if db_path.exists()
+            && let Ok(store) = Store::open(&db_path)
+            && let Ok(jobs) = store.list_jobs()
+            && let Some(job) = jobs.first()
+        {
+            committed = job.bytes_committed;
+            if committed > 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(committed > 0, "download never checkpointed");
+
+    // Read-only list works without the lock.
+    let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "list during download failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A second mutating process is rejected cleanly.
+    let out = run_afflux(
+        data.path(),
+        downloads.path(),
+        &["add", &url, "--name", "second.bin", "--json"],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already owned"),
+        "expected lock rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    child.start_kill().unwrap();
+    let _ = child.wait().await;
+}
+
+#[tokio::test]
+async fn poisoned_finalization_intent_does_not_block_list() {
+    use afflux_domain::http::RepresentationIdentity;
+    use afflux_domain::segment::partition_static;
+    use afflux_domain::{CollisionPolicy, DownloadId, FinalizationIntent, Generation};
+    use afflux_store::NewHttpJob;
+
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let staging_dir = data.path().join("staging");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    let staging = staging_dir.join("1.part");
+    std::fs::write(&staging, vec![9u8; 100]).unwrap();
+    // Destination parent does not exist: rename/copy in finalize will fail.
+    let dest = data.path().join("missing-dir").join("dest.bin");
+
+    let dl = DownloadId(1);
+    let generation = Generation(1);
+    let segs = partition_static(dl, generation, 100, 1);
+    let identity = RepresentationIdentity {
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
+        total_len: Some(100),
+    };
+    {
+        let mut store = Store::open(&data.path().join("afflux.db")).unwrap();
+        let staging_str = staging.to_string_lossy().into_owned();
+        let dest_str = dest.to_string_lossy().into_owned();
+        store
+            .create_http_job(&NewHttpJob {
+                download_id: dl,
+                generation,
+                url: "http://example/file",
+                identity: &identity,
+                staging_path: &staging_str,
+                destination_path: &dest_str,
+                segments: &segs,
+            })
+            .unwrap();
+        store
+            .record_finalization_intent(&FinalizationIntent {
+                download_id: dl,
+                generation,
+                staging_path: staging_str,
+                destination_path: dest_str,
+                expected_len: 100,
+                sha256_hex: None,
+                collision_policy: CollisionPolicy::FailOnConflict,
+            })
+            .unwrap();
+    }
+
+    // The poisoned intent is quarantined: list still succeeds and shows the job.
+    let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "list blocked by poisoned intent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("quarantined"),
+        "expected quarantine warning, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+}

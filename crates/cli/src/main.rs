@@ -1,6 +1,6 @@
 use afflux_cli::{
     AddRequest, CliError, DownloadOptions, JobView, add_download, download_dir, list_jobs,
-    open_store, pause_job, reconcile, remove_job, resume_download,
+    open_store, open_store_exclusive, pause_job, reconcile, remove_job, resume_download,
 };
 use afflux_domain::DownloadId;
 use std::io::Write;
@@ -150,7 +150,17 @@ async fn run() -> Result<i32, CliError> {
     }
     let rest: Vec<String> = args[1..].to_vec();
 
-    let (mut store, data_dir) = open_store()?;
+    // Mutating commands take the exclusive data-dir lock; `list` is read-only and lock-free.
+    // Note: `pause` from a second process therefore fails cleanly while a download is
+    // running in-process (it cannot safely cancel another process's engine yet).
+    let mut _lock_holder = None;
+    let (mut store, data_dir) = if cmd == "list" {
+        open_store()?
+    } else {
+        let (store, dir, lock) = open_store_exclusive()?;
+        _lock_holder = Some(lock);
+        (store, dir)
+    };
     let report = reconcile(&mut store)?;
     if !json && (report.finalized > 0 || report.stale_paused > 0) {
         eprintln!(

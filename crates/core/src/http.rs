@@ -39,6 +39,8 @@ pub enum EngineError {
     ChecksumMismatch,
     #[error("download paused")]
     Paused,
+    #[error("stall timeout after {0:?} without data")]
+    Stalled(Duration),
     #[error("job not found: {0:?}")]
     JobNotFound(afflux_domain::DownloadId),
 }
@@ -46,13 +48,16 @@ pub enum EngineError {
 /// Sentinel `end_exclusive` for unknown-length single-stream segments.
 pub const UNBOUNDED_END: u64 = i64::MAX as u64;
 
+pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DownloadOptions {
     pub segments_count: u32,
     pub per_origin_limit: usize,
     pub checkpoint_interval: Duration,
+    pub stall_timeout: Duration,
     pub cancel: Arc<AtomicBool>,
-    pub on_progress: Option<Arc<dyn Fn(u64, Option<u64>) + Send + Sync>>,
+    pub on_progress: Option<ProgressCallback>,
 }
 
 impl Default for DownloadOptions {
@@ -61,6 +66,7 @@ impl Default for DownloadOptions {
             segments_count: 8,
             per_origin_limit: 8,
             checkpoint_interval: Duration::from_secs(1),
+            stall_timeout: Duration::from_secs(30),
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -89,6 +95,7 @@ pub fn build_http1_client() -> Result<reqwest::Client, reqwest::Error> {
         .no_gzip()
         .no_brotli()
         .no_deflate()
+        .connect_timeout(Duration::from_secs(30))
         .build()
 }
 
@@ -194,11 +201,12 @@ fn filename_hint(headers: &reqwest::header::HeaderMap, final_url: &str) -> Optio
 }
 
 pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
-    let resp = client
-        .head(url)
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.head(url).header(ACCEPT_ENCODING, "identity").send(),
+    )
+    .await
+    .map_err(|_| EngineError::Stalled(Duration::from_secs(30)))??;
     if !resp.status().is_success() {
         return Err(EngineError::UnexpectedStatus(resp.status().as_u16()));
     }
@@ -425,7 +433,7 @@ async fn run_segments(
             *lease,
             Arc::clone(&writer),
             Arc::clone(&origin_sem),
-            Arc::clone(&opts.cancel),
+            opts.clone(),
         )));
     }
 
@@ -567,8 +575,10 @@ async fn download_one_segment(
     lease: SegmentLease,
     writer: Arc<FencedWriter>,
     origin_sem: Arc<Semaphore>,
-    cancel: Arc<AtomicBool>,
+    opts: DownloadOptions,
 ) -> Result<(), EngineError> {
+    let cancel = &opts.cancel;
+    let stall_timeout = opts.stall_timeout;
     let _permit = origin_sem
         .acquire()
         .await
@@ -596,7 +606,9 @@ async fn download_one_segment(
         }
     }
 
-    let mut resp = req.send().await?;
+    let mut resp = tokio::time::timeout(stall_timeout, req.send())
+        .await
+        .map_err(|_| EngineError::Stalled(stall_timeout))??;
     let status = resp.status().as_u16();
     let content_encoding = resp
         .headers()
@@ -637,7 +649,10 @@ async fn download_one_segment(
     }
 
     let mut cursor = lease.committed_cursor;
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+        Ok(result) => result?,
+        Err(_) => return Err(EngineError::Stalled(stall_timeout)),
+    } {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Paused);
         }
@@ -683,7 +698,24 @@ pub fn finalize_intent(store: &mut Store, intent: &FinalizationIntent) -> Result
                 store.set_job_state(intent.download_id, intent.generation, JobState::Failed)?;
                 return Err(EngineError::ChecksumMismatch);
             }
-            std::fs::rename(staging, dest)?;
+            match std::fs::rename(staging, dest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                    // Staging and destination on different volumes: copy, verify, then remove.
+                    std::fs::copy(staging, dest)?;
+                    if !verify_file(dest, intent.expected_len, intent.sha256_hex.as_deref())? {
+                        let _ = std::fs::remove_file(dest);
+                        store.set_job_state(
+                            intent.download_id,
+                            intent.generation,
+                            JobState::Failed,
+                        )?;
+                        return Err(EngineError::ChecksumMismatch);
+                    }
+                    std::fs::remove_file(staging)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
             store.set_job_state(intent.download_id, intent.generation, JobState::Complete)?;
         }
         ReconciliationDecision::MarkComplete => {
@@ -709,8 +741,18 @@ fn verify_file(path: &Path, expected_len: u64, sha256_hex: Option<&str>) -> std:
         return Ok(false);
     }
     if let Some(expected_hex) = sha256_hex {
-        let bytes = std::fs::read(path)?;
-        let digest = Sha256::digest(&bytes);
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
         let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         return Ok(actual.eq_ignore_ascii_case(expected_hex));
     }

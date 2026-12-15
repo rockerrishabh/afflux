@@ -20,6 +20,7 @@ path = "src/affluxd.rs"
 
 [dependencies]
 afflux-core = { path = "../core" }
+afflux-ipc = { path = "../ipc" }
 afflux-domain = { workspace = true }
 afflux-store = { path = "../store" }
 reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
