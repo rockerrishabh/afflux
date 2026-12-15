@@ -1,3 +1,4 @@
+use crate::rate_limit::TokenBucket;
 use crate::storage::{FencedWriter, OsFileTarget, WriterError};
 use afflux_domain::http::{
     HttpRangeResponse, RepresentationIdentity, ResumeDecision, evaluate_ranged_response,
@@ -56,6 +57,13 @@ pub struct DownloadOptions {
     pub per_origin_limit: usize,
     pub checkpoint_interval: Duration,
     pub stall_timeout: Duration,
+    /// Per-download body-read rate limit (bytes/second).
+    pub rate_limiter: Option<Arc<TokenBucket>>,
+    /// Global body-read rate limit shared across downloads (bytes/second).
+    pub global_limiter: Option<Arc<TokenBucket>>,
+    /// Per-connection (per-segment) rate limit in bytes/second; each segment
+    /// task gets its own bucket at this rate.
+    pub connection_rate_bps: Option<u64>,
     pub cancel: Arc<AtomicBool>,
     pub on_progress: Option<ProgressCallback>,
 }
@@ -67,6 +75,9 @@ impl Default for DownloadOptions {
             per_origin_limit: 8,
             checkpoint_interval: Duration::from_secs(1),
             stall_timeout: Duration::from_secs(30),
+            rate_limiter: None,
+            global_limiter: None,
+            connection_rate_bps: None,
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -648,6 +659,14 @@ async fn download_one_segment(
         return Err(EngineError::UnexpectedStatus(status));
     }
 
+    // Per-connection bucket: this segment's own rate limit, if configured.
+    // Throttle waits happen after chunk arrival, so they never count
+    // toward the stall timeout (which measures inter-chunk gaps only).
+    let connection_bucket = opts
+        .connection_rate_bps
+        .filter(|rate| *rate > 0)
+        .map(TokenBucket::new);
+
     let mut cursor = lease.committed_cursor;
     while let Some(chunk) = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
         Ok(result) => result?,
@@ -665,6 +684,25 @@ async fn download_one_segment(
             chunk.len()
         };
         let slice = chunk[..allowed].to_vec();
+        // Hierarchical pacing: per-connection -> per-download -> global.
+        if let Some(bucket) = &connection_bucket {
+            bucket
+                .acquire(slice.len(), cancel)
+                .await
+                .map_err(|_| EngineError::Paused)?;
+        }
+        if let Some(bucket) = &opts.rate_limiter {
+            bucket
+                .acquire(slice.len(), cancel)
+                .await
+                .map_err(|_| EngineError::Paused)?;
+        }
+        if let Some(bucket) = &opts.global_limiter {
+            bucket
+                .acquire(slice.len(), cancel)
+                .await
+                .map_err(|_| EngineError::Paused)?;
+        }
         cursor = writer.write_chunk(lease.generation, lease.segment_id, cursor, slice)?;
     }
 

@@ -188,6 +188,7 @@ pub struct AddRequest {
     pub url: String,
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
+    pub rate_limit_bps: Option<u64>,
 }
 
 pub async fn add_download(
@@ -216,6 +217,12 @@ pub async fn add_download(
         std::fs::create_dir_all(parent)?;
     }
     install_progress(opts, download_id);
+    if opts.rate_limiter.is_none() {
+        opts.rate_limiter = req
+            .rate_limit_bps
+            .filter(|rate| *rate > 0)
+            .map(|rate| Arc::new(afflux_core::TokenBucket::new(rate)));
+    }
     let outcome = afflux_core::download_segmented(
         &client,
         store,

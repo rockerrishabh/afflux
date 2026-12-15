@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -37,6 +37,7 @@ pub enum IpcRequest {
         dir: Option<String>,
         name: Option<String>,
         segments: u32,
+        rate_limit_bps: Option<u64>,
     },
     ListDownloads,
     PauseDownload {
@@ -44,6 +45,7 @@ pub enum IpcRequest {
     },
     ResumeDownload {
         id: u64,
+        rate_limit_bps: Option<u64>,
     },
     RemoveDownload {
         id: u64,

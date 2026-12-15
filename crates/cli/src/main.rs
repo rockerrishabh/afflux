@@ -15,9 +15,9 @@ const USAGE: &str = "\
 afflux — Afflux download manager (Phase 1 CLI)
 
 USAGE:
-  afflux add <url> [--dir DIR] [--name NAME] [--segments N] [--json]
+  afflux add <url> [--dir DIR] [--name NAME] [--segments N] [--limit-rate RATE] [--json]
   afflux list [--json]
-  afflux resume <id> [--json]
+  afflux resume <id> [--limit-rate RATE] [--json]
   afflux pause <id> [--json]
   afflux remove <id> [--json]
   afflux stop
@@ -147,11 +147,42 @@ async fn daemon_job(dir: &Path, req: IpcRequest) -> Result<JobView, CliError> {
     }
 }
 
+/// Parses a byte-per-second rate: plain integer, or K/M/G (×1024^n) / KB/MB/GB (×1000^n).
+fn parse_rate(raw: &str) -> Result<u64, CliError> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let (num, mult) = if let Some(n) = upper.strip_suffix("KIB") {
+        (n, 1024)
+    } else if let Some(n) = upper.strip_suffix("KB") {
+        (n, 1000)
+    } else if let Some(n) = upper.strip_suffix('K') {
+        (n, 1024)
+    } else if let Some(n) = upper.strip_suffix("MIB") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("MB") {
+        (n, 1000 * 1000)
+    } else if let Some(n) = upper.strip_suffix('M') {
+        (n, 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("GIB") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("GB") {
+        (n, 1000 * 1000 * 1000)
+    } else if let Some(n) = upper.strip_suffix('G') {
+        (n, 1024 * 1024 * 1024)
+    } else {
+        (upper.as_str(), 1)
+    };
+    num.trim()
+        .parse::<u64>()
+        .map(|v| v.saturating_mul(mult))
+        .map_err(|_| CliError::Message(format!("invalid rate: {raw}")))
+}
+
 struct ParsedAdd {
     url: String,
     dir: Option<PathBuf>,
     name: Option<String>,
     segments: u32,
+    rate_limit_bps: Option<u64>,
 }
 
 fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
@@ -159,6 +190,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
     let mut dir = None;
     let mut name = None;
     let mut segments = 8u32;
+    let mut rate_limit_bps = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -184,6 +216,13 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
                     .parse()
                     .map_err(|_| CliError::Message("--segments must be a number".into()))?;
             }
+            "--limit-rate" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Message("--limit-rate requires a value".into()))?;
+                rate_limit_bps = Some(parse_rate(raw)?);
+            }
             other if other.starts_with("--") => {
                 return Err(CliError::Message(format!("unknown flag {other}")));
             }
@@ -201,6 +240,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
         dir,
         name,
         segments,
+        rate_limit_bps,
     })
 }
 
@@ -211,6 +251,19 @@ fn parse_id(args: &[String], cmd: &str) -> Result<DownloadId, CliError> {
     raw.parse::<u64>()
         .map(DownloadId)
         .map_err(|_| CliError::Message(format!("invalid job id: {raw}")))
+}
+
+fn parse_resume_rate(args: &[String]) -> Result<Option<u64>, CliError> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--limit-rate" {
+            let raw = iter
+                .next()
+                .ok_or_else(|| CliError::Message("--limit-rate requires a value".into()))?;
+            return parse_rate(raw).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -314,6 +367,7 @@ async fn run() -> Result<i32, CliError> {
                         dir: parsed.dir.map(|p| p.to_string_lossy().into_owned()),
                         name: parsed.name,
                         segments: parsed.segments.max(1),
+                        rate_limit_bps: parsed.rate_limit_bps,
                     },
                 )
                 .await?;
@@ -322,7 +376,15 @@ async fn run() -> Result<i32, CliError> {
             }
             "resume" => {
                 let id = parse_id(&rest, "resume")?;
-                let view = daemon_job(&dir, IpcRequest::ResumeDownload { id: id.0 }).await?;
+                let rate_limit_bps = parse_resume_rate(&rest)?;
+                let view = daemon_job(
+                    &dir,
+                    IpcRequest::ResumeDownload {
+                        id: id.0,
+                        rate_limit_bps,
+                    },
+                )
+                .await?;
                 print_view(&view, json)?;
                 return Ok(0);
             }
@@ -388,6 +450,7 @@ async fn run() -> Result<i32, CliError> {
                 url: parsed.url,
                 dir: parsed.dir.or(Some(default_dir)),
                 name: parsed.name,
+                rate_limit_bps: parsed.rate_limit_bps,
             };
             let (view, _outcome) =
                 add_download(&mut store, &data_dir_path, &req, &mut opts).await?;
@@ -411,6 +474,9 @@ async fn run() -> Result<i32, CliError> {
         }
         "resume" => {
             let id = parse_id(&rest, "resume")?;
+            if let Some(rate) = parse_resume_rate(&rest)?.filter(|r| *r > 0) {
+                opts.rate_limiter = Some(Arc::new(afflux_core::TokenBucket::new(rate)));
+            }
             let (view, _outcome) = resume_download(&mut store, id, &mut opts).await?;
             print_view(&view, json)?;
         }

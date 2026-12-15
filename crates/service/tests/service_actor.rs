@@ -16,6 +16,8 @@ fn fast_policy(max_attempts: u32) -> RetryPolicy {
         base_delay: Duration::from_millis(10),
         max_delay: Duration::from_millis(50),
         stall_timeout: Duration::from_millis(250),
+        global_rate_bps: None,
+        connection_rate_bps: None,
     }
 }
 
@@ -47,6 +49,7 @@ async fn retries_stalled_requests_until_complete() {
             dir: Some(downloads.path().to_path_buf()),
             name: Some("payload.bin".to_owned()),
             segments: 1,
+            rate_limit_bps: None,
         })
         .await
         .unwrap();
@@ -82,6 +85,7 @@ async fn exhausted_stall_retries_leave_failed_job() {
             dir: Some(downloads.path().to_path_buf()),
             name: Some("payload.bin".to_owned()),
             segments: 1,
+            rate_limit_bps: None,
         })
         .await;
     assert!(
@@ -93,5 +97,48 @@ async fn exhausted_stall_retries_leave_failed_job() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "Failed");
     assert_eq!(jobs[0].bytes_committed, 0);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn global_rate_limit_paces_download() {
+    let payload = deterministic_bytes(64 * 1024, 31);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let lock = DataDirLock::try_acquire(data.path()).unwrap();
+    let mut policy = fast_policy(3);
+    policy.global_rate_bps = Some(16_384);
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        policy,
+    )
+    .await
+    .unwrap();
+
+    let url = format!("{}/slow/1", server.base_url());
+    let start = std::time::Instant::now();
+    let view = service
+        .add(AddSpec {
+            url,
+            dir: Some(downloads.path().to_path_buf()),
+            name: Some("payload.bin".to_owned()),
+            segments: 4,
+            rate_limit_bps: None,
+        })
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(view.state, "Complete");
+    assert_eq!(std::fs::read(&view.destination_path).unwrap(), payload);
+    // 64 KiB at 16 KiB/s with 16 KiB burst takes ~3s.
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "global limit did not pace download: {elapsed:?}"
+    );
     service.shutdown().await;
 }

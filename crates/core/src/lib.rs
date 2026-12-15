@@ -1,6 +1,9 @@
 pub mod http;
 pub mod path_safety;
+pub mod rate_limit;
 pub mod storage;
+
+pub use rate_limit::TokenBucket;
 
 pub use http::{
     DownloadOptions, DownloadOutcome, EngineError, ProbeResult, SegmentedDownloadRequest,

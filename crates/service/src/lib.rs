@@ -1,7 +1,7 @@
 use afflux_core::{
-    DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest, build_http1_client,
-    download_segmented, finalize_intent, probe, resolve_unique_destination, resume_segmented,
-    sanitize_filename,
+    DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest, TokenBucket,
+    build_http1_client, download_segmented, finalize_intent, probe, resolve_unique_destination,
+    resume_segmented, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, IpcJobView};
@@ -27,6 +27,10 @@ pub struct RetryPolicy {
     pub base_delay: Duration,
     pub max_delay: Duration,
     pub stall_timeout: Duration,
+    /// Daemon-wide body-read limit shared by all downloads (bytes/second).
+    pub global_rate_bps: Option<u64>,
+    /// Per-connection (per-segment) body-read limit (bytes/second).
+    pub connection_rate_bps: Option<u64>,
 }
 
 impl Default for RetryPolicy {
@@ -36,6 +40,8 @@ impl Default for RetryPolicy {
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(30),
             stall_timeout: Duration::from_secs(30),
+            global_rate_bps: None,
+            connection_rate_bps: None,
         }
     }
 }
@@ -73,6 +79,8 @@ async fn run_with_retries(
     fresh: Option<FreshSpec>,
     cancel: Arc<AtomicBool>,
     policy: RetryPolicy,
+    global_limiter: Option<Arc<TokenBucket>>,
+    rate_limit_bps: Option<u64>,
 ) -> Result<DownloadOutcome, String> {
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
     let client = build_http1_client().map_err(|e| e.to_string())?;
@@ -97,6 +105,11 @@ async fn run_with_retries(
         let opts = DownloadOptions {
             checkpoint_interval: Duration::from_millis(250),
             stall_timeout: policy.stall_timeout,
+            rate_limiter: rate_limit_bps
+                .filter(|rate| *rate > 0)
+                .map(|rate| Arc::new(TokenBucket::new(rate))),
+            global_limiter: global_limiter.clone(),
+            connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
             cancel: Arc::clone(&cancel),
             ..DownloadOptions::default()
         };
@@ -164,6 +177,8 @@ pub struct AddSpec {
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
     pub segments: u32,
+    /// Per-download body-read limit (bytes/second).
+    pub rate_limit_bps: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +240,7 @@ enum Command {
     },
     Resume {
         id: u64,
+        rate_limit_bps: Option<u64>,
         reply: Reply<IpcJobView>,
     },
     Remove {
@@ -252,10 +268,12 @@ enum PendingWork {
         staging_path: PathBuf,
         destination_path: PathBuf,
         segments: u32,
+        rate_limit_bps: Option<u64>,
         waiters: Vec<Reply<IpcJobView>>,
     },
     Resume {
         id: u64,
+        rate_limit_bps: Option<u64>,
         waiters: Vec<Reply<IpcJobView>>,
     },
 }
@@ -284,6 +302,7 @@ struct Actor {
     db_path: PathBuf,
     default_download_dir: PathBuf,
     retry_policy: RetryPolicy,
+    global_limiter: Option<Arc<TokenBucket>>,
     tx: mpsc::Sender<Command>,
     shutdown_tx: watch::Sender<bool>,
     running: HashMap<u64, Running>,
@@ -311,10 +330,8 @@ impl Actor {
     fn spawn_fresh(
         &mut self,
         id: u64,
-        url: String,
-        staging_path: PathBuf,
-        destination_path: PathBuf,
-        segments: u32,
+        spec: FreshSpec,
+        rate_limit_bps: Option<u64>,
         waiters: Vec<Reply<IpcJobView>>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -328,25 +345,28 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy;
+        let global_limiter = self.global_limiter.clone();
         tokio::spawn(async move {
             let outcome = run_with_retries(
                 db_path,
                 id,
-                Some(FreshSpec {
-                    url,
-                    staging_path,
-                    destination_path,
-                    segments,
-                }),
+                Some(spec),
                 cancel,
                 policy,
+                global_limiter,
+                rate_limit_bps,
             )
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
     }
 
-    fn spawn_resume(&mut self, id: u64, waiters: Vec<Reply<IpcJobView>>) {
+    fn spawn_resume(
+        &mut self,
+        id: u64,
+        rate_limit_bps: Option<u64>,
+        waiters: Vec<Reply<IpcJobView>>,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(
             id,
@@ -358,8 +378,18 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy;
+        let global_limiter = self.global_limiter.clone();
         tokio::spawn(async move {
-            let outcome = run_with_retries(db_path, id, None, cancel, policy).await;
+            let outcome = run_with_retries(
+                db_path,
+                id,
+                None,
+                cancel,
+                policy,
+                global_limiter,
+                rate_limit_bps,
+            )
+            .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
     }
@@ -376,15 +406,30 @@ impl Actor {
                     staging_path,
                     destination_path,
                     segments,
+                    rate_limit_bps,
                     waiters,
-                } => self.spawn_fresh(id, url, staging_path, destination_path, segments, waiters),
-                PendingWork::Resume { id, waiters } => {
+                } => self.spawn_fresh(
+                    id,
+                    FreshSpec {
+                        url,
+                        staging_path,
+                        destination_path,
+                        segments,
+                    },
+                    rate_limit_bps,
+                    waiters,
+                ),
+                PendingWork::Resume {
+                    id,
+                    rate_limit_bps,
+                    waiters,
+                } => {
                     // Skip if the job vanished or completed while queued.
                     match self.view(id) {
                         Ok(view) if view.state == "Complete" => {
                             Self::resolve_waiters(waiters, Ok(view));
                         }
-                        Ok(_) => self.spawn_resume(id, waiters),
+                        Ok(_) => self.spawn_resume(id, rate_limit_bps, waiters),
                         Err(e) => Self::resolve_waiters(waiters, Err(e)),
                     }
                 }
@@ -425,6 +470,7 @@ impl Actor {
             staging_path,
             destination_path,
             segments: req.segments.max(1),
+            rate_limit_bps: req.rate_limit_bps,
             waiters: vec![],
         })
     }
@@ -463,6 +509,7 @@ impl Actor {
                 ) {
                     self.pending.push_back(PendingWork::Resume {
                         id: job.download_id.0,
+                        rate_limit_bps: None,
                         waiters: vec![],
                     });
                 }
@@ -534,7 +581,11 @@ impl Actor {
                         let _ = reply.send(result);
                     }
                 }
-                Command::Resume { id, reply } => {
+                Command::Resume {
+                    id,
+                    rate_limit_bps,
+                    reply,
+                } => {
                     if let Some(running) = self.running.get_mut(&id) {
                         running.waiters.push(reply);
                     } else if let Some(work) = self.pending.iter_mut().find(|w| w.id() == id) {
@@ -547,6 +598,7 @@ impl Actor {
                             Ok(_) => {
                                 self.pending.push_back(PendingWork::Resume {
                                     id,
+                                    rate_limit_bps,
                                     waiters: vec![reply],
                                 });
                                 self.try_start_pending();
@@ -641,12 +693,17 @@ impl ServiceHandle {
         reconcile(&mut store)?;
         let (tx, rx) = mpsc::channel::<Command>(64);
         let (shutdown_tx, shutdown_watch) = watch::channel(false);
+        let global_limiter = retry_policy
+            .global_rate_bps
+            .filter(|rate| *rate > 0)
+            .map(|rate| Arc::new(TokenBucket::new(rate)));
         let actor = Actor {
             store,
             data_dir,
             db_path,
             default_download_dir,
             retry_policy,
+            global_limiter,
             tx: tx.clone(),
             shutdown_tx,
             running: HashMap::new(),
@@ -692,8 +749,13 @@ impl ServiceHandle {
         self.call(move |reply| Command::Pause { id, reply }).await
     }
 
-    pub async fn resume(&self, id: u64) -> Result<IpcJobView, String> {
-        self.call(move |reply| Command::Resume { id, reply }).await
+    pub async fn resume(&self, id: u64, rate_limit_bps: Option<u64>) -> Result<IpcJobView, String> {
+        self.call(move |reply| Command::Resume {
+            id,
+            rate_limit_bps,
+            reply,
+        })
+        .await
     }
 
     pub async fn remove(&self, id: u64) -> Result<IpcJobView, String> {

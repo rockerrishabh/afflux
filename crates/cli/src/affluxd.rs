@@ -4,7 +4,7 @@ use afflux_cli::{
 };
 use afflux_domain::JobState;
 use afflux_ipc::{DataDirLock, IpcRequest, IpcResponse, ServiceHandler, serve_ipc_endpoint};
-use afflux_service::{AddSpec, ServiceHandle};
+use afflux_service::{AddSpec, RetryPolicy, ServiceHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,12 +111,14 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     dir,
                     name,
                     segments,
+                    rate_limit_bps,
                 } => match handle
                     .add(AddSpec {
                         url,
                         dir: dir.map(PathBuf::from),
                         name,
                         segments,
+                        rate_limit_bps,
                     })
                     .await
                 {
@@ -131,10 +133,12 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     Ok(job) => IpcResponse::ServiceJob { job },
                     Err(reason) => IpcResponse::ServiceError { reason },
                 },
-                IpcRequest::ResumeDownload { id } => match handle.resume(id).await {
-                    Ok(job) => IpcResponse::ServiceJob { job },
-                    Err(reason) => IpcResponse::ServiceError { reason },
-                },
+                IpcRequest::ResumeDownload { id, rate_limit_bps } => {
+                    match handle.resume(id, rate_limit_bps).await {
+                        Ok(job) => IpcResponse::ServiceJob { job },
+                        Err(reason) => IpcResponse::ServiceError { reason },
+                    }
+                }
                 IpcRequest::RemoveDownload { id } => match handle.remove(id).await {
                     Ok(job) => IpcResponse::ServiceJob { job },
                     Err(reason) => IpcResponse::ServiceError { reason },
@@ -168,7 +172,18 @@ async fn run_daemon() -> Result<i32, CliError> {
     let pid_path = dir.join("affluxd.pid");
     std::fs::write(&pid_path, std::process::id().to_string())?;
 
-    let handle = ServiceHandle::start(dir.clone(), download_dir(), lock)
+    let policy = RetryPolicy {
+        global_rate_bps: std::env::var("AFFLUX_GLOBAL_LIMIT_BPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|rate| *rate > 0),
+        connection_rate_bps: std::env::var("AFFLUX_CONNECTION_LIMIT_BPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|rate| *rate > 0),
+        ..RetryPolicy::default()
+    };
+    let handle = ServiceHandle::start_with_policy(dir.clone(), download_dir(), lock, policy)
         .await
         .map_err(|e| CliError::Message(e.to_string()))?;
     let endpoint = daemon_endpoint(&dir);

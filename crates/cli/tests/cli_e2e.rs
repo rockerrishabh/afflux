@@ -325,3 +325,50 @@ async fn poisoned_finalization_intent_does_not_block_list() {
     let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn limit_rate_paces_download_via_daemon() {
+    let payload = deterministic_bytes(128 * 1024, 53);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let url = format!("{}/slow/2", server.base_url());
+
+    let start = std::time::Instant::now();
+    let out = run_afflux(
+        data.path(),
+        downloads.path(),
+        &[
+            "add",
+            &url,
+            "--name",
+            "payload.bin",
+            "--segments",
+            "1",
+            "--limit-rate",
+            "16K",
+            "--json",
+        ],
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert!(
+        out.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["state"], "Complete");
+    assert_eq!(
+        std::fs::read(view["destination_path"].as_str().unwrap()).unwrap(),
+        payload
+    );
+    // 128 KiB at 16 KiB/s with 16 KiB burst takes ~7s.
+    assert!(
+        elapsed >= Duration::from_secs(5),
+        "per-download limit did not pace: {elapsed:?}"
+    );
+    stop_daemon(data.path(), downloads.path()).await;
+}
