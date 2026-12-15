@@ -99,7 +99,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 **Transfer**
 
-- [ ] HTTP/1.1 (`http1_only()` cached per network profile behind a transport capability trait) and HTTPS with certificate checks
+- [ ] HTTP/1.1 (`http1_only()` cached per network profile behind a transport capability trait) and HTTPS with certificate checks *(Progress 2026-12-15: HTTP/1.1 primary; servers explicitly rejecting it (505) automatically fall back to an ALPN-negotiated HTTP/2 client, with `AFFLUX_FORCE_HTTP2` daemon override. Per-profile client caching lands with proxies below)*
 - [ ] Automatic decompression disabled and `Accept-Encoding: identity` sent so byte ranges match server bytes
 - [ ] RFC 9110 strong representation validation (`ETag`, `Last-Modified`, `If-Range`, strict `206`/`200`/`416` semantics; weak `ETag` never used for `If-Range`)
 - [ ] Static segmentation implemented and verified first; dynamic segmentation added only after fixed-range invariants pass, using fenced `SegmentLease` generations
@@ -113,7 +113,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 - [ ] Dedicated blocking writer thread with byte-bounded queue (16–32 MiB global budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
 - [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`) *(Progress 2026-12-15: free-space pre-flight on the staging volume before allocating bounded `.part`; sparse `set_len` allocation retained)*
 - [ ] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/publish -> `complete`, no-clobber)
-- [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout plus service-level exponential-backoff retries (default 3 attempts) for transient errors — stalls, drops, EOF, 429/5xx — resuming from checkpoints; deterministic stall-first testserver route e2e-tested. Throttle-aware stall clocks pending with speed limits)*
+- [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout, per-segment in-place retries (4 attempts, exponential backoff + jitter, resume from local cursor on stall/reset/EOF/429/5xx), plus service-level exponential-backoff retries (default 3 attempts) resuming from checkpoints; deterministic stall-first testserver route e2e-tested. Throttle-aware stall clocks pending with speed limits)*
 - [ ] Resume automatically when the network returns or the app restarts
 - [ ] Refresh an expired link without losing progress (retaining partial data only when replacement representation identity matches)
 - [ ] Accept both filesystem paths and capability-qualified open file descriptors
