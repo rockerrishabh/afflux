@@ -111,7 +111,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 - [ ] Pause, resume, and recovery after a crash or power cut *(Progress 2026-12-15: checkpointed engine (`download_segmented`/`resume_segmented`, periodic `sync_data` barrier + SQLite cursor commits, Ctrl-C pause) behind standalone CLI; kill-mid-download → checkpoint → `resume` completion e2e-tested against `testserver`; power-cut via Phase 0 sim target)*
 - [ ] Dedicated blocking writer thread with byte-bounded queue (16–32 MiB global budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
-- [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`)
+- [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`) *(Progress 2026-12-15: free-space pre-flight on the staging volume before allocating bounded `.part`; sparse `set_len` allocation retained)*
 - [ ] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/publish -> `complete`, no-clobber)
 - [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout plus service-level exponential-backoff retries (default 3 attempts) for transient errors — stalls, drops, EOF, 429/5xx — resuming from checkpoints; deterministic stall-first testserver route e2e-tested. Throttle-aware stall clocks pending with speed limits)*
 - [ ] Resume automatically when the network returns or the app restarts
@@ -122,7 +122,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 - [ ] Filename from `Content-Disposition` or URL, safely cleaned against traversal, Windows reserved names, ADS, UNC, symlinks, junctions, and reparse points *(Progress 2026-12-15: probe extracts Content-Disposition/URL filename, `sanitize_filename` + authorized-dir resolution, rename-on-collision in CLI `add`)*
 - [ ] Duplicate handling: rename, overwrite, skip or resume (never clobber unrelated files)
-- [ ] SHA-256, SHA-1, MD5 and BLAKE3 verification
+- [ ] SHA-256, SHA-1, MD5 and BLAKE3 verification *(Progress 2026-12-15: streaming verification pre-finalize for all four kinds; expected hash persisted per download (schema v2) and re-verified on resume; CLI `--sha256/--sha1/--md5/--blake3` on `add`/`resume`, mismatch test-covered end to end)*
 
 **Network**
 
