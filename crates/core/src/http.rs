@@ -1,4 +1,6 @@
 pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
+use crate::probe::effective_client;
+pub use crate::probe::{ProbeResult, build_http1_client, build_http2_client, probe};
 use crate::rate_limit::TokenBucket;
 use crate::storage::{FencedWriter, OsFileTarget, WriterError};
 use afflux_domain::http::{
@@ -67,6 +69,10 @@ pub struct DownloadOptions {
     pub connection_rate_bps: Option<u64>,
     /// Expected content hash verified (streaming) after download, before finalize.
     pub expected_hash: Option<(HashKind, String)>,
+    /// Force the ALPN-negotiated HTTP/2 client instead of HTTP/1.1.
+    /// HTTP/1.1 remains the default; servers explicitly rejecting it (505)
+    /// automatically switch via `ProbeResult::requires_http2`.
+    pub force_http2: bool,
     pub cancel: Arc<AtomicBool>,
     pub on_progress: Option<ProgressCallback>,
 }
@@ -82,6 +88,7 @@ impl Default for DownloadOptions {
             global_limiter: None,
             connection_rate_bps: None,
             expected_hash: None,
+            force_http2: false,
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -108,17 +115,7 @@ fn failpoint_hit(name: &str) -> bool {
     std::env::var("AFFLUX_FAILPOINT").ok().as_deref() == Some(name)
 }
 
-pub fn build_http1_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .http1_only()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-}
-
-fn parse_content_range(val: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_content_range(val: &str) -> Option<(u64, u64, u64)> {
     let rest = val.strip_prefix("bytes ")?;
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.split_once('-')?;
@@ -129,7 +126,7 @@ fn parse_content_range(val: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-fn extract_identity(
+pub(crate) fn extract_identity(
     headers: &reqwest::header::HeaderMap,
     content_range_total: Option<u64>,
 ) -> RepresentationIdentity {
@@ -152,152 +149,6 @@ fn extract_identity(
         last_modified,
         total_len,
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ProbeResult {
-    pub identity: RepresentationIdentity,
-    pub accepts_ranges: bool,
-    pub filename_hint: Option<String>,
-    pub final_url: String,
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(v) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-        {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn filename_from_disposition(value: &str) -> Option<String> {
-    let mut fallback = None;
-    for part in value.split(';') {
-        let part = part.trim();
-        let lower = part.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("filename*=") {
-            let raw = &part[part.len() - rest.len()..];
-            let encoded = raw.trim().trim_matches('"');
-            // RFC 5987: charset'lang'value
-            let encoded = encoded.splitn(3, '\'').last().unwrap_or(encoded);
-            return Some(percent_decode(encoded)).filter(|v| !v.is_empty());
-        }
-        if let Some(rest) = lower.strip_prefix("filename=") {
-            let raw = &part[part.len() - rest.len()..];
-            fallback = Some(raw.trim().trim_matches('"').to_owned());
-        }
-    }
-    fallback.filter(|v| !v.is_empty())
-}
-
-fn filename_hint(headers: &reqwest::header::HeaderMap, final_url: &str) -> Option<String> {
-    if let Some(cd) = headers
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(name) = filename_from_disposition(cd)
-    {
-        return Some(name);
-    }
-    let parsed = url::Url::parse(final_url).ok()?;
-    parsed
-        .path_segments()?
-        .rev()
-        .find(|s| !s.is_empty())
-        .map(percent_decode)
-        .filter(|v| !v.is_empty())
-}
-
-async fn probe_via_get(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
-    // Fallback for servers rejecting HEAD (405/501): a 1-byte ranged GET
-    // reveals identity + range support without transferring the body.
-    let resp = tokio::time::timeout(
-        Duration::from_secs(30),
-        client
-            .get(url)
-            .header(ACCEPT_ENCODING, "identity")
-            .header(RANGE, "bytes=0-0")
-            .send(),
-    )
-    .await
-    .map_err(|_| EngineError::Stalled(Duration::from_secs(30)))??;
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let final_url = resp.url().to_string();
-    let hint = filename_hint(&headers, &final_url);
-    let cr_total = headers
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_content_range(v).map(|(_, _, total)| total))
-        .or_else(|| {
-            headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit('/').next())
-                .and_then(|t| t.trim().parse::<u64>().ok())
-        });
-    match status {
-        206 => Ok(ProbeResult {
-            identity: extract_identity(&headers, cr_total),
-            accepts_ranges: true,
-            filename_hint: hint,
-            final_url,
-        }),
-        200 => Ok(ProbeResult {
-            identity: extract_identity(&headers, None),
-            accepts_ranges: false,
-            filename_hint: hint,
-            final_url,
-        }),
-        416 => Ok(ProbeResult {
-            identity: extract_identity(&headers, cr_total),
-            accepts_ranges: true,
-            filename_hint: hint,
-            final_url,
-        }),
-        other => Err(EngineError::UnexpectedStatus(other)),
-    }
-}
-
-pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
-    let resp = tokio::time::timeout(
-        Duration::from_secs(30),
-        client.head(url).header(ACCEPT_ENCODING, "identity").send(),
-    )
-    .await
-    .map_err(|_| EngineError::Stalled(Duration::from_secs(30)))??;
-    let status = resp.status().as_u16();
-    if status == 405 || status == 501 {
-        drop(resp);
-        return probe_via_get(client, url).await;
-    }
-    if !resp.status().is_success() {
-        return Err(EngineError::UnexpectedStatus(status));
-    }
-    let accepts_ranges = resp
-        .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
-    let identity = extract_identity(resp.headers(), None);
-    let hint = filename_hint(resp.headers(), resp.url().as_str());
-    Ok(ProbeResult {
-        identity,
-        accepts_ranges,
-        filename_hint: hint,
-        final_url: resp.url().to_string(),
-    })
 }
 
 pub async fn probe_representation(
@@ -389,6 +240,8 @@ pub async fn download_segmented(
         destination_path: &dest_str,
         segments: &leases,
     })?;
+    let mut h2_storage = None;
+    let client = effective_client(client, &mut h2_storage, &probed, opts.force_http2)?;
     run_segments(
         client,
         store,
@@ -506,6 +359,8 @@ pub async fn resume_segmented(
         stored_hash.as_ref(),
         &leases,
     )?;
+    let mut h2_storage = None;
+    let client = effective_client(client, &mut h2_storage, &probed, effective_opts.force_http2)?;
     run_segments(
         client,
         store,
@@ -559,6 +414,8 @@ async fn run_segments(
                 stored_hash.as_ref(),
                 &leases,
             )?;
+            let mut h2_storage = None;
+            let client = effective_client(client, &mut h2_storage, &probed, opts.force_http2)?;
             run_segments_inner(
                 client,
                 store,
@@ -838,19 +695,77 @@ struct SegmentTask {
     opts: DownloadOptions,
 }
 
+/// Total attempts per segment (initial try + retries) for transient errors.
+const MAX_SEGMENT_ATTEMPTS: u32 = 4;
+
+fn is_transient_segment_error(err: &EngineError) -> bool {
+    match err {
+        EngineError::Stalled(_) | EngineError::Http(_) | EngineError::Io(_) => true,
+        EngineError::UnexpectedStatus(status) => *status == 429 || *status >= 500,
+        EngineError::Writer(WriterError::Io(_)) => true,
+        _ => false,
+    }
+}
+
+/// Segment download with in-place retries: transient failures (stalls,
+/// connection resets, premature EOF, 429/5xx) re-issue the request from the
+/// already-written cursor with exponential backoff + jitter, instead of
+/// failing the whole job for a service-level resume cycle to repair.
 async fn download_one_segment(
     client: reqwest::Client,
     task: SegmentTask,
 ) -> Result<(), EngineError> {
-    let SegmentTask {
-        url,
-        prior,
-        accepts_ranges,
-        lease,
-        writer,
-        origin_sem,
-        opts,
-    } = task;
+    let mut cursor = task.lease.committed_cursor;
+    let mut attempt: u32 = 0;
+    loop {
+        match attempt_segment(&client, &task, &mut cursor).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if matches!(err, EngineError::Paused) {
+                    return Err(err);
+                }
+                if task.opts.cancel.load(Ordering::Relaxed) {
+                    return Err(EngineError::Paused);
+                }
+                if !is_transient_segment_error(&err) || attempt + 1 >= MAX_SEGMENT_ATTEMPTS {
+                    return Err(err);
+                }
+                let base =
+                    Duration::from_millis(100u64 << attempt.min(4)).min(Duration::from_secs(2));
+                let jitter_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.subsec_nanos() % 50_000_000) / 1_000_000)
+                    .unwrap_or(0);
+                let delay = base + Duration::from_millis(jitter_ms as u64);
+                let deadline = std::time::Instant::now() + delay;
+                loop {
+                    if task.opts.cancel.load(Ordering::Relaxed) {
+                        return Err(EngineError::Paused);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn attempt_segment(
+    client: &reqwest::Client,
+    task: &SegmentTask,
+    cursor: &mut u64,
+) -> Result<(), EngineError> {
+    let url = &task.url;
+    let prior = &task.prior;
+    let accepts_ranges = task.accepts_ranges;
+    let lease = task.lease;
+    let writer = &task.writer;
+    let origin_sem = &task.origin_sem;
+    let opts = &task.opts;
     let cancel = &opts.cancel;
     let stall_timeout = opts.stall_timeout;
     let _permit = origin_sem
@@ -862,19 +777,15 @@ async fn download_one_segment(
     }
 
     let bounded = lease.end_exclusive != UNBOUNDED_END;
-    let mut req = client.get(&url).header(ACCEPT_ENCODING, "identity");
+    let mut req = client.get(url.as_str()).header(ACCEPT_ENCODING, "identity");
     let ranged = accepts_ranges
         && prior.has_trustworthy_range_validator()
         && lease.end_exclusive > lease.start
-        && (bounded || lease.committed_cursor > lease.start);
+        && (bounded || *cursor > lease.start);
     if ranged {
         req = req.header(
             RANGE,
-            format!(
-                "bytes={}-{}",
-                lease.committed_cursor,
-                lease.end_exclusive - 1
-            ),
+            format!("bytes={}-{}", *cursor, lease.end_exclusive - 1),
         );
         if let Some(if_range) = prior.if_range_value() {
             req = req.header(IF_RANGE, if_range);
@@ -907,8 +818,8 @@ async fn download_one_segment(
             identity: resp_id,
         };
         match evaluate_ranged_response(
-            &prior,
-            lease.committed_cursor,
+            prior,
+            *cursor,
             bounded.then_some(lease.end_exclusive),
             &check,
         ) {
@@ -931,7 +842,6 @@ async fn download_one_segment(
         .filter(|rate| *rate > 0)
         .map(TokenBucket::new);
 
-    let mut cursor = lease.committed_cursor;
     while let Some(chunk) = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
         Ok(result) => result?,
         Err(_) => return Err(EngineError::Stalled(stall_timeout)),
@@ -939,11 +849,11 @@ async fn download_one_segment(
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Paused);
         }
-        if bounded && cursor >= lease.end_exclusive {
+        if bounded && *cursor >= lease.end_exclusive {
             break;
         }
         let allowed = if bounded {
-            ((lease.end_exclusive - cursor) as usize).min(chunk.len())
+            ((lease.end_exclusive - *cursor) as usize).min(chunk.len())
         } else {
             chunk.len()
         };
@@ -967,10 +877,10 @@ async fn download_one_segment(
                 .await
                 .map_err(|_| EngineError::Paused)?;
         }
-        cursor = writer.write_chunk(lease.generation, lease.segment_id, cursor, slice)?;
+        *cursor = writer.write_chunk(lease.generation, lease.segment_id, *cursor, slice)?;
     }
 
-    if bounded && cursor != lease.end_exclusive {
+    if bounded && *cursor != lease.end_exclusive {
         return Err(EngineError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!(

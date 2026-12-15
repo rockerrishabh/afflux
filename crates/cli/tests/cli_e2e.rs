@@ -404,6 +404,21 @@ async fn capture_creates_durable_job_via_daemon() {
     let _pid = wait_for_pidfile(data.path()).await;
 
     let url = format!("{}/slow/5", server.base_url());
+    // The pidfile appears before the daemon serves; poll Ping until connectable.
+    let endpoint = afflux_cli::daemon_endpoint(data.path());
+    let ping_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match client_roundtrip(&endpoint, &IpcRequest::Ping).await {
+            Ok(IpcResponse::Pong) => break,
+            _ => {
+                assert!(
+                    std::time::Instant::now() < ping_deadline,
+                    "daemon never became connectable"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
     let resp = client_roundtrip(
         &afflux_cli::daemon_endpoint(data.path()),
         &IpcRequest::SubmitCapture {

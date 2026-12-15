@@ -31,6 +31,9 @@ pub struct RetryPolicy {
     pub global_rate_bps: Option<u64>,
     /// Per-connection (per-segment) body-read limit (bytes/second).
     pub connection_rate_bps: Option<u64>,
+    /// Force the ALPN-negotiated HTTP/2 client (HTTP/1.1 remains default;
+    /// servers rejecting it with 505 auto-fallback per probe).
+    pub force_http2: bool,
 }
 
 impl Default for RetryPolicy {
@@ -42,6 +45,7 @@ impl Default for RetryPolicy {
             stall_timeout: Duration::from_secs(30),
             global_rate_bps: None,
             connection_rate_bps: None,
+            force_http2: false,
         }
     }
 }
@@ -136,6 +140,7 @@ async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> 
                 .map(|rate| Arc::new(TokenBucket::new(rate))),
             global_limiter: global_limiter.clone(),
             connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
+            force_http2: policy.force_http2,
             expected_hash: expected_hash.clone(),
             cancel: Arc::clone(&cancel),
             ..DownloadOptions::default()

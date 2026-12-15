@@ -212,7 +212,6 @@ async fn run_daemon() -> Result<i32, CliError> {
     std::fs::create_dir_all(dir.join("staging"))?;
     let lock = DataDirLock::try_acquire(&dir)?;
     let pid_path = dir.join("affluxd.pid");
-    std::fs::write(&pid_path, std::process::id().to_string())?;
 
     let policy = RetryPolicy {
         stall_timeout: std::env::var("AFFLUX_STALL_TIMEOUT_MS")
@@ -228,11 +227,18 @@ async fn run_daemon() -> Result<i32, CliError> {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|rate| *rate > 0),
+        force_http2: matches!(
+            std::env::var("AFFLUX_FORCE_HTTP2").as_deref(),
+            Ok("1") | Ok("true")
+        ),
         ..RetryPolicy::default()
     };
     let handle = ServiceHandle::start_with_policy(dir.clone(), download_dir(), lock, policy)
         .await
         .map_err(|e| CliError::Message(e.to_string()))?;
+    // Pidfile only once the service is up (still just before serving; clients
+    // should treat connectability, not pidfile presence, as readiness).
+    std::fs::write(&pid_path, std::process::id().to_string())?;
     let endpoint = daemon_endpoint(&dir);
     let mut shutdown_watch = handle.shutdown_watch();
     let serve = serve_ipc_endpoint(&endpoint, service_handler(handle.clone()));

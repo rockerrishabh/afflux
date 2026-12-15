@@ -347,6 +347,110 @@ async fn probe_falls_back_when_head_rejected() {
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }
 
+#[tokio::test]
+async fn segment_retries_recover_from_stalls_without_new_generation() {
+    // /slow/300 delays each chunk ~300ms after an immediate first chunk;
+    // a 150ms stall timeout aborts each attempt mid-segment, and the
+    // per-segment retry loop resumes from the written cursor.
+    let payload = deterministic_bytes(12 * 1024, 113);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+    let client = afflux_core::build_http1_client().unwrap();
+    let opts = DownloadOptions {
+        segments_count: 1,
+        per_origin_limit: 1,
+        stall_timeout: Duration::from_millis(150),
+        ..DownloadOptions::default()
+    };
+    let outcome = download_segmented(
+        &client,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(7),
+            generation: Generation(1),
+            url: &format!("{}/slow/300", server.base_url()),
+            staging_path: &dir.path().join("file.part"),
+            destination_path: &dest,
+            segments_count: 1,
+            per_origin_limit: 1,
+        },
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        afflux_core::DownloadOutcome::Completed(_)
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    let jobs = store.list_jobs().unwrap();
+    assert_eq!(
+        jobs[0].generation.0, 1,
+        "segment retries must not bump generation"
+    );
+}
+
+#[tokio::test]
+async fn http2_fallback_detection_and_force_http2() {
+    let payload = deterministic_bytes(32 * 1024, 127);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+
+    // HTTP/1.1 probe against a 505-only route fails even after h2 retry
+    // (testserver speaks HTTP/1.1 only, ALPN downgrades and still gets 505).
+    let h1 = afflux_core::build_http1_client().unwrap();
+    let res = afflux_core::probe(&h1, &format!("{}/h2-required", server.base_url())).await;
+    assert!(
+        matches!(res, Err(EngineError::UnexpectedStatus(505))),
+        "expected 505 detection, got {res:?}"
+    );
+
+    // h2 client against a normal route negotiates down to HTTP/1.1 fine.
+    let h2 = afflux_core::build_http2_client().unwrap();
+    let probed = afflux_core::probe(&h2, &format!("{}/slow/5", server.base_url()))
+        .await
+        .unwrap();
+    assert_eq!(probed.identity.total_len, Some(payload.len() as u64));
+    assert!(!probed.requires_http2);
+
+    // Forced h2 download completes end to end.
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+    let opts = DownloadOptions {
+        segments_count: 2,
+        per_origin_limit: 2,
+        force_http2: true,
+        ..DownloadOptions::default()
+    };
+    let outcome = download_segmented(
+        &h1,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(8),
+            generation: Generation(1),
+            url: &format!("{}/slow/5", server.base_url()),
+            staging_path: &dir.path().join("file.part"),
+            destination_path: &dest,
+            segments_count: 2,
+            per_origin_limit: 2,
+        },
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        afflux_core::DownloadOutcome::Completed(_)
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
 #[test]
 fn free_space_reports_available_bytes() {
     let dir = tempdir().unwrap();

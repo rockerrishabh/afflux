@@ -193,6 +193,7 @@ struct ChunkedThrottleStream {
     delay: Duration,
     drop_after: Option<usize>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    started: bool,
 }
 
 impl futures_core_stream::Stream for ChunkedThrottleStream {
@@ -209,6 +210,18 @@ impl futures_core_stream::Stream for ChunkedThrottleStream {
         }
         if self.cursor >= self.data.len() {
             return Poll::Ready(None);
+        }
+        // First chunk is emitted immediately; the throttle delay applies
+        // between subsequent chunks (realistic mid-stream stall shape).
+        if !self.started {
+            self.started = true;
+            let max_end = self
+                .drop_after
+                .map_or(self.data.len(), |d| d.min(self.data.len()));
+            let end = (self.cursor + self.chunk_size).min(max_end);
+            let chunk = self.data.slice(self.cursor..end);
+            self.cursor = end;
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
         if !self.delay.is_zero() {
             if let Some(sleep) = self.sleep.as_mut() {
@@ -271,6 +284,13 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
         (state.payload_v1.clone(), "\"v1\"".to_owned())
     };
     let total = payload.len();
+
+    if path == "/h2-required" && req.version() == hyper::Version::HTTP_11 {
+        return Response::builder()
+            .status(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
+            .body(empty_body())
+            .unwrap();
+    }
 
     if path == "/no-head" && is_head {
         return Response::builder()
@@ -340,6 +360,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
             delay,
             drop_after: None,
             sleep: None,
+            started: false,
         });
         return builder.body(stream.boxed()).unwrap();
     }
@@ -378,6 +399,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
             delay: Duration::from_millis(delay_ms),
             drop_after: None,
             sleep: None,
+            started: false,
         });
         return builder.body(stream.boxed()).unwrap();
     }
@@ -415,6 +437,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
             delay: Duration::ZERO,
             drop_after: Some(drop_at),
             sleep: None,
+            started: false,
         });
         return builder.body(stream.boxed()).unwrap();
     }

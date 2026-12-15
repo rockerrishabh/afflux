@@ -18,6 +18,7 @@ fn fast_policy(max_attempts: u32) -> RetryPolicy {
         stall_timeout: Duration::from_millis(250),
         global_rate_bps: None,
         connection_rate_bps: None,
+        force_http2: false,
     }
 }
 
@@ -98,7 +99,9 @@ async fn exhausted_stall_retries_leave_failed_job() {
     let jobs = service.list().await.unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "Failed");
-    assert_eq!(jobs[0].bytes_committed, 0);
+    // First chunk of each attempt lands before the stall gap, and that
+    // progress is checkpointed (not discarded) when retries exhaust.
+    assert!(jobs[0].bytes_committed > 0, "checkpoint progress retained");
     service.shutdown().await;
 }
 
