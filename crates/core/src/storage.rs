@@ -128,7 +128,7 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
             return None;
         }
         let stat = unsafe { stat.assume_init() };
-        Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
     #[cfg(not(any(windows, unix)))]
     {
