@@ -158,14 +158,14 @@ pub enum PublishOutcome {
 pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOutcome> {
     #[cfg(unix)]
     {
-        return match std::fs::hard_link(src, dest) {
+        match std::fs::hard_link(src, dest) {
             Ok(()) => {
                 std::fs::remove_file(src)?;
                 Ok(PublishOutcome::Published)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PublishOutcome::Conflict),
             Err(e) => Err(e),
-        };
+        }
     }
     #[cfg(windows)]
     {
