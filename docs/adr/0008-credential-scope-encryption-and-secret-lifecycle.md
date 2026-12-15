@@ -1,6 +1,6 @@
 # ADR-0008: Credential Scope, Encryption, and Secret Lifecycle
 
-- **Status:** Accepted (Gate 9 key/redaction verification required in Phase 0)
+- **Status:** Accepted (Phase 0 Gate 9 verified for desktop `keyring`, `AndroidKeyStore` + DataStore, Argon2id, AAD-bound `XChaCha20-Poly1305`, and redaction)
 
 ## Context
 Authenticated downloads require storing saved logins and transient cookies/tokens across pauses, schedules, and restarts while obeying OS keychain size limits (~2.5 KB on Windows) and preventing secret leakage across redirects, logs, exports, or `yt-dlp` arguments (`I-10`).

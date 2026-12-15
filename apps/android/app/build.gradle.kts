@@ -5,15 +5,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val keystorePropsText =
+    providers.fileContents(rootProject.layout.projectDirectory.file("keystore.properties")).asText.orNull
+
 val keystoreProps = Properties().apply {
-    val propsFile = rootProject.file("keystore.properties")
-    if (propsFile.isFile) {
-        propsFile.inputStream().use { load(it) }
+    if (!keystorePropsText.isNullOrEmpty()) {
+        load(keystorePropsText.reader())
     }
 }
 
 fun signingProp(envName: String, propName: String): String? =
-    System.getenv(envName)?.takeIf { it.isNotBlank() }
+    providers.environmentVariable(envName).orNull?.takeIf { it.isNotBlank() }
         ?: keystoreProps.getProperty(propName)?.takeIf { it.isNotBlank() }
 
 val releaseStorePath = signingProp("AFFLUX_KEYSTORE_PATH", "storeFile")
@@ -29,12 +31,14 @@ val hasReleaseSigning =
 android {
     namespace = "dev.afflux.app"
     compileSdk = 37
-    System.getenv("ANDROID_NDK_HOME")
+    providers.environmentVariable("ANDROID_NDK_HOME")
+        .orNull
         ?.takeIf { it.isNotBlank() }
         ?.let { ndkDir ->
             val propsFile = File(ndkDir, "source.properties")
-            if (propsFile.isFile) {
-                val props = Properties().apply { propsFile.inputStream().use { load(it) } }
+            val propsText = providers.fileContents(layout.file(provider { propsFile })).asText.orNull
+            if (!propsText.isNullOrEmpty()) {
+                val props = Properties().apply { load(propsText.reader()) }
                 props.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }?.let {
                     ndkVersion = it
                 }
