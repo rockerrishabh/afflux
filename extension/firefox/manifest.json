@@ -14,9 +14,9 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "afflux@afflux.invalid",
+      "id": "{c7f8f82a-7b8e-4e43-9b14-31b7d39f4c01}",
       "strict_min_version": "115.0",
-      "update_url": "https://github.com/afflux/afflux/releases/latest/download/updates.json"
+      "update_url": "https://github.com/rockerrishabh/afflux/releases/latest/download/updates.json"
     }
   }
 }

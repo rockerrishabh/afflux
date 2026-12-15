@@ -8,6 +8,7 @@ members = [
     "crates/ipc",
     "crates/native-host",
     "crates/media",
+    "crates/updater",
     "crates/android-ffi",
 ]
 

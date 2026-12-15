@@ -2,10 +2,11 @@ package dev.afflux.app
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,12 +14,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -39,6 +42,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val crashFile = filesDir.resolve("last-crash.txt")
+        val safUriFile = filesDir.resolve("gate7-saf-uri.txt")
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -56,11 +60,12 @@ class MainActivity : ComponentActivity() {
             it.delete()
             "Last crash:\n$txt"
         }
-        val initialGate6 = filesDir.resolve("gate6-status.txt")
-            .takeIf { it.exists() }
+        val initialGate6 = "Gate 6: ${readGate6StatusSummary(this)}"
+        val initialGate7 = safUriFile.takeIf { it.exists() }
             ?.readText()
-            ?.let { "Gate 6 last status: $it" }
-        val initialStatus = listOfNotNull(lastCrash, initialGate6)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { "Gate 7 saved URI present (ready for Reopen check)" }
+        val initialStatus = listOfNotNull(lastCrash, initialGate6, initialGate7)
             .joinToString("\n\n")
             .ifEmpty { "Phase 0 Android Gates Ready" }
 
@@ -73,7 +78,7 @@ class MainActivity : ComponentActivity() {
                         contract = ActivityResultContracts.RequestPermission(),
                     ) { granted ->
                         val schedMsg = scheduleTransferExecution(this@MainActivity)
-                        status = "notif=$granted; $schedMsg. Swipe app away now and reopen after 15s"
+                        status = "notif=$granted; $schedMsg. Test screen-off / Airplane Mode / swipe-away, then reopen."
                     }
 
                     val safLauncher = rememberLauncherForActivityResult(
@@ -84,17 +89,19 @@ class MainActivity : ComponentActivity() {
                             return@rememberLauncherForActivityResult
                         }
                         status = runCatching {
-                            try {
-                                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                                    val report = probeFdCapabilities(pfd.fd)
-                                    "SAF probe: seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging}"
-                                } ?: "SAF returned null ParcelFileDescriptor"
-                            } finally {
-                                try {
-                                    DocumentsContract.deleteDocument(contentResolver, uri)
-                                } catch (_: Throwable) {
-                                }
+                            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            val persistable = try {
+                                contentResolver.takePersistableUriPermission(uri, flags)
+                                true
+                            } catch (_: SecurityException) {
+                                false
                             }
+                            safUriFile.writeText(uri.toString())
+                            contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                                val report = probeFdCapabilities(pfd.fd)
+                                "SAF saved (persistableGrant=$persistable): seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging}. Restart app or delete/revoke file in Files, then tap Reopen Saved SAF URI."
+                            } ?: "SAF returned null ParcelFileDescriptor"
                         }.getOrElse { "SAF probe error: ${it.javaClass.simpleName}: ${it.message}" }
                     }
 
@@ -115,7 +122,7 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             } else {
-                                status = "Gate 6: initializing Rust engine & scheduling..."
+                                status = "Gate 6: initializing Rust engine & scheduling 30s UIDT..."
                                 Thread {
                                     val engineCheck = runCatching {
                                         AndroidEngine(filesDir.resolve("afflux.db").absolutePath).close()
@@ -123,12 +130,30 @@ class MainActivity : ComponentActivity() {
                                     }.getOrElse { "Rust init error: ${it.javaClass.simpleName}: ${it.message}" }
                                     val schedMsg = scheduleTransferExecution(this@MainActivity)
                                     runOnUiThread {
-                                        status = "$engineCheck; $schedMsg. Wait for notification, then swipe app away and reopen after 15s"
+                                        status = "$engineCheck; $schedMsg. Lock screen, toggle Airplane Mode off/on, or swipe app away, then refresh/reopen."
                                     }
                                 }.start()
                             }
                         }) {
-                            Text("Gate 6: Start Background Transfer")
+                            Text("Gate 6: Start / Resume UIDT (30s)")
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                status = "Gate 6: ${readGate6StatusSummary(this@MainActivity)}"
+                            }) {
+                                Text("Refresh Gate 6")
+                            }
+                            OutlinedButton(onClick = {
+                                status = runCatching {
+                                    AndroidEngine(filesDir.resolve("afflux.db").absolutePath).use {
+                                        it.resetGate6Checkpoint()
+                                    }
+                                    filesDir.resolve("gate6-status.txt").delete()
+                                    "Gate 6 checkpoint reset"
+                                }.getOrElse { "Gate 6 reset error: ${it.message}" }
+                            }) {
+                                Text("Reset Gate 6")
+                            }
                         }
                         Button(onClick = {
                             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -157,8 +182,33 @@ class MainActivity : ComponentActivity() {
                         }) {
                             Text("Gate 7: Probe MediaStore FD")
                         }
-                        Button(onClick = { safLauncher.launch("afflux-saf-probe.bin") }) {
-                            Text("Gate 7: Probe SAF FD")
+                        Button(onClick = { safLauncher.launch("afflux-gate7-persistent.bin") }) {
+                            Text("Gate 7: Pick & Persist SAF URI")
+                        }
+                        OutlinedButton(onClick = {
+                            val rawUri = safUriFile.takeIf { it.exists() }?.readText()?.trim()
+                            if (rawUri.isNullOrEmpty()) {
+                                status = "Gate 7 reopen: no saved SAF URI yet — tap Pick & Persist SAF URI first"
+                                return@OutlinedButton
+                            }
+                            status = runCatching {
+                                val uri = Uri.parse(rawUri)
+                                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                                    val report = probeFdCapabilities(pfd.fd)
+                                    "Gate 7 reopen ok: seekable=${report.seekableRandomAccess}, sync=${report.syncDataSupported}, staging=${report.requiresAppStaging} (URI=$rawUri)"
+                                } ?: "Gate 7 reopen recovery: state=Waiting for storage permission (null FD)"
+                            }.getOrElse { err ->
+                                val stagingFile = filesDir.resolve("gate7-staging-fallback.part")
+                                val stagingOk = runCatching {
+                                    stagingFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                                    val len = stagingFile.length()
+                                    stagingFile.delete()
+                                    len == 4L
+                                }.getOrDefault(false)
+                                "Gate 7 recovery ok: state=Waiting for storage permission (${err.javaClass.simpleName}: ${err.message}); app-staging fallback=${if (stagingOk) "ready" else "failed"}"
+                            }
+                        }) {
+                            Text("Gate 7: Reopen Saved SAF URI")
                         }
                         Button(onClick = {
                             status = "Gate 8: Updating yt-dlp & fetching video..."
@@ -193,8 +243,8 @@ class MainActivity : ComponentActivity() {
                             Thread {
                                 val msg = runCatching {
                                     runBlocking {
-                                        val [key1, id1] = AndroidKeyVault.loadOrInitMasterKey(applicationContext)
-                                        val [key2, id2] = AndroidKeyVault.loadOrInitMasterKey(applicationContext)
+                                        val (key1, id1) = AndroidKeyVault.loadOrInitMasterKey(applicationContext)
+                                        val (key2, id2) = AndroidKeyVault.loadOrInitMasterKey(applicationContext)
                                         check(id1 == id2 && key1.contentEquals(key2)) { "Key reload mismatch" }
                                         "Gate 9 ok: AndroidKeyStore + DataStore key_id=$id1 (${key1.size * 8}-bit)"
                                     }

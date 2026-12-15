@@ -17,42 +17,132 @@ import android.os.IBinder
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import uniffi.afflux_android_ffi.AndroidEngine
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val CHANNEL_ID = "afflux_transfers"
 private const val UIDT_JOB_ID = 1001
 private const val FGS_NOTIF_ID = 1002
 private const val GATE6_TAG = "AffluxGate6"
+private const val GATE6_TOTAL_TICKS = 30
+
+internal data class Gate6RunHandle(
+    val stopRequested: AtomicBoolean = AtomicBoolean(false),
+    val currentTick: AtomicInteger = AtomicInteger(0),
+    val generation: Long = 1L,
+    val networkDrops: Int = 0,
+    val totalTicks: Int = GATE6_TOTAL_TICKS,
+)
+
+internal fun readGate6StatusSummary(context: Context): String {
+    val dbFile = context.filesDir.resolve("afflux.db")
+    val dbSummary = runCatching {
+        AndroidEngine(dbFile.absolutePath).use { engine ->
+            engine.loadGate6Checkpoint()?.let { cp ->
+                "DB tick=${cp.tick}/${cp.total} state=${cp.state} gen=${cp.generation} drops=${cp.networkDrops}"
+            }
+        }
+    }.getOrNull()
+    val fileSummary = context.filesDir.resolve("gate6-status.txt")
+        .takeIf { it.exists() }
+        ?.readText()
+    return listOfNotNull(dbSummary, fileSummary)
+        .joinToString(" | ")
+        .ifEmpty { "no Gate 6 run yet" }
+}
 
 private fun runGate6TransferLoop(
     context: Context,
-    notifyProgress: (Int, Int) -> Unit,
+    notifyProgress: (Int, Int, Long) -> Unit,
     onDone: () -> Unit,
-) {
+): Gate6RunHandle {
+    val dbPath = context.filesDir.resolve("afflux.db").absolutePath
+    val existing = runCatching {
+        AndroidEngine(dbPath).use { it.loadGate6Checkpoint() }
+    }.getOrNull()
+
+    val resuming = existing != null &&
+        existing.state != "complete" &&
+        existing.tick.toInt() < existing.total.toInt()
+    val startTick = if (resuming) existing.tick.toInt() else 0
+    val totalTicks = if (resuming) existing.total.toInt() else GATE6_TOTAL_TICKS
+    val generation = (existing?.generation ?: 0UL).toLong() + 1L
+    val networkDrops = existing?.networkDrops?.toInt() ?: 0
+
+    val handle = Gate6RunHandle(
+        currentTick = AtomicInteger(startTick),
+        generation = generation,
+        networkDrops = networkDrops,
+        totalTicks = totalTicks,
+    )
+
     Thread {
         val statusFile = context.filesDir.resolve("gate6-status.txt")
-        val totalTicks = 15
         runCatching {
-            statusFile.writeText("running 0/$totalTicks")
-            for (tick in 1..totalTicks) {
-                Thread.sleep(1000)
-                val msg = "running $tick/$totalTicks (survives swipe-away)"
-                statusFile.writeText(msg)
-                Log.i(GATE6_TAG, msg)
-                notifyProgress(tick, totalTicks)
+            AndroidEngine(dbPath).use { engine ->
+                engine.recordGate6Checkpoint(
+                    startTick.toUInt(),
+                    totalTicks.toUInt(),
+                    "running",
+                    generation.toULong(),
+                    networkDrops.toUInt(),
+                )
+                statusFile.writeText(
+                    "running $startTick/$totalTicks (gen=$generation, drops=$networkDrops)",
+                )
+                for (tick in (startTick + 1)..totalTicks) {
+                    if (handle.stopRequested.get()) {
+                        return@use
+                    }
+                    Thread.sleep(1000)
+                    if (handle.stopRequested.get()) {
+                        return@use
+                    }
+                    handle.currentTick.set(tick)
+                    engine.recordGate6Checkpoint(
+                        tick.toUInt(),
+                        totalTicks.toUInt(),
+                        "running",
+                        generation.toULong(),
+                        networkDrops.toUInt(),
+                    )
+                    val msg = "running $tick/$totalTicks (gen=$generation, drops=$networkDrops)"
+                    statusFile.writeText(msg)
+                    Log.i(GATE6_TAG, msg)
+                    notifyProgress(tick, totalTicks, generation)
+                }
+                if (!handle.stopRequested.get()) {
+                    engine.recordGate6Checkpoint(
+                        totalTicks.toUInt(),
+                        totalTicks.toUInt(),
+                        "complete",
+                        generation.toULong(),
+                        networkDrops.toUInt(),
+                    )
+                    statusFile.writeText(
+                        "completed $totalTicks/$totalTicks ticks (gen=$generation, drops=$networkDrops)",
+                    )
+                    Log.i(GATE6_TAG, "completed $totalTicks/$totalTicks (gen=$generation)")
+                }
             }
-            statusFile.writeText("completed $totalTicks/$totalTicks ticks")
-            Log.i(GATE6_TAG, "completed $totalTicks/$totalTicks ticks")
         }.onFailure { err ->
             val msg = "failed: ${err.javaClass.simpleName}: ${err.message}"
             statusFile.writeText(msg)
             Log.e(GATE6_TAG, msg, err)
         }
-        onDone()
+        if (!handle.stopRequested.get()) {
+            onDone()
+        }
     }.start()
+    return handle
 }
 
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class AffluxUserInitiatedJobService : JobService() {
+    @Volatile
+    private var activeHandle: Gate6RunHandle? = null
+
     override fun onStartJob(params: JobParameters): Boolean {
         val statusFile = filesDir.resolve("gate6-status.txt")
         runCatching {
@@ -60,17 +150,17 @@ class AffluxUserInitiatedJobService : JobService() {
             val mgr = getSystemService(NotificationManager::class.java)
             val builder = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setContentTitle("Afflux Gate 6 Transfer")
-                .setContentText("Running UIDT job 0/15")
+                .setContentText("Starting durable SQLite UIDT job...")
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
             setNotification(params, UIDT_JOB_ID, builder.build(), JOB_END_NOTIFICATION_POLICY_DETACH)
 
-            runGate6TransferLoop(
+            activeHandle = runGate6TransferLoop(
                 this,
-                notifyProgress = { tick, total ->
+                notifyProgress = { tick, total, gen ->
                     try {
-                        builder.setContentText("Running UIDT job $tick/$total")
+                        builder.setContentText("Running UIDT $tick/$total (gen=$gen)")
                             .setProgress(total, tick, false)
                         mgr.notify(UIDT_JOB_ID, builder.build())
                     } catch (err: Throwable) {
@@ -79,9 +169,12 @@ class AffluxUserInitiatedJobService : JobService() {
                 },
                 onDone = {
                     try {
+                        val handle = activeHandle
                         val doneNotif = NotificationCompat.Builder(this, CHANNEL_ID)
                             .setContentTitle("Afflux Gate 6 Complete")
-                            .setContentText("Finished 15/15 ticks")
+                            .setContentText(
+                                "Finished ${handle?.totalTicks ?: GATE6_TOTAL_TICKS}/${handle?.totalTicks ?: GATE6_TOTAL_TICKS} (gen=${handle?.generation ?: 1})",
+                            )
                             .setSmallIcon(android.R.drawable.stat_sys_download_done)
                             .setOngoing(false)
                             .build()
@@ -101,10 +194,28 @@ class AffluxUserInitiatedJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        val reason =
-            "stopReason=${params.stopReason}"
-        filesDir.resolve("gate6-status.txt").writeText("interrupted by OS ($reason)")
-        Log.w(GATE6_TAG, "onStopJob: $reason")
+        val handle = activeHandle
+        handle?.stopRequested?.set(true)
+        val pausedTick = handle?.currentTick?.get() ?: 0
+        val total = handle?.totalTicks ?: GATE6_TOTAL_TICKS
+        val gen = handle?.generation ?: 1L
+        val drops = (handle?.networkDrops ?: 0) + 1
+        try {
+            AndroidEngine(filesDir.resolve("afflux.db").absolutePath).use { engine ->
+                engine.recordGate6Checkpoint(
+                    pausedTick.toUInt(),
+                    total.toUInt(),
+                    "paused_os",
+                    gen.toULong(),
+                    drops.toUInt(),
+                )
+            }
+        } catch (err: Throwable) {
+            Log.w(GATE6_TAG, "failed to record paused_os checkpoint", err)
+        }
+        val msg = "paused by OS (stopReason=${params.stopReason}) at $pausedTick/$total (gen=$gen, drops=$drops); reschedule=true"
+        filesDir.resolve("gate6-status.txt").writeText(msg)
+        Log.w(GATE6_TAG, "onStopJob: $msg")
         return true
     }
 }
@@ -115,7 +226,7 @@ class AffluxForegroundService : Service() {
         val mgr = getSystemService(NotificationManager::class.java)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Afflux Gate 6 Transfer")
-            .setContentText("Running foreground service 0/15")
+            .setContentText("Running foreground service 0/$GATE6_TOTAL_TICKS")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
@@ -123,10 +234,14 @@ class AffluxForegroundService : Service() {
 
         runGate6TransferLoop(
             this,
-            notifyProgress = { tick, total ->
-                builder.setContentText("Running foreground service $tick/$total")
-                    .setProgress(total, tick, false)
-                mgr.notify(FGS_NOTIF_ID, builder.build())
+            notifyProgress = { tick, total, gen ->
+                try {
+                    builder.setContentText("Running FGS $tick/$total (gen=$gen)")
+                        .setProgress(total, tick, false)
+                    mgr.notify(FGS_NOTIF_ID, builder.build())
+                } catch (err: Throwable) {
+                    Log.w(GATE6_TAG, "FGS notifyProgress failed", err)
+                }
             },
             onDone = {
                 stopForeground(STOP_FOREGROUND_DETACH)
@@ -157,7 +272,7 @@ fun scheduleTransferExecution(context: Context): String {
                 .build()
             val code = scheduler.schedule(info)
             if (code == JobScheduler.RESULT_SUCCESS) {
-                "UIDT Job scheduled (RESULT_SUCCESS)"
+                "UIDT Job scheduled (30s SQLite checkpoint, RESULT_SUCCESS)"
             } else {
                 context.filesDir.resolve("gate6-status.txt").writeText("schedule returned RESULT_FAILURE ($code)")
                 "UIDT Job failed to schedule (code=$code)"

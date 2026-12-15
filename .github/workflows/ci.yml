@@ -88,8 +88,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      - name: Type-check and test extension
+      - name: Type-check, test, and package extension
         run: |
           cd extension
           npm install
           npm run check
+          npm run build
