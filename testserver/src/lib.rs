@@ -223,6 +223,12 @@ impl futures_core_stream::Stream for ChunkedThrottleStream {
             self.cursor = end;
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
+        if self.delay == Duration::MAX {
+            // Permanent stall: never wake. The client times out and drops
+            // the connection, which terminates this stream promptly.
+            // Platform-independent (no timer/hyper poll quirks involved).
+            return Poll::Pending;
+        }
         if !self.delay.is_zero() {
             if let Some(sleep) = self.sleep.as_mut() {
                 match sleep.as_mut().poll(cx) {
@@ -348,8 +354,9 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
         if is_head {
             return builder.body(empty_body()).unwrap();
         }
+        let _ = stall_ms; // delay value superseded by disconnect-driven stall
         let delay = if state.take_stall_token() {
-            Duration::from_millis(stall_ms)
+            Duration::MAX
         } else {
             Duration::ZERO
         };
