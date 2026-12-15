@@ -28,25 +28,25 @@ pub enum IpcEndpoint {
 impl IpcEndpoint {
     #[must_use]
     pub fn for_data_dir(data_dir: &Path, instance_tag: &str) -> Self {
+        let clean: String = instance_tag
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(24)
+            .collect();
         #[cfg(windows)]
         {
             let _ = data_dir;
-            let clean: String = instance_tag
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
             Self::NamedPipe(format!(r"\\.\pipe\afflux-{clean}"))
         }
         #[cfg(unix)]
         {
-            let _ = instance_tag;
-            Self::UnixSocket(data_dir.join("afflux.sock"))
+            Self::UnixSocket(data_dir.join(format!("afflux-{clean}.sock")))
         }
     }
 }

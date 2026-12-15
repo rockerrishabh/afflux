@@ -51,9 +51,10 @@ async fn gate5_autolaunches_probe_daemon_and_fails_cleanly_when_missing() {
         }
     );
 
+    let bad_dir = tempdir().unwrap();
     let bad_tag = format!("gate5-missing-{}", std::process::id());
-    let bad_ep = IpcEndpoint::for_data_dir(dir.path(), &bad_tag);
-    let missing = dir.path().join("does-not-exist.exe");
+    let bad_ep = IpcEndpoint::for_data_dir(bad_dir.path(), &bad_tag);
+    let missing = bad_dir.path().join("does-not-exist.exe");
     let err = forward_with_autolaunch(&bad_ep, Some(&missing), &[], &req, Duration::from_secs(1))
         .await
         .unwrap_err();
