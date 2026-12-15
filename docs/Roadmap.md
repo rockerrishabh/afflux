@@ -113,7 +113,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 - [ ] Dedicated blocking writer thread with byte-bounded queue (16–32 MiB global budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
 - [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`)
 - [ ] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/publish -> `complete`, no-clobber)
-- [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout aborts to `Failed` with checkpoint kept for `resume` (ADR-0013); backoff retries + throttle-aware clocks pending)*
+- [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout plus service-level exponential-backoff retries (default 3 attempts) for transient errors — stalls, drops, EOF, 429/5xx — resuming from checkpoints; deterministic stall-first testserver route e2e-tested. Throttle-aware stall clocks pending with speed limits)*
 - [ ] Resume automatically when the network returns or the app restarts
 - [ ] Refresh an expired link without losing progress (retaining partial data only when replacement representation identity matches)
 - [ ] Accept both filesystem paths and capability-qualified open file descriptors
