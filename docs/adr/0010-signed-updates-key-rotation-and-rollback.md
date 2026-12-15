@@ -1,6 +1,6 @@
 # ADR-0010: Signed Updates, Key Rotation, and Rollback
 
-- **Status:** Accepted (Trust model check in Phase 0 Gate 10; full implementation in Phase 6)
+- **Status:** Accepted (Phase 0 Gate 10 verified: AMO unlisted `.xpi` installed in Firefox, Android RSA-4096 `apksigner`, `crates/updater` Ed25519 + anti-downgrade tests)
 
 ## Context
 Afflux distributes outside app/extension stores across desktop installers, Windows portable archives, Linux packages, Android per-ABI APKs, Firefox `.xpi`, and `yt-dlp` binaries. Rejecting all remote downgrades while allowing recovery from a broken `yt-dlp` update requires explicit separation of trust rules.
