@@ -109,7 +109,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 **Reliability**
 
-- [ ] Pause, resume, and recovery after a crash or power cut
+- [ ] Pause, resume, and recovery after a crash or power cut *(Progress 2026-12-15: checkpointed engine (`download_segmented`/`resume_segmented`, periodic `sync_data` barrier + SQLite cursor commits, Ctrl-C pause) behind standalone CLI; kill-mid-download → checkpoint → `resume` completion e2e-tested against `testserver`; power-cut via Phase 0 sim target)*
 - [ ] Dedicated blocking writer thread with byte-bounded queue (16–32 MiB global budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
 - [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`)
 - [ ] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/publish -> `complete`, no-clobber)
@@ -120,7 +120,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 **Files and integrity**
 
-- [ ] Filename from `Content-Disposition` or URL, safely cleaned against traversal, Windows reserved names, ADS, UNC, symlinks, junctions, and reparse points
+- [ ] Filename from `Content-Disposition` or URL, safely cleaned against traversal, Windows reserved names, ADS, UNC, symlinks, junctions, and reparse points *(Progress 2026-12-15: probe extracts Content-Disposition/URL filename, `sanitize_filename` + authorized-dir resolution, rename-on-collision in CLI `add`)*
 - [ ] Duplicate handling: rename, overwrite, skip or resume (never clobber unrelated files)
 - [ ] SHA-256, SHA-1, MD5 and BLAKE3 verification
 
@@ -135,7 +135,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 - [ ] Authoritative `service` actor managing state transitions, coalesced events, and dedicated blocking SQLite writer connection
 - [ ] Local IPC (`crates/ipc`: Windows named pipe / Unix socket, current-user scoped, protocol version check) and exclusive data-directory file lock
-- [ ] `afflux` CLI (`add`, `list`, `pause`, `resume`, `remove`, JSON output) and `affluxd` headless entry point for Phase 1 standalone runs
+- [ ] `afflux` CLI (`add`, `list`, `pause`, `resume`, `remove`, JSON output) and `affluxd` headless entry point for Phase 1 standalone runs *(Progress 2026-12-15: `crates/cli` standalone in-process `afflux` + `affluxd` startup-reconcile/resume shipped; authoritative service actor + IPC wiring pending)*
 
 **Done when:** all invariants (`I-01`..`I-15`) pass layered verification (unit, property-based, fault injection, deterministic stage crash recovery, 100-kill test, and power-cut simulation).
 
