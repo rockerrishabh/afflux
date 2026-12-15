@@ -37,7 +37,7 @@ def signing_configured(android_dir: Path) -> bool:
         for name in (
             "AFFLUX_KEYSTORE_PATH",
             "AFFLUX_KEYSTORE_PASSWORD",
-            "AFFLUX_KEY_ALIAS",
+            "AFFLUX_KEYSTORE_ALIAS",
             "AFFLUX_KEY_PASSWORD",
         )
     )
@@ -105,7 +105,7 @@ def main() -> int:
     if args.mode == "release" and not args.allow_unsigned and not signing_configured(android_dir):
         print(
             "Release signing is not configured.\n"
-            "Provide AFFLUX_KEYSTORE_PATH, AFFLUX_KEYSTORE_PASSWORD, AFFLUX_KEY_ALIAS and\n"
+            "Provide AFFLUX_KEYSTORE_PATH, AFFLUX_KEYSTORE_PASSWORD, AFFLUX_KEYSTORE_ALIAS and\n"
             "AFFLUX_KEY_PASSWORD env vars (or apps/android/keystore.properties), or pass\n"
             "--allow-unsigned.",
             file=sys.stderr,

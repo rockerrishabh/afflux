@@ -1,0 +1,6 @@
+# Expected SHA-256 fingerprint (colon-separated, uppercase) of the Afflux
+# Android release signing certificate. The release workflow verifies every
+# release APK against this value with apksigner; a mismatch (wrong keystore
+# secret, unsigned APK, rotated key) fails the release. This fingerprint is
+# public information (printed by apksigner on any distributed APK).
+92:C9:65:90:A1:15:81:FE:81:CC:35:FE:48:44:D1:D9:D8:A0:C0:A4:B8:72:53:81:11:A8:19:3E:7D:08:8A:1C

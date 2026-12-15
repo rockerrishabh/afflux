@@ -1,7 +1,7 @@
 param(
     [string]$KeystorePath = "apps\android\afflux-release.jks",
     [string]$Alias = "afflux",
-    [string]$DistinguishedName = "CN=Afflux, O=Afflux, L=Local, C=US",
+    [string]$DistinguishedName = "CN=Afflux, O=Afflux Project, C=IN",
     [int]$ValidityDays = 10000,
     [switch]$Force
 )
@@ -23,10 +23,9 @@ if ((Test-Path $propsPath) -and -not $Force) {
     throw "keystore.properties already exists at $propsPath (pass -Force to overwrite)"
 }
 
-if ($Force) {
-    if (Test-Path $resolvedKeystore) { Remove-Item -Force $resolvedKeystore }
-    if (Test-Path $propsPath) { Remove-Item -Force $propsPath }
-}
+# Generate + verify into a temp keystore first; existing files are only
+# replaced after the new keystore passes verification (never delete-then-fail).
+$tempKeystore = "$resolvedKeystore.new"
 
 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
 $bytes = New-Object byte[] 24
@@ -42,9 +41,10 @@ if (-not $keytool) {
     throw "keytool not found on PATH or in JAVA_HOME"
 }
 
+if (Test-Path $tempKeystore) { Remove-Item -Force $tempKeystore }
 & $keytool -genkeypair -v `
     -storetype PKCS12 `
-    -keystore $resolvedKeystore `
+    -keystore $tempKeystore `
     -alias $Alias `
     -keyalg RSA `
     -keysize 4096 `
@@ -55,6 +55,22 @@ if (-not $keytool) {
     -keypass $password
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
+}
+
+# Verify the temp keystore opens with the generated password before replacing anything.
+& $keytool -list -keystore $tempKeystore -alias $Alias -storepass $password | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item -Force $tempKeystore -ErrorAction SilentlyContinue
+    throw "Generated keystore failed verification; existing keystore left untouched."
+}
+
+# Verified: now replace targets, keeping a .bak of any previous keystore.
+if (Test-Path $resolvedKeystore) {
+    Move-Item -Force $resolvedKeystore "$resolvedKeystore.bak"
+}
+Move-Item -Force $tempKeystore $resolvedKeystore
+if (Test-Path $propsPath) {
+    Move-Item -Force $propsPath "$propsPath.bak"
 }
 
 $androidDir = Join-Path $repoRoot "apps\android"
