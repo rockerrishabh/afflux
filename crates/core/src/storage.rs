@@ -92,6 +92,51 @@ impl WriteTarget for OsFileTarget {
     }
 }
 
+/// Best-effort free space (bytes) on the volume containing `path`
+/// (`path` may be a file or directory; its parent is used for files).
+/// Returns `None` when the platform query fails — callers treat that as unknown.
+#[must_use]
+pub fn free_space_bytes(path: &Path) -> Option<u64> {
+    let dir: &Path = if path.is_dir() { path } else { path.parent()? };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr() as windows_sys::core::PCWSTR,
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(available);
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        let stat = unsafe { stat.assume_init() };
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Simulates sudden power loss by discarding all bytes written since the last `sync_data()`.
 #[derive(Debug, Clone)]
 pub struct PowerCutSimTarget {

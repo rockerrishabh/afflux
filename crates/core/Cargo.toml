@@ -9,8 +9,11 @@ publish = false
 [dependencies]
 afflux-domain = { version = "0.0.1", path = "../domain" }
 afflux-store = { version = "0.0.1", path = "../store" }
+blake3 = "1.8.9"
 bytes.workspace = true
+md5 = "0.8.1"
 reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
+sha1 = "0.11.0"
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
@@ -20,3 +23,9 @@ url.workspace = true
 [dev-dependencies]
 afflux-testserver = { path = "../../testserver" }
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

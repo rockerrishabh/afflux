@@ -38,6 +38,8 @@ pub enum EngineError {
     UnexpectedStatus(u16),
     #[error("checksum mismatch")]
     ChecksumMismatch,
+    #[error("insufficient free space: needed {needed} bytes, available {available} bytes")]
+    InsufficientSpace { needed: u64, available: u64 },
     #[error("download paused")]
     Paused,
     #[error("stall timeout after {0:?} without data")]
@@ -48,6 +50,92 @@ pub enum EngineError {
 
 /// Sentinel `end_exclusive` for unknown-length single-stream segments.
 pub const UNBOUNDED_END: u64 = i64::MAX as u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    Sha256,
+    Sha1,
+    Md5,
+    Blake3,
+}
+
+impl HashKind {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Sha1 => "sha1",
+            Self::Md5 => "md5",
+            Self::Blake3 => "blake3",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "sha256" | "sha-256" => Some(Self::Sha256),
+            "sha1" | "sha-1" => Some(Self::Sha1),
+            "md5" => Some(Self::Md5),
+            "blake3" => Some(Self::Blake3),
+            _ => None,
+        }
+    }
+}
+
+/// Streams `path` through the selected hash algorithm, returning lowercase hex.
+pub fn compute_hash_file(kind: HashKind, path: &Path) -> Result<String, EngineError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok(match kind {
+        HashKind::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hex(&hasher.finalize())
+        }
+        HashKind::Sha1 => {
+            use sha1::Digest as _;
+            let mut hasher = sha1::Sha1::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hex(&hasher.finalize())
+        }
+        HashKind::Md5 => {
+            let mut ctx = md5::Context::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                ctx.consume(&buf[..n]);
+            }
+            hex(&ctx.finalize().0)
+        }
+        HashKind::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hasher.finalize().to_hex().to_string()
+        }
+    })
+}
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
@@ -64,6 +152,8 @@ pub struct DownloadOptions {
     /// Per-connection (per-segment) rate limit in bytes/second; each segment
     /// task gets its own bucket at this rate.
     pub connection_rate_bps: Option<u64>,
+    /// Expected content hash verified (streaming) after download, before finalize.
+    pub expected_hash: Option<(HashKind, String)>,
     pub cancel: Arc<AtomicBool>,
     pub on_progress: Option<ProgressCallback>,
 }
@@ -78,6 +168,7 @@ impl Default for DownloadOptions {
             rate_limiter: None,
             global_limiter: None,
             connection_rate_bps: None,
+            expected_hash: None,
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -315,6 +406,10 @@ pub async fn download_segmented(
         generation: req.generation,
         url: req.url,
         identity: &probed.identity,
+        expected_hash: opts
+            .expected_hash
+            .as_ref()
+            .map(|(kind, hex)| (kind.as_str(), hex.as_str())),
         staging_path: &staging_str,
         destination_path: &dest_str,
         segments: &leases,
@@ -394,7 +489,25 @@ pub async fn resume_segmented(
             })
             .collect()
     };
-    store.reset_http_job(download_id, new_gen, &probed.identity, &leases)?;
+    // Effective hash: caller-supplied wins, else the persisted expectation.
+    let mut effective_opts = opts.clone();
+    if effective_opts.expected_hash.is_none() {
+        effective_opts.expected_hash = stored
+            .expected_hash
+            .as_ref()
+            .and_then(|(kind, hex)| HashKind::from_name(kind).map(|k| (k, hex.clone())));
+    }
+    let stored_hash = effective_opts
+        .expected_hash
+        .as_ref()
+        .map(|(kind, hex)| (kind.as_str().to_owned(), hex.clone()));
+    store.reset_http_job(
+        download_id,
+        new_gen,
+        &probed.identity,
+        stored_hash.as_ref(),
+        &leases,
+    )?;
     run_segments(
         client,
         store,
@@ -409,7 +522,7 @@ pub async fn resume_segmented(
             total_len: probed.identity.total_len,
             truncate_staging: restart,
         },
-        opts,
+        &effective_opts,
     )
     .await
 }
@@ -420,6 +533,24 @@ async fn run_segments(
     spec: RunSpec,
     opts: &DownloadOptions,
 ) -> Result<DownloadOutcome, EngineError> {
+    // Free-space pre-flight for bounded downloads: fail before allocating
+    // the sparse `.part` when the staging volume cannot hold the remainder.
+    if let Some(total) = spec.total_len
+        && let Some(dir) = spec.staging_path.parent()
+    {
+        let current = std::fs::metadata(&spec.staging_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let needed = total.saturating_sub(current);
+        if needed > 0
+            && let Some(available) = crate::storage::free_space_bytes(dir)
+            && available < needed
+        {
+            let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+            return Err(EngineError::InsufficientSpace { needed, available });
+        }
+    }
+
     let target = match spec.total_len {
         Some(total) => OsFileTarget::open_or_create(&spec.staging_path, total)?,
         None => OsFileTarget::open_growing(&spec.staging_path, spec.truncate_staging)?,
@@ -543,6 +674,14 @@ async fn run_segments(
     });
     if spec.total_len.is_none() {
         store.record_total_len(spec.download_id, expected_len)?;
+    }
+    // Content-hash verification over the staged bytes before finalizing.
+    if let Some((kind, expected_hex)) = &opts.expected_hash {
+        let actual = compute_hash_file(*kind, &spec.staging_path)?;
+        if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+            let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+            return Err(EngineError::ChecksumMismatch);
+        }
     }
     let intent = FinalizationIntent {
         download_id: spec.download_id,

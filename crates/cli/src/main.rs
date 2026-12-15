@@ -15,9 +15,9 @@ const USAGE: &str = "\
 afflux — Afflux download manager (Phase 1 CLI)
 
 USAGE:
-  afflux add <url> [--dir DIR] [--name NAME] [--segments N] [--limit-rate RATE] [--json]
+  afflux add <url> [--dir DIR] [--name NAME] [--segments N] [--limit-rate RATE] [--sha256 HEX|--sha1 HEX|--md5 HEX|--blake3 HEX] [--json]
   afflux list [--json]
-  afflux resume <id> [--limit-rate RATE] [--json]
+  afflux resume <id> [--limit-rate RATE] [--sha256 HEX|--sha1 HEX|--md5 HEX|--blake3 HEX] [--json]
   afflux pause <id> [--json]
   afflux remove <id> [--json]
   afflux stop
@@ -183,6 +183,30 @@ struct ParsedAdd {
     name: Option<String>,
     segments: u32,
     rate_limit_bps: Option<u64>,
+    expected_hash: Option<(afflux_core::HashKind, String)>,
+}
+
+fn hash_flag_kind(flag: &str) -> Option<afflux_core::HashKind> {
+    afflux_core::HashKind::from_name(flag.strip_prefix("--")?)
+}
+
+fn parse_resume_hash(args: &[String]) -> Result<Option<(afflux_core::HashKind, String)>, CliError> {
+    let mut found: Option<(afflux_core::HashKind, String)> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(kind) = hash_flag_kind(arg) {
+            if found.is_some() {
+                return Err(CliError::Message(
+                    "hash flags are mutually exclusive".to_owned(),
+                ));
+            }
+            let raw = iter
+                .next()
+                .ok_or_else(|| CliError::Message(format!("{arg} requires a value")))?;
+            found = Some((kind, raw.clone()));
+        }
+    }
+    Ok(found)
 }
 
 fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
@@ -191,6 +215,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
     let mut name = None;
     let mut segments = 8u32;
     let mut rate_limit_bps = None;
+    let mut expected_hash: Option<(afflux_core::HashKind, String)> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -223,6 +248,18 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
                     .ok_or_else(|| CliError::Message("--limit-rate requires a value".into()))?;
                 rate_limit_bps = Some(parse_rate(raw)?);
             }
+            flag if hash_flag_kind(flag).is_some() => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Message(format!("{flag} requires a value")))?;
+                if expected_hash.is_some() {
+                    return Err(CliError::Message(
+                        "hash flags are mutually exclusive".to_owned(),
+                    ));
+                }
+                expected_hash = Some((hash_flag_kind(flag).expect("checked"), raw.clone()));
+            }
             other if other.starts_with("--") => {
                 return Err(CliError::Message(format!("unknown flag {other}")));
             }
@@ -241,6 +278,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
         name,
         segments,
         rate_limit_bps,
+        expected_hash,
     })
 }
 
@@ -368,6 +406,11 @@ async fn run() -> Result<i32, CliError> {
                         name: parsed.name,
                         segments: parsed.segments.max(1),
                         rate_limit_bps: parsed.rate_limit_bps,
+                        hash_kind: parsed
+                            .expected_hash
+                            .as_ref()
+                            .map(|(kind, _)| kind.as_str().to_owned()),
+                        hash_value: parsed.expected_hash.as_ref().map(|(_, hex)| hex.clone()),
                     },
                 )
                 .await?;
@@ -377,11 +420,14 @@ async fn run() -> Result<i32, CliError> {
             "resume" => {
                 let id = parse_id(&rest, "resume")?;
                 let rate_limit_bps = parse_resume_rate(&rest)?;
+                let hash = parse_resume_hash(&rest)?;
                 let view = daemon_job(
                     &dir,
                     IpcRequest::ResumeDownload {
                         id: id.0,
                         rate_limit_bps,
+                        hash_kind: hash.as_ref().map(|(kind, _)| kind.as_str().to_owned()),
+                        hash_value: hash.as_ref().map(|(_, hex)| hex.clone()),
                     },
                 )
                 .await?;
@@ -451,6 +497,7 @@ async fn run() -> Result<i32, CliError> {
                 dir: parsed.dir.or(Some(default_dir)),
                 name: parsed.name,
                 rate_limit_bps: parsed.rate_limit_bps,
+                expected_hash: parsed.expected_hash,
             };
             let (view, _outcome) =
                 add_download(&mut store, &data_dir_path, &req, &mut opts).await?;
@@ -476,6 +523,9 @@ async fn run() -> Result<i32, CliError> {
             let id = parse_id(&rest, "resume")?;
             if let Some(rate) = parse_resume_rate(&rest)?.filter(|r| *r > 0) {
                 opts.rate_limiter = Some(Arc::new(afflux_core::TokenBucket::new(rate)));
+            }
+            if let Some(hash) = parse_resume_hash(&rest)? {
+                opts.expected_hash = Some(hash);
             }
             let (view, _outcome) = resume_download(&mut store, id, &mut opts).await?;
             print_view(&view, json)?;

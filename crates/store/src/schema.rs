@@ -1,6 +1,7 @@
-pub const MIGRATIONS: &[(u32, &str)] = &[(
-    1,
-    r"
+pub const MIGRATIONS: &[(u32, &str)] = &[
+    (
+        1,
+        r"
     CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
         applied_at INTEGER NOT NULL
@@ -65,4 +66,12 @@ pub const MIGRATIONS: &[(u32, &str)] = &[(
         value TEXT NOT NULL
     );
     ",
-)];
+    ),
+    (
+        2,
+        r"
+    ALTER TABLE http_transfers ADD COLUMN expected_hash_kind TEXT;
+    ALTER TABLE http_transfers ADD COLUMN expected_hash TEXT;
+    ",
+    ),
+];

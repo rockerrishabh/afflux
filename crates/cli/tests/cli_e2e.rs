@@ -301,6 +301,7 @@ async fn poisoned_finalization_intent_does_not_block_list() {
                 generation,
                 url: "http://example/file",
                 identity: &identity,
+                expected_hash: None,
                 staging_path: &staging_str,
                 destination_path: &dest_str,
                 segments: &segs,
@@ -379,5 +380,79 @@ async fn limit_rate_paces_download_via_daemon() {
         elapsed >= Duration::from_secs(5),
         "per-download limit did not pace: {elapsed:?}"
     );
+    stop_daemon(data.path(), downloads.path()).await;
+}
+
+#[tokio::test]
+async fn hash_flags_verify_and_reject() {
+    let payload = deterministic_bytes(64 * 1024, 71);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let src = downloads.path().join("src.bin");
+    std::fs::write(&src, &payload).unwrap();
+    let md5_hex = afflux_core::compute_hash_file(afflux_core::HashKind::Md5, &src).unwrap();
+    let url = format!("{}/slow/5", server.base_url());
+
+    let out = run_afflux(
+        data.path(),
+        downloads.path(),
+        &[
+            "add",
+            &url,
+            "--name",
+            "ok.bin",
+            "--segments",
+            "2",
+            "--md5",
+            &md5_hex,
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "md5-verified add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["state"], "Complete");
+    assert_eq!(
+        std::fs::read(view["destination_path"].as_str().unwrap()).unwrap(),
+        payload
+    );
+
+    let out = run_afflux(
+        data.path(),
+        downloads.path(),
+        &[
+            "add",
+            &url,
+            "--name",
+            "bad.bin",
+            "--segments",
+            "1",
+            "--sha256",
+            &"00".repeat(32),
+            "--json",
+        ],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+
+    let out = run_afflux(data.path(), downloads.path(), &["list", "--json"]).await;
+    assert!(out.status.success());
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bad = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["destination_path"].as_str().unwrap().ends_with("bad.bin"))
+        .expect("bad job listed");
+    assert_eq!(bad["state"], "Failed");
+
     stop_daemon(data.path(), downloads.path()).await;
 }

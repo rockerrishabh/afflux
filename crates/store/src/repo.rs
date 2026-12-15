@@ -120,6 +120,8 @@ pub struct StoredJob {
     pub generation: Generation,
     pub url: String,
     pub identity: RepresentationIdentity,
+    /// Optional `(kind, hex)` expected content hash verified after download.
+    pub expected_hash: Option<(String, String)>,
     pub staging_path: String,
     pub destination_path: String,
     pub segments: Vec<SegmentLease>,
@@ -130,6 +132,7 @@ pub struct NewHttpJob<'a> {
     pub generation: Generation,
     pub url: &'a str,
     pub identity: &'a RepresentationIdentity,
+    pub expected_hash: Option<(&'a str, &'a str)>,
     pub staging_path: &'a str,
     pub destination_path: &'a str,
     pub segments: &'a [SegmentLease],
@@ -199,14 +202,16 @@ impl Store {
             ],
         )?;
         tx.execute(
-            "INSERT INTO http_transfers (download_id, url, etag, last_modified, total_len)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO http_transfers (download_id, url, etag, last_modified, total_len, expected_hash_kind, expected_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 job.download_id.0 as i64,
                 job.url,
                 job.identity.etag,
                 job.identity.last_modified,
                 job.identity.total_len.map(|v| v as i64),
+                job.expected_hash.map(|(kind, _)| kind),
+                job.expected_hash.map(|(_, hex)| hex),
             ],
         )?;
         tx.execute(
@@ -290,7 +295,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT j.state, j.generation, h.url, h.etag, h.last_modified, h.total_len,
-                        d.staging_path, d.destination_path
+                        d.staging_path, d.destination_path, h.expected_hash_kind, h.expected_hash
                  FROM jobs j
                  JOIN http_transfers h ON h.download_id = j.id
                  JOIN destinations d ON d.download_id = j.id
@@ -306,12 +311,24 @@ impl Store {
                         row.get::<_, Option<i64>>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((state_s, generation, url, etag, last_modified, total, staging, destination)) =
-            row
+        let Some((
+            state_s,
+            generation,
+            url,
+            etag,
+            last_modified,
+            total,
+            staging,
+            destination,
+            hash_kind,
+            hash_value,
+        )) = row
         else {
             return Ok(None);
         };
@@ -324,6 +341,10 @@ impl Store {
                 etag,
                 last_modified,
                 total_len: total.map(|v| v as u64),
+            },
+            expected_hash: match (hash_kind, hash_value) {
+                (Some(kind), Some(hex)) => Some((kind, hex)),
+                _ => None,
             },
             staging_path: staging,
             destination_path: destination,
@@ -358,6 +379,7 @@ impl Store {
         download_id: DownloadId,
         generation: Generation,
         identity: &RepresentationIdentity,
+        expected_hash: Option<&(String, String)>,
         segments: &[SegmentLease],
     ) -> Result<(), StoreError> {
         let tx = self
@@ -380,12 +402,15 @@ impl Store {
             });
         }
         tx.execute(
-            "UPDATE http_transfers SET etag = ?1, last_modified = ?2, total_len = ?3
-             WHERE download_id = ?4",
+            "UPDATE http_transfers SET etag = ?1, last_modified = ?2, total_len = ?3,
+                    expected_hash_kind = ?4, expected_hash = ?5
+             WHERE download_id = ?6",
             params![
                 identity.etag,
                 identity.last_modified,
                 identity.total_len.map(|v| v as i64),
+                expected_hash.map(|(kind, _)| kind.as_str()),
+                expected_hash.map(|(_, hex)| hex.as_str()),
                 download_id.0 as i64,
             ],
         )?;
@@ -661,6 +686,7 @@ mod tests {
                 generation,
                 url: "http://example/file",
                 identity: &id,
+                expected_hash: None,
                 staging_path: "a.part",
                 destination_path: "a",
                 segments: &segs,

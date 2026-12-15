@@ -189,6 +189,7 @@ pub struct AddRequest {
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
     pub rate_limit_bps: Option<u64>,
+    pub expected_hash: Option<(afflux_core::HashKind, String)>,
 }
 
 pub async fn add_download(
@@ -222,6 +223,9 @@ pub async fn add_download(
             .rate_limit_bps
             .filter(|rate| *rate > 0)
             .map(|rate| Arc::new(afflux_core::TokenBucket::new(rate)));
+    }
+    if opts.expected_hash.is_none() {
+        opts.expected_hash = req.expected_hash.clone();
     }
     let outcome = afflux_core::download_segmented(
         &client,

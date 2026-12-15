@@ -50,6 +50,7 @@ async fn retries_stalled_requests_until_complete() {
             name: Some("payload.bin".to_owned()),
             segments: 1,
             rate_limit_bps: None,
+            expected_hash: None,
         })
         .await
         .unwrap();
@@ -86,6 +87,7 @@ async fn exhausted_stall_retries_leave_failed_job() {
             name: Some("payload.bin".to_owned()),
             segments: 1,
             rate_limit_bps: None,
+            expected_hash: None,
         })
         .await;
     assert!(
@@ -129,6 +131,7 @@ async fn global_rate_limit_paces_download() {
             name: Some("payload.bin".to_owned()),
             segments: 4,
             rate_limit_bps: None,
+            expected_hash: None,
         })
         .await
         .unwrap();

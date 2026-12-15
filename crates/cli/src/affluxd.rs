@@ -112,6 +112,8 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     name,
                     segments,
                     rate_limit_bps,
+                    hash_kind,
+                    hash_value,
                 } => match handle
                     .add(AddSpec {
                         url,
@@ -119,6 +121,10 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                         name,
                         segments,
                         rate_limit_bps,
+                        expected_hash: match (hash_kind, hash_value) {
+                            (Some(kind), Some(hex)) => Some((kind, hex)),
+                            _ => None,
+                        },
                     })
                     .await
                 {
@@ -133,8 +139,23 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                     Ok(job) => IpcResponse::ServiceJob { job },
                     Err(reason) => IpcResponse::ServiceError { reason },
                 },
-                IpcRequest::ResumeDownload { id, rate_limit_bps } => {
-                    match handle.resume(id, rate_limit_bps).await {
+                IpcRequest::ResumeDownload {
+                    id,
+                    rate_limit_bps,
+                    hash_kind,
+                    hash_value,
+                } => {
+                    match handle
+                        .resume(
+                            id,
+                            rate_limit_bps,
+                            match (hash_kind, hash_value) {
+                                (Some(kind), Some(hex)) => Some((kind, hex)),
+                                _ => None,
+                            },
+                        )
+                        .await
+                    {
                         Ok(job) => IpcResponse::ServiceJob { job },
                         Err(reason) => IpcResponse::ServiceError { reason },
                     }

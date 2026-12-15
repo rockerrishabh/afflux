@@ -61,6 +61,19 @@ struct FreshSpec {
     segments: u32,
 }
 
+fn parse_hash(
+    expected: &Option<(String, String)>,
+) -> Result<Option<(afflux_core::HashKind, String)>, String> {
+    match expected {
+        Some((kind, hex)) => Ok(Some((
+            afflux_core::HashKind::from_name(kind)
+                .ok_or_else(|| format!("unsupported hash kind: {kind}"))?,
+            hex.clone(),
+        ))),
+        None => Ok(None),
+    }
+}
+
 async fn backoff_sleep(delay: Duration, cancel: &AtomicBool) {
     let mut remaining = delay;
     while remaining > Duration::ZERO {
@@ -73,7 +86,7 @@ async fn backoff_sleep(delay: Duration, cancel: &AtomicBool) {
     }
 }
 
-async fn run_with_retries(
+struct RunParams {
     db_path: PathBuf,
     id: u64,
     fresh: Option<FreshSpec>,
@@ -81,7 +94,20 @@ async fn run_with_retries(
     policy: RetryPolicy,
     global_limiter: Option<Arc<TokenBucket>>,
     rate_limit_bps: Option<u64>,
-) -> Result<DownloadOutcome, String> {
+    expected_hash: Option<(afflux_core::HashKind, String)>,
+}
+
+async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> {
+    let RunParams {
+        db_path,
+        id,
+        fresh,
+        cancel,
+        policy,
+        global_limiter,
+        rate_limit_bps,
+        expected_hash,
+    } = params;
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
     let client = build_http1_client().map_err(|e| e.to_string())?;
     let max_attempts = policy.max_attempts.max(1);
@@ -110,6 +136,7 @@ async fn run_with_retries(
                 .map(|rate| Arc::new(TokenBucket::new(rate))),
             global_limiter: global_limiter.clone(),
             connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
+            expected_hash: expected_hash.clone(),
             cancel: Arc::clone(&cancel),
             ..DownloadOptions::default()
         };
@@ -179,6 +206,8 @@ pub struct AddSpec {
     pub segments: u32,
     /// Per-download body-read limit (bytes/second).
     pub rate_limit_bps: Option<u64>,
+    /// Expected content hash as `(kind, hex)` e.g. `("sha256", "ab…")`.
+    pub expected_hash: Option<(String, String)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +270,7 @@ enum Command {
     Resume {
         id: u64,
         rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
         reply: Reply<IpcJobView>,
     },
     Remove {
@@ -269,11 +299,13 @@ enum PendingWork {
         destination_path: PathBuf,
         segments: u32,
         rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     },
     Resume {
         id: u64,
         rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     },
 }
@@ -332,6 +364,7 @@ impl Actor {
         id: u64,
         spec: FreshSpec,
         rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -346,16 +379,18 @@ impl Actor {
         let db_path = self.db_path.clone();
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
+        let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         tokio::spawn(async move {
-            let outcome = run_with_retries(
+            let outcome = run_with_retries(RunParams {
                 db_path,
                 id,
-                Some(spec),
+                fresh: Some(spec),
                 cancel,
                 policy,
                 global_limiter,
                 rate_limit_bps,
-            )
+                expected_hash: parsed_hash,
+            })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
@@ -365,6 +400,7 @@ impl Actor {
         &mut self,
         id: u64,
         rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -379,16 +415,18 @@ impl Actor {
         let db_path = self.db_path.clone();
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
+        let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         tokio::spawn(async move {
-            let outcome = run_with_retries(
+            let outcome = run_with_retries(RunParams {
                 db_path,
                 id,
-                None,
+                fresh: None,
                 cancel,
                 policy,
                 global_limiter,
                 rate_limit_bps,
-            )
+                expected_hash: parsed_hash,
+            })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
         });
@@ -407,6 +445,7 @@ impl Actor {
                     destination_path,
                     segments,
                     rate_limit_bps,
+                    expected_hash,
                     waiters,
                 } => self.spawn_fresh(
                     id,
@@ -417,11 +456,13 @@ impl Actor {
                         segments,
                     },
                     rate_limit_bps,
+                    expected_hash,
                     waiters,
                 ),
                 PendingWork::Resume {
                     id,
                     rate_limit_bps,
+                    expected_hash,
                     waiters,
                 } => {
                     // Skip if the job vanished or completed while queued.
@@ -429,7 +470,7 @@ impl Actor {
                         Ok(view) if view.state == "Complete" => {
                             Self::resolve_waiters(waiters, Ok(view));
                         }
-                        Ok(_) => self.spawn_resume(id, rate_limit_bps, waiters),
+                        Ok(_) => self.spawn_resume(id, rate_limit_bps, expected_hash, waiters),
                         Err(e) => Self::resolve_waiters(waiters, Err(e)),
                     }
                 }
@@ -438,6 +479,7 @@ impl Actor {
     }
 
     async fn prepare_fresh(&mut self, req: &AddSpec) -> Result<PendingWork, String> {
+        parse_hash(&req.expected_hash)?;
         let download_id = self
             .store
             .allocate_download_id()
@@ -471,6 +513,7 @@ impl Actor {
             destination_path,
             segments: req.segments.max(1),
             rate_limit_bps: req.rate_limit_bps,
+            expected_hash: req.expected_hash.clone(),
             waiters: vec![],
         })
     }
@@ -510,6 +553,7 @@ impl Actor {
                     self.pending.push_back(PendingWork::Resume {
                         id: job.download_id.0,
                         rate_limit_bps: None,
+                        expected_hash: None,
                         waiters: vec![],
                     });
                 }
@@ -584,6 +628,7 @@ impl Actor {
                 Command::Resume {
                     id,
                     rate_limit_bps,
+                    expected_hash,
                     reply,
                 } => {
                     if let Some(running) = self.running.get_mut(&id) {
@@ -599,6 +644,7 @@ impl Actor {
                                 self.pending.push_back(PendingWork::Resume {
                                     id,
                                     rate_limit_bps,
+                                    expected_hash,
                                     waiters: vec![reply],
                                 });
                                 self.try_start_pending();
@@ -749,10 +795,16 @@ impl ServiceHandle {
         self.call(move |reply| Command::Pause { id, reply }).await
     }
 
-    pub async fn resume(&self, id: u64, rate_limit_bps: Option<u64>) -> Result<IpcJobView, String> {
+    pub async fn resume(
+        &self,
+        id: u64,
+        rate_limit_bps: Option<u64>,
+        expected_hash: Option<(String, String)>,
+    ) -> Result<IpcJobView, String> {
         self.call(move |reply| Command::Resume {
             id,
             rate_limit_bps,
+            expected_hash,
             reply,
         })
         .await

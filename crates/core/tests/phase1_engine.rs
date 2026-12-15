@@ -104,6 +104,7 @@ fn finalize_publishes_staging_file_to_destination() {
             generation,
             url: "http://example/file",
             identity: &identity,
+            expected_hash: None,
             staging_path: &staging_str,
             destination_path: &dest_str,
             segments: &segs,
@@ -123,4 +124,91 @@ fn finalize_publishes_staging_file_to_destination() {
     assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 100]);
     assert!(!staging.exists());
     assert_eq!(store.job_state(dl).unwrap(), Some(JobState::Complete));
+}
+
+#[tokio::test]
+async fn hash_verification_passes_and_mismatch_fails() {
+    use afflux_core::{HashKind, compute_hash_file};
+
+    let payload = deterministic_bytes(32 * 1024, 61);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let expected_src = dir.path().join("expected.bin");
+    std::fs::write(&expected_src, &payload).unwrap();
+    let md5_hex = compute_hash_file(HashKind::Md5, &expected_src).unwrap();
+    assert_eq!(md5_hex.len(), 32);
+
+    let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+    let client = afflux_core::build_http1_client().unwrap();
+    let url = format!("{}/slow/5", server.base_url());
+    let opts = DownloadOptions {
+        segments_count: 1,
+        per_origin_limit: 1,
+        expected_hash: Some((HashKind::Md5, md5_hex)),
+        ..DownloadOptions::default()
+    };
+    let dest = dir.path().join("ok.bin");
+    let outcome = download_segmented(
+        &client,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(5),
+            generation: Generation(1),
+            url: &url,
+            staging_path: &dir.path().join("ok.part"),
+            destination_path: &dest,
+            segments_count: 1,
+            per_origin_limit: 1,
+        },
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        afflux_core::DownloadOutcome::Completed(_)
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    // Wrong expected SHA-256: mismatch detected before finalize, nothing published.
+    let bad_dest = dir.path().join("bad.bin");
+    let bad_opts = DownloadOptions {
+        segments_count: 1,
+        per_origin_limit: 1,
+        expected_hash: Some((HashKind::Sha256, "00".repeat(32))),
+        ..DownloadOptions::default()
+    };
+    let res = download_segmented(
+        &client,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(6),
+            generation: Generation(1),
+            url: &url,
+            staging_path: &dir.path().join("bad.part"),
+            destination_path: &bad_dest,
+            segments_count: 1,
+            per_origin_limit: 1,
+        },
+        &bad_opts,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(EngineError::ChecksumMismatch)),
+        "got {res:?}"
+    );
+    assert!(!bad_dest.exists());
+    assert_eq!(
+        store.job_state(DownloadId(6)).unwrap(),
+        Some(JobState::Failed)
+    );
+}
+
+#[test]
+fn free_space_reports_available_bytes() {
+    let dir = tempdir().unwrap();
+    let free = afflux_core::free_space_bytes(dir.path()).expect("free space queryable");
+    assert!(free > 0);
 }
