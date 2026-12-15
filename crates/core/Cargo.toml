@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-afflux-domain = { version = "0.0.1", path = "../domain" }
-afflux-store = { version = "0.0.1", path = "../store" }
+afflux-domain = { version = "0.1.0", path = "../domain" }
+afflux-store = { version = "0.1.0", path = "../store" }
 blake3 = "1.8.9"
 bytes.workspace = true
 md5 = "0.8.1"

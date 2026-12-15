@@ -3,9 +3,9 @@
     "{c7f8f82a-7b8e-4e43-9b14-31b7d39f4c01}": {
       "updates": [
         {
-          "version": "0.0.3",
-          "update_link": "https://github.com/rockerrishabh/afflux/releases/download/ext-v0.0.3/afflux-firefox-0.0.3.xpi",
-          "update_hash": "sha256:105c9f5be2035a1f25fa4a708230317546126c1fcaa9f73873ce84672f769dbb",
+          "version": "0.1.0",
+          "update_link": "https://github.com/rockerrishabh/afflux/releases/download/ext-v0.1.0/afflux-firefox-0.1.0.xpi",
+          "update_hash": "sha256:REPLACE_WITH_SIGNED_XPI_SHA256",
           "applications": {
             "gecko": {
               "strict_min_version": "140.0"

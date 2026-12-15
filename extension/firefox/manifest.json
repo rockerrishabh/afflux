@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Afflux Download Manager",
-  "version": "0.0.3",
+  "version": "0.1.0",
   "description": "Capture downloads into Afflux.",
   "permissions": ["downloads", "nativeMessaging", "storage", "cookies", "menus"],
   "host_permissions": ["http://*/*", "https://*/*"],
