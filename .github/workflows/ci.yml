@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
@@ -67,8 +67,15 @@ jobs:
           cache-all-crates: true
       - name: Locate Android NDK & install cargo-ndk
         run: |
-          NDK_DIR=$(ls -d "${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk}"/* 2>/dev/null | sort -V | tail -n 1)
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [[ -z "$NDK_DIR" || ! -f "$NDK_DIR/source.properties" ]]; then
+            NDK_DIR=$(ls -d "${ANDROID_HOME}/ndk"/*/ 2>/dev/null | sed 's:/$::' | sort -V | tail -n 1)
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          test -f "$NDK_DIR/source.properties"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
       - name: Build Android JNI libs, UniFFI Kotlin bindings, and Debug APKs
         run: bash scripts/build_android.sh --mode debug --lint

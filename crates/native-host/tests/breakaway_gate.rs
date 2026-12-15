@@ -1,5 +1,7 @@
 use afflux_ipc::{IpcEndpoint, IpcRequest, IpcResponse};
-use afflux_native_host::{forward_with_autolaunch, spawn_hidden_app};
+use afflux_native_host::forward_with_autolaunch;
+#[cfg(windows)]
+use afflux_native_host::spawn_hidden_app;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
