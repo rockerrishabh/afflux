@@ -221,7 +221,14 @@ class AffluxUserInitiatedJobService : JobService() {
 }
 
 class AffluxForegroundService : Service() {
+    @Volatile
+    private var destroyed = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_START_DOWNLOADS) {
+            startDownloadsMode(startId)
+            return START_STICKY
+        }
         ensureNotificationChannel(this)
         val mgr = getSystemService(NotificationManager::class.java)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -251,7 +258,69 @@ class AffluxForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Product mode: host the embedded download service in-process and keep
+     * the process foreground while jobs are active; stop when idle.
+     */
+    private fun startDownloadsMode(startId: Int) {
+        ensureNotificationChannel(this)
+        val mgr = getSystemService(NotificationManager::class.java)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Afflux")
+            .setContentText("Starting downloads…")
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+        startForeground(FGS_NOTIF_ID, builder.build())
+        Thread {
+            val engine = runCatching { EngineHolder.get(this) }.getOrNull()
+            if (engine == null) {
+                try {
+                    builder.setContentText("Download service unavailable")
+                    mgr.notify(FGS_NOTIF_ID, builder.build())
+                } catch (_: Throwable) {
+                }
+                stopForeground(STOP_FOREGROUND_DETACH)
+                stopSelf(startId)
+                return@Thread
+            }
+            while (!destroyed) {
+                val jobs = runCatching { engine.listJobs() }.getOrNull().orEmpty()
+                val active = jobs.filter {
+                    it.state in setOf("Downloading", "Probing", "Queued", "RetryScheduled")
+                }
+                if (active.isEmpty()) break
+                val first = active.first()
+                val name = first.destinationPath.substringAfterLast('/')
+                try {
+                    builder
+                        .setContentTitle("Afflux downloading")
+                        .setContentText("$name · ${first.bytesCommitted} bytes")
+                    mgr.notify(FGS_NOTIF_ID, builder.build())
+                } catch (err: Throwable) {
+                    Log.w(GATE6_TAG, "downloads notify failed", err)
+                }
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            stopForeground(STOP_FOREGROUND_DETACH)
+            stopSelf(startId)
+        }.start()
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_START_DOWNLOADS = "dev.afflux.app.action.START_DOWNLOADS"
+    }
 }
 
 fun scheduleTransferExecution(context: Context): String {

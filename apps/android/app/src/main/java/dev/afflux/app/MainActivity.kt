@@ -2,7 +2,6 @@ package dev.afflux.app
 
 import android.Manifest
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -44,35 +43,6 @@ import kotlinx.coroutines.withContext
 import uniffi.afflux_android_ffi.AndroidEngine
 import uniffi.afflux_android_ffi.JobViewRecord
 import uniffi.afflux_android_ffi.probeFdCapabilities
-
-/**
- * Process-wide engine singleton: hosts the embedded afflux-service actor
- * (started lazily on first use). Downloads run in this process while it
- * lives; hosting the service inside the foreground service (so transfers
- * survive the activity/process being reclaimed) is the next increment.
- */
-private object EngineHolder {
-    @Volatile
-    private var engine: AndroidEngine? = null
-
-    @Synchronized
-    fun get(context: Context): AndroidEngine {
-        engine?.let { return it }
-        val db = context.filesDir.resolve("afflux.db")
-        val created = AndroidEngine(db.absolutePath)
-        try {
-            val downloadDir = context.getExternalFilesDir(null)?.resolve("Download")
-                ?: context.filesDir.resolve("downloads")
-            downloadDir.mkdirs()
-            created.startService(downloadDir.absolutePath)
-        } catch (err: Throwable) {
-            created.close()
-            throw err
-        }
-        engine = created
-        return created
-    }
-}
 
 private fun fmtBytes(bytes: ULong): String = when {
     bytes < 1024UL -> "$bytes B"
@@ -252,11 +222,22 @@ class MainActivity : ComponentActivity() {
                                             EngineHolder.get(this@MainActivity).addDownload(u, null)
                                         }
                                     }.start()
+                                    // Keep the process foreground while the
+                                    // download is active (dataSync FGS).
+                                    runCatching {
+                                        ContextCompat.startForegroundService(
+                                            this@MainActivity,
+                                            Intent(
+                                                this@MainActivity,
+                                                AffluxForegroundService::class.java,
+                                            ).setAction(AffluxForegroundService.ACTION_START_DOWNLOADS),
+                                        )
+                                    }
                                 }
                             }) { Text("Add") }
                         }
                         Text(
-                            "Downloads run while the app process lives; foreground-service hosting is next.",
+                            "Downloads run under a foreground service started on Add; it stops when no job is active.",
                             style = MaterialTheme.typography.bodySmall,
                         )
 

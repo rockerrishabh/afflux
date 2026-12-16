@@ -8,9 +8,9 @@
         android:name="android.permission.FOREGROUND_SERVICE"
         android:maxSdkVersion="33"
         tools:ignore="ForegroundServicesPolicy" />
+    <!-- Required for the dataSync foreground-service type on API 34+. -->
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"
-        android:maxSdkVersion="33"
         tools:ignore="ForegroundServicesPolicy" />
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
