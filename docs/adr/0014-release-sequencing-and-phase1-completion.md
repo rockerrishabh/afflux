@@ -74,3 +74,20 @@ use within six weeks of the events slice, Android UI pauses back to
 gate-harness maintenance until desktop passes its daily-driver gate.
 Estimate: full Phase 2 matrix in 3–4 months at solo pace. The final-tag
 kill-suite gate (decision 7) is unchanged.
+
+Desktop thin slice + tray and the Android thin UI (service hosted in
+FFI, downloads under a dataSync foreground service) have since landed.
+
+## Addendum (2026-12-16): transport profiles slice A
+
+Transport landed as slice A: proxy URL + validated request headers on
+the service `RetryPolicy`, configured via env (`AFFLUX_PROXY_URL`,
+`AFFLUX_REQUEST_HEADERS` as a JSON `[name, value]` array) for daemon,
+desktop, and direct CLI alike; applied identically to probes, ranged
+segments, and the HTTP/2 fallback client. Credentials may ride in the
+proxy URL userinfo or header values and are kept in memory only in this
+slice — encrypted persistence in the OS keychain (ADR-0008) and IP-family
+selection (reqwest exposes no direct toggle) remain follow-ups and must
+still land before/around the final tags per decision 2 above. System
+proxy env vars are deliberately not consulted implicitly: a configured
+transport profile is explicit.

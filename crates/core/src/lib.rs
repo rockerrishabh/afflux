@@ -10,8 +10,9 @@ pub use rate_limit::TokenBucket;
 pub use http::{
     CursorCommit, CursorSink, DownloadOptions, DownloadOutcome, EngineError, ProbeResult,
     ProgressCallback, SegmentedDownloadRequest, UNBOUNDED_END, build_http1_client,
-    build_http2_client, download_segmented, download_static_segmented, finalize_intent, probe,
-    probe_representation, resume_segmented,
+    build_http1_client_with, build_http2_client, build_http2_client_with, download_segmented,
+    download_static_segmented, finalize_intent, parse_header_pairs_json, probe,
+    probe_representation, probe_with, resume_segmented,
 };
 pub use http::{HashKind, compute_hash_file};
 pub use path_safety::{

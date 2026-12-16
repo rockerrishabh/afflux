@@ -1,6 +1,9 @@
 pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
-use crate::probe::effective_client;
-pub use crate::probe::{ProbeResult, build_http1_client, build_http2_client, probe};
+pub use crate::probe::{
+    ProbeResult, build_http1_client, build_http1_client_with, build_http2_client,
+    build_http2_client_with, parse_header_pairs_json, probe, probe_with,
+};
+use crate::probe::{apply_request_headers, effective_client};
 use crate::rate_limit::TokenBucket;
 use crate::storage::{FencedWriter, OsFileTarget, WriterError};
 use afflux_domain::http::{
@@ -90,6 +93,16 @@ pub struct DownloadOptions {
     /// HTTP/1.1 remains the default; servers explicitly rejecting it (505)
     /// automatically switch via `ProbeResult::requires_http2`.
     pub force_http2: bool,
+    /// Proxy URL for internally-built clients (HTTP/2 fallback). The
+    /// primary client is caller-built; callers should build it with the
+    /// same proxy via `build_http*_client_with`. Supports credentials in
+    /// URL userinfo (never logged).
+    pub proxy_url: Option<String>,
+    /// Extra request headers (e.g. Authorization, Cookie) sent on probe
+    /// and segment requests. Engine-managed headers are rejected by
+    /// `parse_header_pairs_json` at config edges. Values are secrets —
+    /// never log them.
+    pub request_headers: Vec<(String, String)>,
     /// Optional cursor-commit sink (see `CursorSink`); `None` commits
     /// directly through the engine's own store connection.
     pub cursor_sink: Option<CursorSink>,
@@ -111,6 +124,8 @@ impl Default for DownloadOptions {
             connection_rate_bps: None,
             expected_hash: None,
             force_http2: false,
+            proxy_url: None,
+            request_headers: Vec::new(),
             cursor_sink: None,
             progress_tx: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -241,7 +256,13 @@ pub async fn download_segmented(
     req: &SegmentedDownloadRequest<'_>,
     opts: &DownloadOptions,
 ) -> Result<DownloadOutcome, EngineError> {
-    let probed = probe(client, req.url).await?;
+    let probed = probe_with(
+        client,
+        req.url,
+        &opts.request_headers,
+        opts.proxy_url.as_deref(),
+    )
+    .await?;
     let leases = leases_for(
         req.download_id,
         req.generation,
@@ -265,7 +286,13 @@ pub async fn download_segmented(
         segments: &leases,
     })?;
     let mut h2_storage = None;
-    let client = effective_client(client, &mut h2_storage, &probed, opts.force_http2)?;
+    let client = effective_client(
+        client,
+        &mut h2_storage,
+        &probed,
+        opts.force_http2,
+        opts.proxy_url.as_deref(),
+    )?;
     run_segments(
         client,
         store,
@@ -336,7 +363,13 @@ pub async fn resume_segmented(
             (None, None) => true,
         };
 
-    let probed = probe(client, &stored.url).await?;
+    let probed = probe_with(
+        client,
+        &stored.url,
+        &opts.request_headers,
+        opts.proxy_url.as_deref(),
+    )
+    .await?;
     let total_changed = stored.identity.total_len != probed.identity.total_len;
     let restart = staging_bad
         || (committed > 0
@@ -384,7 +417,13 @@ pub async fn resume_segmented(
         &leases,
     )?;
     let mut h2_storage = None;
-    let client = effective_client(client, &mut h2_storage, &probed, effective_opts.force_http2)?;
+    let client = effective_client(
+        client,
+        &mut h2_storage,
+        &probed,
+        effective_opts.force_http2,
+        effective_opts.proxy_url.as_deref(),
+    )?;
     run_segments(
         client,
         store,
@@ -415,7 +454,14 @@ async fn run_segments(
         Err(err @ EngineError::RepresentationInvalidated(_)) => {
             // One controlled restart: re-probe, reset segments at a new
             // generation, discard the staging file, and run fresh.
-            let Ok(probed) = probe(client, &spec.url).await else {
+            let Ok(probed) = probe_with(
+                client,
+                &spec.url,
+                &opts.request_headers,
+                opts.proxy_url.as_deref(),
+            )
+            .await
+            else {
                 return Err(err);
             };
             let new_gen = afflux_domain::Generation(spec.generation.0 + 1);
@@ -439,7 +485,13 @@ async fn run_segments(
                 &leases,
             )?;
             let mut h2_storage = None;
-            let client = effective_client(client, &mut h2_storage, &probed, opts.force_http2)?;
+            let client = effective_client(
+                client,
+                &mut h2_storage,
+                &probed,
+                opts.force_http2,
+                opts.proxy_url.as_deref(),
+            )?;
             run_segments_inner(
                 client,
                 store,
@@ -826,7 +878,10 @@ async fn attempt_segment(
     }
 
     let bounded = lease.end_exclusive != UNBOUNDED_END;
-    let mut req = client.get(url.as_str()).header(ACCEPT_ENCODING, "identity");
+    // Caller headers first so engine-owned Range/If-Range headers below
+    // always win; header values are secrets and are never logged.
+    let mut req = apply_request_headers(client.get(url.as_str()), &opts.request_headers)
+        .header(ACCEPT_ENCODING, "identity");
     let ranged = accepts_ranges
         && prior.has_trustworthy_range_validator()
         && lease.end_exclusive > lease.start

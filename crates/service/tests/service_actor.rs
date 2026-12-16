@@ -19,6 +19,7 @@ fn fast_policy(max_attempts: u32) -> RetryPolicy {
         global_rate_bps: None,
         connection_rate_bps: None,
         force_http2: false,
+        ..RetryPolicy::default()
     }
 }
 

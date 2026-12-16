@@ -1,6 +1,6 @@
 use afflux_core::{
-    DownloadOutcome, EngineError, TokenBucket, build_http1_client, finalize_intent, probe,
-    resolve_unique_destination, sanitize_filename,
+    DownloadOutcome, EngineError, TokenBucket, build_http1_client_with, finalize_intent,
+    probe_with, resolve_unique_destination, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, IpcJobView};
@@ -27,7 +27,7 @@ pub const DEFAULT_SEGMENTS: u32 = 8;
 /// premature EOF, HTTP 429/5xx). Attempts resume from durable SQLite
 /// checkpoints; fatal errors (representation invalidation, 4xx, checksum,
 /// store/writer failures) are never retried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
     pub base_delay: Duration,
@@ -40,6 +40,17 @@ pub struct RetryPolicy {
     /// Force the ALPN-negotiated HTTP/2 client (HTTP/1.1 remains default;
     /// servers rejecting it with 505 auto-fallback per probe).
     pub force_http2: bool,
+    /// Proxy URL applied to every client this service builds (probe,
+    /// transfers, HTTP/2 fallback). May embed credentials in userinfo;
+    /// never logged. `None` = direct connections (system env proxies are
+    /// NOT consulted — reqwest builders here never enable them implicitly
+    /// beyond urllib-style env handling in `Proxy::all` callers).
+    pub proxy_url: Option<String>,
+    /// Extra request headers sent on probe + segment requests (e.g.
+    /// Authorization for authenticated downloads). Values are secrets:
+    /// kept only in memory in this slice (encrypted persistence via OS
+    /// keychain is a follow-up, ADR-0008) and never logged.
+    pub request_headers: Vec<(String, String)>,
 }
 
 impl Default for RetryPolicy {
@@ -52,6 +63,8 @@ impl Default for RetryPolicy {
             global_rate_bps: None,
             connection_rate_bps: None,
             force_http2: false,
+            proxy_url: None,
+            request_headers: Vec::new(),
         }
     }
 }
@@ -277,7 +290,7 @@ impl Actor {
         );
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
-        let policy = self.retry_policy;
+        let policy = self.retry_policy.clone();
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -317,7 +330,7 @@ impl Actor {
         );
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
-        let policy = self.retry_policy;
+        let policy = self.retry_policy.clone();
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -391,8 +404,16 @@ impl Actor {
             .store
             .allocate_download_id()
             .map_err(|e| e.to_string())?;
-        let client = build_http1_client().map_err(|e| e.to_string())?;
-        let probed = probe(&client, &req.url).await.map_err(|e| e.to_string())?;
+        let client = build_http1_client_with(self.retry_policy.proxy_url.as_deref())
+            .map_err(|e| e.to_string())?;
+        let probed = probe_with(
+            &client,
+            &req.url,
+            &self.retry_policy.request_headers,
+            self.retry_policy.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let raw_name = req
             .name
             .clone()

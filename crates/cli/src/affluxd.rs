@@ -213,26 +213,9 @@ async fn run_daemon() -> Result<i32, CliError> {
     let lock = DataDirLock::try_acquire(&dir)?;
     let pid_path = dir.join("affluxd.pid");
 
-    let policy = RetryPolicy {
-        stall_timeout: std::env::var("AFFLUX_STALL_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(RetryPolicy::default().stall_timeout),
-        global_rate_bps: std::env::var("AFFLUX_GLOBAL_LIMIT_BPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|rate| *rate > 0),
-        connection_rate_bps: std::env::var("AFFLUX_CONNECTION_LIMIT_BPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|rate| *rate > 0),
-        force_http2: matches!(
-            std::env::var("AFFLUX_FORCE_HTTP2").as_deref(),
-            Ok("1") | Ok("true")
-        ),
-        ..RetryPolicy::default()
-    };
+    // Env-driven transport/limit policy (see RetryPolicy::from_env):
+    // stall timeout, rate limits, HTTP/2 override, proxy, request headers.
+    let policy = RetryPolicy::from_env();
     let handle = ServiceHandle::start_with_policy(dir.clone(), download_dir(), lock, policy)
         .await
         .map_err(|e| CliError::Message(e.to_string()))?;

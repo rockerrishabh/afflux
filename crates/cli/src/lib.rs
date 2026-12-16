@@ -1,7 +1,7 @@
 pub use afflux_core::{DownloadOptions, DownloadOutcome};
 use afflux_core::{
-    EngineError, SegmentedDownloadRequest, build_http1_client, probe, resolve_unique_destination,
-    resume_segmented, sanitize_filename,
+    EngineError, SegmentedDownloadRequest, build_http1_client_with, parse_header_pairs_json,
+    probe_with, resolve_unique_destination, resume_segmented, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, LockError};
@@ -106,6 +106,27 @@ pub fn job_view(store: &Store, download_id: DownloadId) -> Result<JobView, CliEr
         .ok_or_else(|| CliError::Message(format!("job {download_id:?} not found")))
 }
 
+/// Fills transport options from `AFFLUX_PROXY_URL` /
+/// `AFFLUX_REQUEST_HEADERS` when the caller did not set them explicitly
+/// (direct CLI mode; daemon/desktop use `RetryPolicy::from_env`).
+fn apply_env_transport(opts: &mut DownloadOptions) {
+    if opts.proxy_url.is_none()
+        && let Ok(proxy) = std::env::var("AFFLUX_PROXY_URL")
+        && !proxy.trim().is_empty()
+    {
+        opts.proxy_url = Some(proxy.trim().to_owned());
+    }
+    if opts.request_headers.is_empty()
+        && let Ok(raw) = std::env::var("AFFLUX_REQUEST_HEADERS")
+        && !raw.trim().is_empty()
+    {
+        match parse_header_pairs_json(&raw) {
+            Ok(pairs) => opts.request_headers = pairs,
+            Err(e) => eprintln!("warning: ignoring AFFLUX_REQUEST_HEADERS: {e}"),
+        }
+    }
+}
+
 fn install_progress(opts: &mut DownloadOptions, download_id: DownloadId) {
     if opts.on_progress.is_some() {
         return;
@@ -133,8 +154,15 @@ pub async fn add_download(
     opts: &mut DownloadOptions,
 ) -> Result<(JobView, DownloadOutcome), CliError> {
     let download_id = store.allocate_download_id()?;
-    let client = build_http1_client()?;
-    let probed = probe(&client, &req.url).await?;
+    apply_env_transport(opts);
+    let client = build_http1_client_with(opts.proxy_url.as_deref())?;
+    let probed = probe_with(
+        &client,
+        &req.url,
+        &opts.request_headers,
+        opts.proxy_url.as_deref(),
+    )
+    .await?;
     let raw_name = req
         .name
         .clone()
@@ -192,7 +220,8 @@ pub async fn resume_download(
         store.set_auto_resume(download_id, stored.generation, true)?;
     }
     install_progress(opts, download_id);
-    let client = build_http1_client()?;
+    apply_env_transport(opts);
+    let client = build_http1_client_with(opts.proxy_url.as_deref())?;
     let outcome = resume_segmented(&client, store, download_id, opts).await?;
     Ok((job_view(store, download_id)?, outcome))
 }

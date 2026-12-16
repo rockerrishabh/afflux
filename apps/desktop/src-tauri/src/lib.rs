@@ -129,7 +129,14 @@ async fn start_service() -> Result<ServiceHandle, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("cannot create data dir {}: {e}", dir.display()))?;
     let lock = DataDirLock::try_acquire(&dir).map_err(|e| e.to_string())?;
-    ServiceHandle::start(dir, download_dir(), lock)
+    // Same env-driven policy as the daemon (proxy/headers/limits opt-in
+    // via AFFLUX_PROXY_URL / AFFLUX_REQUEST_HEADERS in the launch env).
+    ServiceHandle::start_with_policy(
+        dir,
+        download_dir(),
+        lock,
+        afflux_service::RetryPolicy::from_env(),
+    )
         .await
         .map_err(|e| e.to_string())
 }

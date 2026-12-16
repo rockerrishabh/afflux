@@ -2,8 +2,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, LOCATION,
-    RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
+    LAST_MODIFIED, LOCATION, RANGE,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -296,6 +296,23 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
             .status(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
             .body(empty_body())
             .unwrap();
+    }
+
+    // Transport-profile tests: requires `Authorization: Bearer afflux-test`
+    // on every request (probe HEAD, ranged GET fallback, and segments).
+    // Absolute-form proxy requests also land here (routing is by path).
+    if path == "/needs-auth" {
+        let authorized = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "Bearer afflux-test");
+        if !authorized {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(empty_body())
+                .unwrap();
+        }
     }
 
     if path == "/no-head" && is_head {
