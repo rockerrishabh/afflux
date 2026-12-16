@@ -168,7 +168,17 @@ jobs:
           mkdir -p dist/release-out/stage
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp target/release/afflux.exe target/release/affluxd.exe target/release/afflux-native-host.exe dist/release-out/stage/
-            tar -a -cf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" -C dist/release-out/stage afflux.exe affluxd.exe afflux-native-host.exe
+            python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          version = os.environ["BIN_VERSION"]
+          stage = Path("dist/release-out/stage")
+          out = Path(f"dist/release-out/afflux-{version}-windows-x86_64.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(stage.iterdir()):
+                  z.write(p, p.name)
+          print(f"created {out}")
+          PY
             tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" > dist/release-out/listing.txt
             cat dist/release-out/listing.txt
             grep -qx "afflux.exe" dist/release-out/listing.txt
