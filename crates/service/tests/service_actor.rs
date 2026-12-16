@@ -283,3 +283,105 @@ async fn global_rate_limit_paces_download() {
     );
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn events_stream_progress_and_completion() {
+    use afflux_service::ServiceEvent;
+    use std::sync::{Arc, Mutex};
+
+    let payload = deterministic_bytes(256 * 1024, 41);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let lock = DataDirLock::try_acquire(data.path()).unwrap();
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        fast_policy(3),
+    )
+    .await
+    .unwrap();
+
+    let mut rx = service.subscribe();
+    let collected = Arc::new(Mutex::new(Vec::<ServiceEvent>::new()));
+    let collector = {
+        let collected = Arc::clone(&collected);
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                    Ok(Ok(event)) => {
+                        let done = matches!(
+                            &event,
+                            ServiceEvent::JobUpdated { view } if view.state == "Complete"
+                        );
+                        collected.lock().unwrap().push(event);
+                        if done {
+                            break;
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let url = format!("{}/slow/20", server.base_url());
+    let view = service
+        .add(AddSpec {
+            url,
+            dir: Some(downloads.path().to_path_buf()),
+            name: Some("payload.bin".to_owned()),
+            segments: 2,
+            rate_limit_bps: None,
+            expected_hash: None,
+        })
+        .await
+        .unwrap();
+    let job_id = view.id;
+    assert_eq!(view.state, "Complete");
+    let _ = tokio::time::timeout(Duration::from_secs(35), collector).await;
+
+    let events = collected.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ServiceEvent::JobUpdated { view } if view.state == "Complete"
+        )),
+        "missing completion event: {events:?}"
+    );
+    let progress: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            ServiceEvent::JobProgress {
+                bytes_committed, ..
+            } => Some(*bytes_committed),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        progress.len() >= 2,
+        "expected progress events, got {progress:?}"
+    );
+    assert!(
+        progress.windows(2).all(|w| w[0] <= w[1]),
+        "progress not monotonic: {progress:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ServiceEvent::JobUpdated { view } if view.id == job_id && view.state != "Complete"
+        )),
+        "missing pre-completion lifecycle update: {events:?}"
+    );
+    service.shutdown().await;
+}

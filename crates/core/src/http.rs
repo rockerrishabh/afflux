@@ -54,6 +54,23 @@ pub const UNBOUNDED_END: u64 = i64::MAX as u64;
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
+/// A cursor-commit request handed to the service actor (see
+/// `DownloadOptions::cursor_sink`). The receiver commits through its
+/// single writer connection and replies on the included oneshot.
+pub struct CursorCommit {
+    pub download_id: afflux_domain::DownloadId,
+    pub generation: afflux_domain::Generation,
+    pub updates: Vec<(afflux_domain::SegmentId, u64)>,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+}
+
+/// Channel type for cursor commits. When set on `DownloadOptions`,
+/// checkpoint snapshots are handed to the sink (awaited asynchronously)
+/// instead of committing through the engine's own `Store` connection —
+/// the service actor uses this to serialize all cursor commits through
+/// its single writer connection.
+pub type CursorSink = tokio::sync::mpsc::Sender<CursorCommit>;
+
 #[derive(Clone)]
 pub struct DownloadOptions {
     pub segments_count: u32,
@@ -73,6 +90,11 @@ pub struct DownloadOptions {
     /// HTTP/1.1 remains the default; servers explicitly rejecting it (505)
     /// automatically switch via `ProbeResult::requires_http2`.
     pub force_http2: bool,
+    /// Optional cursor-commit sink (see `CursorSink`); `None` commits
+    /// directly through the engine's own store connection.
+    pub cursor_sink: Option<CursorSink>,
+    /// Async progress channel (bytes_committed, total_len); lossy try_send.
+    pub progress_tx: Option<tokio::sync::mpsc::Sender<(u64, Option<u64>)>>,
     pub cancel: Arc<AtomicBool>,
     pub on_progress: Option<ProgressCallback>,
 }
@@ -89,6 +111,8 @@ impl Default for DownloadOptions {
             connection_rate_bps: None,
             expected_hash: None,
             force_http2: false,
+            cursor_sink: None,
+            progress_tx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             on_progress: None,
         }
@@ -437,6 +461,58 @@ async fn run_segments(
     }
 }
 
+/// One checkpoint cycle: sync the writer, then commit the snapshot either
+/// directly (own store) or via the actor cursor sink (async round-trip —
+/// never block the runtime thread waiting on the actor). Failpoints for
+/// the 100-kill suite sit exactly on the sync/commit boundary.
+async fn checkpoint_now(
+    store: &mut Store,
+    writer: &FencedWriter,
+    spec: &RunSpec,
+    opts: &DownloadOptions,
+) -> Result<Vec<(afflux_domain::SegmentId, u64)>, EngineError> {
+    let snap = writer.sync_barrier()?;
+    if failpoint_hit("after-sync-before-commit") {
+        std::process::exit(137);
+    }
+    match &opts.cursor_sink {
+        Some(tx) => {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            tx.send(CursorCommit {
+                download_id: spec.download_id,
+                generation: spec.generation,
+                updates: snap.clone(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| EngineError::Io(std::io::Error::other("cursor sink channel closed")))?;
+            reply_rx.await.map_err(|_| {
+                EngineError::Io(std::io::Error::other("cursor sink dropped reply"))
+            })??;
+        }
+        None => store.commit_segment_cursors(spec.download_id, spec.generation, &snap)?,
+    }
+    if failpoint_hit("after-commit") {
+        std::process::exit(137);
+    }
+    let starts: HashMap<afflux_domain::SegmentId, u64> = spec
+        .leases
+        .iter()
+        .map(|l| (l.segment_id, l.start))
+        .collect();
+    let bytes: u64 = snap
+        .iter()
+        .map(|(id, c)| c.saturating_sub(starts.get(id).copied().unwrap_or(0)))
+        .sum();
+    if let Some(cb) = &opts.on_progress {
+        cb(bytes, spec.total_len);
+    }
+    if let Some(tx) = &opts.progress_tx {
+        let _ = tx.try_send((bytes, spec.total_len));
+    }
+    Ok(snap)
+}
+
 async fn run_segments_inner(
     client: &reqwest::Client,
     store: &mut Store,
@@ -493,34 +569,7 @@ async fn run_segments_inner(
         )));
     }
 
-    let starts: HashMap<afflux_domain::SegmentId, u64> = spec
-        .leases
-        .iter()
-        .map(|l| (l.segment_id, l.start))
-        .collect();
-    let committed_bytes = |snap: &[(afflux_domain::SegmentId, u64)]| -> u64 {
-        snap.iter()
-            .map(|(id, c)| c.saturating_sub(starts.get(id).copied().unwrap_or(0)))
-            .sum()
-    };
-    let checkpoint = |store: &mut Store,
-                      writer: &FencedWriter|
-     -> Result<Vec<(afflux_domain::SegmentId, u64)>, EngineError> {
-        let snap = writer.sync_barrier()?;
-        // Deterministic crash-injection points for the 100-kill suite
-        // (enabled only via AFFLUX_FAILPOINT env; see cli kill_suite test).
-        if failpoint_hit("after-sync-before-commit") {
-            std::process::exit(137);
-        }
-        store.commit_segment_cursors(spec.download_id, spec.generation, &snap)?;
-        if failpoint_hit("after-commit") {
-            std::process::exit(137);
-        }
-        if let Some(cb) = &opts.on_progress {
-            cb(committed_bytes(&snap), spec.total_len);
-        }
-        Ok(snap)
-    };
+    // (checkpointing factored into checkpoint_now below)
 
     let mut tick = tokio::time::interval(opts.checkpoint_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -533,7 +582,7 @@ async fn run_segments_inner(
     while !handles.iter().all(|h| h.is_finished()) {
         tokio::select! {
             _ = tick.tick() => {
-                match checkpoint(store, &writer) {
+                match checkpoint_now(store, &writer, &spec, opts).await {
                     Ok(_) => checkpoint_failures = 0,
                     Err(err) => {
                         checkpoint_failures += 1;
@@ -566,13 +615,13 @@ async fn run_segments_inner(
     }
 
     if let Some(err) = checkpoint_error {
-        let _ = checkpoint(store, &writer);
+        let _ = checkpoint_now(store, &writer, &spec, opts).await;
         drop(writer);
         let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
         return Err(err);
     }
 
-    let snap = checkpoint(store, &writer)?;
+    let snap = checkpoint_now(store, &writer, &spec, opts).await?;
     let snap_map: HashMap<afflux_domain::SegmentId, u64> = snap.into_iter().collect();
     drop(writer);
 

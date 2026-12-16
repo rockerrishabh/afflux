@@ -1,7 +1,7 @@
 use afflux_core::{
-    DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest, TokenBucket,
-    build_http1_client, download_segmented, finalize_intent, probe, resolve_unique_destination,
-    resume_segmented, sanitize_filename,
+    CursorSink, DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest,
+    TokenBucket, build_http1_client, download_segmented, finalize_intent, probe,
+    resolve_unique_destination, resume_segmented, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, IpcJobView};
@@ -12,7 +12,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+/// Events emitted to subscribers (in-process UI hosts and daemon IPC
+/// bridges). `JobProgress` is lossy/coalesced under backpressure;
+/// `JobUpdated`/`JobRemoved` are lifecycle-reliable (a lagging subscriber
+/// may still miss frames after a broadcast overflow — `List` is the
+/// source of truth for resync).
+#[derive(Debug, Clone)]
+pub enum ServiceEvent {
+    JobUpdated {
+        view: IpcJobView,
+    },
+    JobProgress {
+        id: u64,
+        bytes_committed: u64,
+        total_len: Option<u64>,
+    },
+    JobRemoved {
+        id: u64,
+    },
+}
+
+/// Lossy progress channel from a download task to its forwarder
+/// (`(bytes_committed, total_len)` ticks; core `try_send`s, drops on full).
+type ProgressSink = mpsc::Sender<(u64, Option<u64>)>;
 
 pub const MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_SEGMENTS: u32 = 8;
@@ -99,6 +123,8 @@ struct RunParams {
     global_limiter: Option<Arc<TokenBucket>>,
     rate_limit_bps: Option<u64>,
     expected_hash: Option<(afflux_core::HashKind, String)>,
+    cursor_sink: Option<CursorSink>,
+    progress_tx: Option<ProgressSink>,
 }
 
 async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> {
@@ -111,6 +137,8 @@ async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> 
         global_limiter,
         rate_limit_bps,
         expected_hash,
+        cursor_sink,
+        progress_tx,
     } = params;
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
     let client = build_http1_client().map_err(|e| e.to_string())?;
@@ -144,6 +172,8 @@ async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> 
             global_limiter: global_limiter.clone(),
             connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
             force_http2: policy.force_http2,
+            cursor_sink: cursor_sink.clone(),
+            progress_tx: progress_tx.clone(),
             expected_hash: expected_hash.clone(),
             cancel: Arc::clone(&cancel),
             ..DownloadOptions::default()
@@ -291,6 +321,17 @@ enum Command {
         filename: Option<String>,
         reply: Reply<IpcJobView>,
     },
+    CommitCursors {
+        download_id: DownloadId,
+        generation: Generation,
+        updates: Vec<(afflux_domain::SegmentId, u64)>,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    Progress {
+        id: u64,
+        bytes: u64,
+        total: Option<u64>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -354,6 +395,8 @@ struct Actor {
     running: HashMap<u64, Running>,
     pending: VecDeque<PendingWork>,
     remove_on_finish: HashSet<u64>,
+    events_tx: broadcast::Sender<ServiceEvent>,
+    last_progress_emit: HashMap<u64, std::time::Instant>,
 }
 
 impl Actor {
@@ -373,6 +416,68 @@ impl Actor {
         }
     }
 
+    fn emit_updated(&self, id: u64) {
+        if let Ok(view) = self.view(id) {
+            let _ = self.events_tx.send(ServiceEvent::JobUpdated { view });
+        }
+    }
+
+    /// Per-job async channels to the actor:
+    ///
+    /// - cursor sink: core checkpoint tasks `send().await` a
+    ///   `CursorCommit` and await the actor's oneshot reply. Every
+    ///   commit therefore runs on the actor, serialized through its
+    ///   single `Store` connection (the dedicated-writer design).
+    ///   Never block a runtime thread on this reply: on a
+    ///   current-thread runtime that starves the actor itself.
+    /// - progress: lossy. Core `try_send`s ticks; this forwarder
+    ///   forwards them to the actor, which coalesces before emitting
+    ///   to subscribers. A frozen UI never stalls a download.
+    fn task_channels(&self, job_id: u64) -> (Option<CursorSink>, Option<ProgressSink>) {
+        let (commit_tx, mut commit_rx) = mpsc::channel::<afflux_core::CursorCommit>(64);
+        let actor_tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Some(commit) = commit_rx.recv().await {
+                let afflux_core::CursorCommit {
+                    download_id,
+                    generation,
+                    updates,
+                    reply,
+                } = commit;
+                if actor_tx
+                    .send(Command::CommitCursors {
+                        download_id,
+                        generation,
+                        updates,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (progress_tx, mut progress_rx) = mpsc::channel::<(u64, Option<u64>)>(64);
+        let actor_tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Some((bytes, total)) = progress_rx.recv().await {
+                if actor_tx
+                    .send(Command::Progress {
+                        id: job_id,
+                        bytes,
+                        total,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (Some(commit_tx), Some(progress_tx))
+    }
+
     fn spawn_fresh(
         &mut self,
         id: u64,
@@ -381,6 +486,7 @@ impl Actor {
         expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     ) {
+        self.last_progress_emit.remove(&id);
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(
             id,
@@ -394,6 +500,7 @@ impl Actor {
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
+        let (cursor_sink, progress_tx) = self.task_channels(id);
         tokio::spawn(async move {
             let outcome = run_with_retries(RunParams {
                 db_path,
@@ -404,6 +511,8 @@ impl Actor {
                 global_limiter,
                 rate_limit_bps,
                 expected_hash: parsed_hash,
+                cursor_sink,
+                progress_tx,
             })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
@@ -417,6 +526,7 @@ impl Actor {
         expected_hash: Option<(String, String)>,
         waiters: Vec<Reply<IpcJobView>>,
     ) {
+        self.last_progress_emit.remove(&id);
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(
             id,
@@ -430,6 +540,7 @@ impl Actor {
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
+        let (cursor_sink, progress_tx) = self.task_channels(id);
         tokio::spawn(async move {
             let outcome = run_with_retries(RunParams {
                 db_path,
@@ -440,6 +551,8 @@ impl Actor {
                 global_limiter,
                 rate_limit_bps,
                 expected_hash: parsed_hash,
+                cursor_sink,
+                progress_tx,
             })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
@@ -600,6 +713,7 @@ impl Actor {
                     waiters: vec![],
                 });
                 self.try_start_pending();
+                self.emit_updated(download_id.0);
                 let _ = reply.send(self.view(download_id.0));
             }
             Err(e) => {
@@ -623,6 +737,11 @@ impl Actor {
                 Ok(_) => self.view(id),
                 Err(e) => Err(e),
             };
+            if let Ok(view) = &result {
+                let _ = self
+                    .events_tx
+                    .send(ServiceEvent::JobUpdated { view: view.clone() });
+            }
             Self::resolve_waiters(running.waiters, result);
         }
         self.try_start_pending();
@@ -659,9 +778,14 @@ impl Actor {
                     // Prepare first so the reply waiter is registered on the work item.
                     match self.prepare_fresh(&req).await {
                         Ok(mut work) => {
+                            let id = work.id();
                             work.waiters_mut().push(reply);
                             self.pending.push_back(work);
                             self.try_start_pending();
+                            // Fresh rows are created by the download task;
+                            // if it has not run yet this is a no-op and the
+                            // first progress tick emits the lifecycle update.
+                            self.emit_updated(id);
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -686,6 +810,7 @@ impl Actor {
                                 false,
                             );
                         }
+                        self.emit_updated(id);
                         let _ = reply.send(self.view(id));
                     } else if let Some(pos) = self.pending.iter().position(|w| w.id() == id) {
                         let work = self.pending.remove(pos).expect("position checked");
@@ -708,6 +833,11 @@ impl Actor {
                             self.view(id)
                         })();
                         Self::resolve_waiters(waiters, result.clone());
+                        if let Ok(view) = &result {
+                            let _ = self
+                                .events_tx
+                                .send(ServiceEvent::JobUpdated { view: view.clone() });
+                        }
                         let _ = reply.send(result);
                     } else {
                         let result = (|| {
@@ -727,6 +857,11 @@ impl Actor {
                                 .map_err(|e| e.to_string())?;
                             self.view(id)
                         })();
+                        if let Ok(view) = &result {
+                            let _ = self
+                                .events_tx
+                                .send(ServiceEvent::JobUpdated { view: view.clone() });
+                        }
                         let _ = reply.send(result);
                     }
                 }
@@ -770,6 +905,7 @@ impl Actor {
                                     waiters: vec![reply],
                                 });
                                 self.try_start_pending();
+                                self.emit_updated(id);
                             }
                             Err(e) => {
                                 let _ = reply.send(Err(e));
@@ -781,6 +917,7 @@ impl Actor {
                     if let Some(running) = self.running.get(&id) {
                         running.cancel.store(true, Ordering::Relaxed);
                         self.remove_on_finish.insert(id);
+                        let _ = self.events_tx.send(ServiceEvent::JobRemoved { id });
                         let _ = reply.send(self.view(id));
                     } else if let Some(pos) = self.pending.iter().position(|w| w.id() == id) {
                         let work = self.pending.remove(pos).expect("position checked");
@@ -793,6 +930,7 @@ impl Actor {
                             let _ = std::fs::remove_file(&stored.staging_path);
                         }
                         let _ = self.store.delete_job(DownloadId(id));
+                        let _ = self.events_tx.send(ServiceEvent::JobRemoved { id });
                         let _ = reply.send(view);
                     } else {
                         let view = self.view(id);
@@ -800,6 +938,7 @@ impl Actor {
                             let _ = std::fs::remove_file(&stored.staging_path);
                         }
                         let _ = self.store.delete_job(DownloadId(id));
+                        let _ = self.events_tx.send(ServiceEvent::JobRemoved { id });
                         let _ = reply.send(view);
                     }
                 }
@@ -809,6 +948,40 @@ impl Actor {
                     reply,
                 } => {
                     self.handle_capture(url, filename, reply);
+                }
+                Command::CommitCursors {
+                    download_id,
+                    generation,
+                    updates,
+                    reply,
+                } => {
+                    let result = self
+                        .store
+                        .commit_segment_cursors(download_id, generation, &updates)
+                        .map_err(EngineError::from);
+                    let _ = reply.send(result);
+                }
+                Command::Progress { id, bytes, total } => {
+                    let now = std::time::Instant::now();
+                    let first_seen = !self.last_progress_emit.contains_key(&id);
+                    let should_emit = match self.last_progress_emit.get(&id) {
+                        Some(last) => now.duration_since(*last) >= Duration::from_millis(200),
+                        None => true,
+                    };
+                    if should_emit {
+                        if first_seen {
+                            // Job row definitely exists by the first
+                            // checkpoint; give subscribers full metadata
+                            // before the bare progress tick.
+                            self.emit_updated(id);
+                        }
+                        self.last_progress_emit.insert(id, now);
+                        let _ = self.events_tx.send(ServiceEvent::JobProgress {
+                            id,
+                            bytes_committed: bytes,
+                            total_len: total,
+                        });
+                    }
                 }
                 Command::Shutdown { reply } => {
                     for running in self.running.values() {
@@ -842,6 +1015,7 @@ impl Actor {
 pub struct ServiceHandle {
     tx: mpsc::Sender<Command>,
     shutdown_watch: watch::Receiver<bool>,
+    events_tx: broadcast::Sender<ServiceEvent>,
 }
 
 impl ServiceHandle {
@@ -872,6 +1046,7 @@ impl ServiceHandle {
             .global_rate_bps
             .filter(|rate| *rate > 0)
             .map(|rate| Arc::new(TokenBucket::new(rate)));
+        let (events_tx, _events_rx) = broadcast::channel::<ServiceEvent>(256);
         let actor = Actor {
             store,
             data_dir,
@@ -884,13 +1059,27 @@ impl ServiceHandle {
             running: HashMap::new(),
             pending: VecDeque::new(),
             remove_on_finish: HashSet::new(),
+            events_tx: events_tx.clone(),
+            last_progress_emit: HashMap::new(),
         };
         // Keep the lock alive for exactly the actor's lifetime.
         tokio::spawn(async move {
             let _lock = lock;
             actor.run(rx).await;
         });
-        Ok(Self { tx, shutdown_watch })
+        Ok(Self {
+            tx,
+            shutdown_watch,
+            events_tx,
+        })
+    }
+
+    /// Subscribes to coalesced service events (progress is lossy under
+    /// backpressure; lifecycle transitions are reliable — resync via
+    /// `list()` after any lag).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<ServiceEvent> {
+        self.events_tx.subscribe()
     }
 
     #[must_use]
