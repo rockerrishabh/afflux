@@ -167,17 +167,19 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp target/release/afflux.exe target/release/affluxd.exe target/release/afflux-native-host.exe dist/release-out/stage/
             tar -a -cf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" -C dist/release-out/stage afflux.exe affluxd.exe afflux-native-host.exe
-            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip"
-            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "afflux.exe"
-            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "affluxd.exe"
-            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" | grep -qx "afflux-native-host.exe"
+            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" > dist/release-out/listing.txt
+            cat dist/release-out/listing.txt
+            grep -qx "afflux.exe" dist/release-out/listing.txt
+            grep -qx "affluxd.exe" dist/release-out/listing.txt
+            grep -qx "afflux-native-host.exe" dist/release-out/listing.txt
           else
             cp target/release/afflux target/release/affluxd target/release/afflux-native-host dist/release-out/stage/
             tar -czf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" -C dist/release-out/stage afflux affluxd afflux-native-host
-            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz"
-            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "afflux"
-            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "affluxd"
-            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" | grep -qx "afflux-native-host"
+            tar -tzf "dist/release-out/afflux-${BIN_VERSION}-${RUNNER_OS}.tar.gz" > dist/release-out/listing.txt
+            cat dist/release-out/listing.txt
+            grep -qx "afflux" dist/release-out/listing.txt
+            grep -qx "affluxd" dist/release-out/listing.txt
+            grep -qx "afflux-native-host" dist/release-out/listing.txt
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -295,8 +297,10 @@ jobs:
           PY
           else
             test -f "afflux-${BASE_VERSION}-windows-x86_64.zip"
-            tar -tzf "afflux-${BASE_VERSION}-Linux.tar.gz" | grep -qx affluxd
-            tar -tzf "afflux-${BASE_VERSION}-macOS.tar.gz" | grep -qx affluxd
+            tar -tzf "afflux-${BASE_VERSION}-Linux.tar.gz" > /tmp/linux-listing.txt
+            grep -qx affluxd /tmp/linux-listing.txt
+            tar -tzf "afflux-${BASE_VERSION}-macOS.tar.gz" > /tmp/macos-listing.txt
+            grep -qx affluxd /tmp/macos-listing.txt
             # Keep the Firefox update channel alive across app releases:
             # carry forward the newest ext release's updates.json so it
             # remains served at releases/latest/download/updates.json.
