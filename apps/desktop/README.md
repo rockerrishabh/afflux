@@ -21,6 +21,13 @@ but only one process may own it at a time (exclusive data-dir lock).
 Stop `affluxd` (`afflux stop`) before launching the desktop app, and
 vice versa.
 
+Closing the window hides Afflux to the system tray (the in-process
+service keeps downloading); left-click the tray icon to toggle the
+window, right-click for Show/Quit. The WebView is hidden rather than
+destroyed for now — destroy/recreate on tray-close is the remaining
+step toward the ADR-0001 minimized working-set target. A second
+launch just focuses the existing window (single-instance plugin).
+
 ## Build
 
 ```sh

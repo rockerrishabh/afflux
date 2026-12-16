@@ -182,6 +182,11 @@
     <button type="submit" disabled={busy || !url.trim()}>Add</button>
   </form>
 
+  <p class="hint">
+    Closing this window hides Afflux to the tray — downloads keep running.
+    Use the tray icon menu to show it again or quit.
+  </p>
+
   {#if jobs.length === 0}
     <p class="empty">No downloads yet. Paste a URL above to get started.</p>
   {:else}
@@ -289,6 +294,11 @@
   }
   .empty {
     color: #9aa3b2;
+  }
+  .hint {
+    color: #9aa3b2;
+    font-size: 0.82rem;
+    margin: 0 0 0.9rem;
   }
   table {
     width: 100%;

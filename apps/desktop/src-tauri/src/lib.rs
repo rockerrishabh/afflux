@@ -11,6 +11,8 @@ use afflux_ipc::{DataDirLock, IpcJobView, data_dir, download_dir};
 use afflux_service::{AddSpec, ServiceEvent, ServiceHandle};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
 struct AppState {
@@ -132,14 +134,89 @@ async fn start_service() -> Result<ServiceHandle, String> {
         .map_err(|e| e.to_string())
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // Must be the first plugin: a second launch focuses the existing
+        // window instead of fighting over the data-dir lock.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        // Closing the window hides it to the tray (the in-process service —
+        // and every download — keeps running). Quit lives in the tray menu.
+        // NOTE: the window is hidden, not destroyed yet; destroying and
+        // recreating the WebView on tray-close is the ADR-0001 end state
+        // for the ≤150 MiB minimized working-set target.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .manage(AppState {
             service: Arc::new(Mutex::new(None)),
         })
         .setup(|app| {
             let slot = app.state::<AppState>().service.clone();
             let app_handle = app.handle().clone();
+            {
+                let show_item = MenuItem::with_id(app, "show", "Show Afflux", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+                let tray_slot = slot.clone();
+                let tray_handle = app_handle.clone();
+                let mut tray_builder = TrayIconBuilder::new();
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _tray = tray_builder
+                    .menu(&menu)
+                    // Left-click toggles the window (below); the menu opens
+                    // on right-click.
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(move |app, event| match event.id.as_ref() {
+                        "show" => show_main_window(app),
+                        "quit" => {
+                            let app = app.clone();
+                            let slot = tray_slot.clone();
+                            tauri::async_runtime::spawn(async move {
+                                // Clone the handle out of the lock so no
+                                // MutexGuard is held across the await.
+                                let service =
+                                    slot.lock().ok().and_then(|guard| guard.as_ref().cloned());
+                                if let Some(service) = service {
+                                    service.shutdown().await;
+                                }
+                                app.exit(0);
+                            });
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            match app.get_webview_window("main") {
+                                Some(window) if window.is_visible().unwrap_or(false) => {
+                                    let _ = window.hide();
+                                }
+                                _ => show_main_window(app),
+                            }
+                        }
+                    })
+                    .build(app)?;
+                let _ = tray_handle;
+            }
             tauri::async_runtime::spawn(async move {
                 match start_service().await {
                     Ok(service) => {
