@@ -3,9 +3,11 @@
 # release APK against this value with apksigner; a mismatch (wrong keystore
 # secret, unsigned APK, rotated key) fails the release. This fingerprint is
 # public information (printed by apksigner on any distributed APK).
-# Canonical key: the personal Android Studio keystore (CN=Rishabh Kumar),
-# also copied to apps/android/afflux-release.jks for local builds. Its
-# passwords live only in the GitHub Actions secrets / password manager —
-# never commit them. Back up the .jks + passwords offline: losing them
-# permanently breaks update signing continuity.
-5E:87:68:C3:D2:DC:7B:63:EE:05:77:3F:7D:8F:B9:CC:81:A0:E4:5E:4A:69:26:70:23:C0:55:BF:A3:82:64:4B
+# Canonical key: fresh RSA-4096 keystore generated 2026-12-16
+# (CN=Afflux, O=Afflux Project, C=IN), at apps/android/afflux-release.jks
+# (gitignored). Its passwords live only in the GitHub Actions secrets /
+# password manager — never commit them. Back up the .jks + passwords
+# offline: losing them permanently breaks update signing continuity.
+# Previous keys (script-generated CN=Afflux RSA-4096 and the Android Studio
+# personal RSA-2048) were retired before any signed release shipped.
+EF:28:02:53:BC:1E:F4:AE:F1:21:27:B8:BA:5C:91:19:17:03:87:DC:AD:B4:53:C3:25:3B:EE:CB:14:2F:C2:6B

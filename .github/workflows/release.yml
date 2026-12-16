@@ -242,7 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           APKSIGNER="$(ls -d "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)"
-          EXPECTED="$(grep -v '^#' apps/android/signing-cert-sha256.txt | tr -d ' \r\n' | tr '[:lower:]' '[:upper:]')"
+          EXPECTED="$(grep -v '^#' apps/android/signing-cert-sha256.txt | tr -d ' :\r\n' | tr '[:lower:]' '[:upper:]')"
           if [ -z "$EXPECTED" ]; then
             echo "::error::Expected signing certificate fingerprint file is empty."
             exit 1
