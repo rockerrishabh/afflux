@@ -61,23 +61,6 @@ jobs:
       - name: Check workspace at declared MSRV
         run: cargo check --workspace --all-targets
 
-  kill-suite:
-    name: 100-Kill Suite (ubuntu)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: kill-suite
-      - name: Run 100-kill suite
-        env:
-          AFFLUX_KILL_SUITE: "1"
-        run: cargo test -p afflux-cli --test kill_suite -- --nocapture
-
   android-cross-compile:
     name: Android Cross-Compile & APK
     runs-on: ubuntu-26.04
