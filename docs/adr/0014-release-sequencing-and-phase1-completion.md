@@ -1,0 +1,61 @@
+# ADR-0014: Release Sequencing and Phase 1 Completion
+
+- **Status:** Accepted (2026-12-16 grill-me session, MCQ rounds 1–3)
+
+## Context
+`v0.1.0-rc.1` proved the automated release pipeline (binaries for
+Win/Linux/macOS, fingerprint-verified signed APK, checksums, update
+continuity) but was tagged before the remaining Phase 1 items. The next
+decision was whether to finalize `0.1.0` immediately or complete Phase 1
+first.
+
+## Decision
+1. **Final `0.1.0` waits for completeness** (no fixed date): the four
+   remaining Phase 1 items land before final tags, in this order —
+   dedicated SQLite writer → transport profiles → dynamic segmentation →
+   GitHub Pages updates hosting.
+2. **Dedicated writer design:** actor-commit channel. Engine tasks keep
+   their `FencedWriter` sync barriers but send cursor snapshots to the
+   service actor, which commits them through its single Store connection.
+   Per-task DB connections are retired.
+3. **Transport profiles (full scope):** HTTP/HTTPS/SOCKS5 + system proxy
+   env, IPv4/IPv6 selection, per-profile client caching, and
+   per-download credential contexts (Basic/Bearer/custom headers)
+   persisted encrypted via the OS keychain (`crates/store`).
+4. **Dynamic segmentation:** split-on-complete only — when a segment
+   finishes early, split the largest remaining lease (existing fenced
+   `SegmentLease::split`). No wholesale work-queue replacement.
+5. **Updates hosting:** `updates.json` moves to GitHub Pages
+   (`/firefox/updates.json`, published by the ext workflow to the
+   `gh-pages` branch); release-asset carry-forward remains the fallback
+   during transition. Extension `update_url` switches in `ext-v0.1.0`.
+6. **Tagging sequence:** `ext-v0.1.0` first (proves in-workflow AMO
+   signing on a version-only bump), then `v0.1.0` the same day.
+   `v0.1.0-rc.1` tag + prerelease are deleted at final time.
+7. **Evidence gate:** because the writer refactor changes the checkpoint
+   path, the 100-kill suite must pass on the exact final HEAD
+   (dispatched run) before tagging — rc-era results do not count.
+8. **Versions stay unified:** one version number across workspace,
+   extension, and Android (`0.1.0`).
+
+## Alternatives Considered
+- Ship final now, defer the four items to 0.1.x (rejected by user:
+  completeness over speed; the rc already de-risks the pipeline).
+- Full work-queue dynamic segmentation (rejected: split-on-complete
+  captures most benefit within proven invariants).
+- Keep per-task SQLite connections (rejected: single-writer ownership is
+  an Architecture invariant; the actor-commit channel achieves it with a
+  small core change).
+
+## Consequences
+- Final release is later but lands with the documented Phase 1 surface
+  actually true (proxies/credentials, dynamic ranges, single-writer).
+- The writer refactor invalidates prior kill-suite evidence by
+  construction; the pre-tag suite run is mandatory.
+
+## Revisit Triggers
+- Writer refactor turns up checkpoint-ordering regressions in the suite.
+- Keychain unavailable in headless daemon contexts (fall back to
+  in-memory credentials + loud warning).
+- Pages source-branch enablement blocked by repo settings (fall back to
+  asset carry-forward indefinitely).
