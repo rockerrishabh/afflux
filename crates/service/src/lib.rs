@@ -1,7 +1,6 @@
 use afflux_core::{
-    CursorSink, DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest,
-    TokenBucket, build_http1_client, download_segmented, finalize_intent, probe,
-    resolve_unique_destination, resume_segmented, sanitize_filename,
+    DownloadOutcome, EngineError, TokenBucket, build_http1_client, finalize_intent, probe,
+    resolve_unique_destination, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, IpcJobView};
@@ -14,29 +13,12 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-/// Events emitted to subscribers (in-process UI hosts and daemon IPC
-/// bridges). `JobProgress` is lossy/coalesced under backpressure;
-/// `JobUpdated`/`JobRemoved` are lifecycle-reliable (a lagging subscriber
-/// may still miss frames after a broadcast overflow — `List` is the
-/// source of truth for resync).
-#[derive(Debug, Clone)]
-pub enum ServiceEvent {
-    JobUpdated {
-        view: IpcJobView,
-    },
-    JobProgress {
-        id: u64,
-        bytes_committed: u64,
-        total_len: Option<u64>,
-    },
-    JobRemoved {
-        id: u64,
-    },
-}
+mod channels;
+mod events;
+mod runner;
 
-/// Lossy progress channel from a download task to its forwarder
-/// (`(bytes_committed, total_len)` ticks; core `try_send`s, drops on full).
-type ProgressSink = mpsc::Sender<(u64, Option<u64>)>;
+pub use events::ServiceEvent;
+use runner::{FreshSpec, RunParams, parse_hash, run_with_retries};
 
 pub const MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_SEGMENTS: u32 = 8;
@@ -70,152 +52,6 @@ impl Default for RetryPolicy {
             global_rate_bps: None,
             connection_rate_bps: None,
             force_http2: false,
-        }
-    }
-}
-
-fn is_retryable(err: &EngineError) -> bool {
-    match err {
-        EngineError::Stalled(_) | EngineError::Http(_) | EngineError::Io(_) => true,
-        EngineError::UnexpectedStatus(status) => *status == 429 || *status >= 500,
-        _ => false,
-    }
-}
-
-struct FreshSpec {
-    url: String,
-    staging_path: PathBuf,
-    destination_path: PathBuf,
-    segments: u32,
-}
-
-fn parse_hash(
-    expected: &Option<(String, String)>,
-) -> Result<Option<(afflux_core::HashKind, String)>, String> {
-    match expected {
-        Some((kind, hex)) => Ok(Some((
-            afflux_core::HashKind::from_name(kind)
-                .ok_or_else(|| format!("unsupported hash kind: {kind}"))?,
-            hex.clone(),
-        ))),
-        None => Ok(None),
-    }
-}
-
-async fn backoff_sleep(delay: Duration, cancel: &AtomicBool) {
-    let mut remaining = delay;
-    while remaining > Duration::ZERO {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let slice = remaining.min(Duration::from_millis(50));
-        tokio::time::sleep(slice).await;
-        remaining = remaining.saturating_sub(slice);
-    }
-}
-
-struct RunParams {
-    db_path: PathBuf,
-    id: u64,
-    fresh: Option<FreshSpec>,
-    cancel: Arc<AtomicBool>,
-    policy: RetryPolicy,
-    global_limiter: Option<Arc<TokenBucket>>,
-    rate_limit_bps: Option<u64>,
-    expected_hash: Option<(afflux_core::HashKind, String)>,
-    cursor_sink: Option<CursorSink>,
-    progress_tx: Option<ProgressSink>,
-}
-
-async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> {
-    let RunParams {
-        db_path,
-        id,
-        fresh,
-        cancel,
-        policy,
-        global_limiter,
-        rate_limit_bps,
-        expected_hash,
-        cursor_sink,
-        progress_tx,
-    } = params;
-    let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
-    let client = build_http1_client().map_err(|e| e.to_string())?;
-    let max_attempts = policy.max_attempts.max(1);
-    let mut attempt: u32 = 0;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let bytes = store
-                .list_jobs()
-                .map(|jobs| {
-                    jobs.iter()
-                        .find(|j| j.download_id.0 == id)
-                        .map_or(0, |j| j.bytes_committed)
-                })
-                .unwrap_or(0);
-            return Ok(DownloadOutcome::Paused(bytes));
-        }
-        let exists = store
-            .load_job(DownloadId(id))
-            .map(|job| job.is_some())
-            .unwrap_or(false);
-        let opts = DownloadOptions {
-            segments_count: fresh
-                .as_ref()
-                .map_or(DEFAULT_SEGMENTS, |s| s.segments.max(1)),
-            checkpoint_interval: Duration::from_millis(250),
-            stall_timeout: policy.stall_timeout,
-            rate_limiter: rate_limit_bps
-                .filter(|rate| *rate > 0)
-                .map(|rate| Arc::new(TokenBucket::new(rate))),
-            global_limiter: global_limiter.clone(),
-            connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
-            force_http2: policy.force_http2,
-            cursor_sink: cursor_sink.clone(),
-            progress_tx: progress_tx.clone(),
-            expected_hash: expected_hash.clone(),
-            cancel: Arc::clone(&cancel),
-            ..DownloadOptions::default()
-        };
-        let result = if exists {
-            resume_segmented(&client, &mut store, DownloadId(id), &opts).await
-        } else {
-            match &fresh {
-                Some(spec) => {
-                    download_segmented(
-                        &client,
-                        &mut store,
-                        &SegmentedDownloadRequest {
-                            download_id: DownloadId(id),
-                            generation: Generation(1),
-                            url: &spec.url,
-                            staging_path: &spec.staging_path,
-                            destination_path: &spec.destination_path,
-                            segments_count: spec.segments,
-                            per_origin_limit: 8,
-                        },
-                        &opts,
-                    )
-                    .await
-                }
-                None => Err(EngineError::JobNotFound(DownloadId(id))),
-            }
-        };
-        match result {
-            Ok(outcome) => return Ok(outcome),
-            Err(err) => {
-                if !is_retryable(&err) || attempt + 1 >= max_attempts {
-                    return Err(err.to_string());
-                }
-                let delay = policy
-                    .base_delay
-                    .checked_mul(1u32 << attempt.min(10))
-                    .unwrap_or(policy.max_delay)
-                    .min(policy.max_delay);
-                attempt += 1;
-                backoff_sleep(delay, &cancel).await;
-            }
         }
     }
 }
@@ -293,7 +129,7 @@ pub fn view_from_summary(s: &JobSummary) -> IpcJobView {
     }
 }
 
-enum Command {
+pub(crate) enum Command {
     Add {
         req: AddSpec,
         reply: Reply<IpcJobView>,
@@ -422,62 +258,6 @@ impl Actor {
         }
     }
 
-    /// Per-job async channels to the actor:
-    ///
-    /// - cursor sink: core checkpoint tasks `send().await` a
-    ///   `CursorCommit` and await the actor's oneshot reply. Every
-    ///   commit therefore runs on the actor, serialized through its
-    ///   single `Store` connection (the dedicated-writer design).
-    ///   Never block a runtime thread on this reply: on a
-    ///   current-thread runtime that starves the actor itself.
-    /// - progress: lossy. Core `try_send`s ticks; this forwarder
-    ///   forwards them to the actor, which coalesces before emitting
-    ///   to subscribers. A frozen UI never stalls a download.
-    fn task_channels(&self, job_id: u64) -> (Option<CursorSink>, Option<ProgressSink>) {
-        let (commit_tx, mut commit_rx) = mpsc::channel::<afflux_core::CursorCommit>(64);
-        let actor_tx = self.tx.clone();
-        tokio::spawn(async move {
-            while let Some(commit) = commit_rx.recv().await {
-                let afflux_core::CursorCommit {
-                    download_id,
-                    generation,
-                    updates,
-                    reply,
-                } = commit;
-                if actor_tx
-                    .send(Command::CommitCursors {
-                        download_id,
-                        generation,
-                        updates,
-                        reply,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let (progress_tx, mut progress_rx) = mpsc::channel::<(u64, Option<u64>)>(64);
-        let actor_tx = self.tx.clone();
-        tokio::spawn(async move {
-            while let Some((bytes, total)) = progress_rx.recv().await {
-                if actor_tx
-                    .send(Command::Progress {
-                        id: job_id,
-                        bytes,
-                        total,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        (Some(commit_tx), Some(progress_tx))
-    }
-
     fn spawn_fresh(
         &mut self,
         id: u64,
@@ -500,7 +280,7 @@ impl Actor {
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
-        let (cursor_sink, progress_tx) = self.task_channels(id);
+        let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
         tokio::spawn(async move {
             let outcome = run_with_retries(RunParams {
                 db_path,
@@ -540,7 +320,7 @@ impl Actor {
         let policy = self.retry_policy;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
-        let (cursor_sink, progress_tx) = self.task_channels(id);
+        let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
         tokio::spawn(async move {
             let outcome = run_with_retries(RunParams {
                 db_path,
