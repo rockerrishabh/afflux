@@ -228,6 +228,8 @@ jobs:
         with:
           shared-key: android
           cache-all-crates: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        if: env.SKIP_ANDROID != 'true'
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: env.SKIP_ANDROID != 'true'
         with:
