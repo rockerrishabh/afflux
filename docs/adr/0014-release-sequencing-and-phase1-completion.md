@@ -59,3 +59,18 @@ first.
   in-memory credentials + loud warning).
 - Pages source-branch enablement blocked by repo settings (fall back to
   asset carry-forward indefinitely).
+
+## Addendum (2026-12-16): real-app sequencing
+
+The blocker list above is split for execution: **writer + coalesced
+events land first** (the shared service API both UIs consume), desktop
+thin UI follows, Android thin UI in the same milestone, and
+transport/dynamic/Pages land before the final tags but after app work
+starts. Hosting is in-process per ADR-0001/0011 (Tauri hosts the service;
+daemon IPC remains for CLI/headless). Event semantics: progress ticks
+are lossy/coalesced under backpressure; lifecycle transitions are
+reliable and never dropped. If the desktop thin slice is not in daily
+use within six weeks of the events slice, Android UI pauses back to
+gate-harness maintenance until desktop passes its daily-driver gate.
+Estimate: full Phase 2 matrix in 3–4 months at solo pace. The final-tag
+kill-suite gate (decision 7) is unchanged.

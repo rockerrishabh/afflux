@@ -15,4 +15,11 @@ afflux-domain = { version = "0.1.0", path = "../domain" }
 afflux-store = { version = "0.1.0", path = "../store" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
+
+# The `cli` feature (clap/askama bindgen) is only needed by the host-side
+# uniffi-bindgen binary; keep it out of the Android cdylib dependency graph.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 uniffi = { version = "0.33.0", features = ["cli"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+uniffi = { version = "0.33.0" }

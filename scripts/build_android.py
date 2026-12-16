@@ -125,7 +125,9 @@ def main() -> int:
             shutil.rmtree(jni_libs)
         jni_libs.mkdir(parents=True, exist_ok=True)
 
-        ndk_args = cargo_ndk_base + ["-o", jni_libs, "build", "-p", "afflux-android-ffi"]
+        # --lib: the uniffi-bindgen helper binary is host-only (cli feature);
+        # Android needs just the cdylib.
+        ndk_args = cargo_ndk_base + ["-o", jni_libs, "build", "--lib", "-p", "afflux-android-ffi"]
         if args.mode == "release":
             ndk_args.append("--release")
         run(ndk_args, cwd=repo_root, env=env)
@@ -163,6 +165,12 @@ def main() -> int:
     run([gradlew, *gradle_tasks], cwd=android_dir, env=env)
 
     apk_dir = android_dir / "app" / "build" / "outputs" / "apk" / args.mode
+    if args.mode == "release":
+        # Release builds ship arm64 only (x86_64 is for emulators/Chromebooks
+        # and doubles the published artifact size); debug keeps both ABIs.
+        for stale in apk_dir.glob("*x86_64*release*.apk"):
+            print(f"Dropping x86_64 release APK (arm64-only release): {stale.name}")
+            stale.unlink()
     apks = sorted(apk_dir.glob("*.apk"))
     print("\nBuilt APKs:")
     for apk in apks:
