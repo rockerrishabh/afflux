@@ -292,10 +292,24 @@ enum WriterCmd {
         new_end_exclusive: u64,
         reply: mpsc::SyncSender<Result<u64, WriterError>>,
     },
+    SplitSegment {
+        generation: Generation,
+        segment_id: SegmentId,
+        min_remaining: u64,
+        reply: mpsc::SyncSender<Result<Option<SplitInfo>, WriterError>>,
+    },
     SyncBarrier {
         reply: mpsc::SyncSender<Result<Vec<(SegmentId, u64)>, WriterError>>,
     },
     Shutdown,
+}
+
+/// Result of a successful writer-side lease split (dynamic segmentation).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitInfo {
+    pub donor_segment_id: SegmentId,
+    pub donor_new_end: u64,
+    pub new_lease: SegmentLease,
 }
 
 /// Fenced, byte-bounded blocking writer enforcing `I-01`, `I-02`, `I-03`, and `I-13`.
@@ -319,7 +333,8 @@ impl FencedWriter {
 
         let join = thread::spawn(move || {
             let mut seg_map: HashMap<SegmentId, SegmentLease> =
-                leases.into_iter().map(|l| (l.segment_id, l)).collect();
+                leases.iter().map(|l| (l.segment_id, *l)).collect();
+            let mut next_segment_id: u32 = seg_map.keys().map(|id| id.0).max().map_or(0, |m| m + 1);
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
@@ -378,6 +393,44 @@ impl FencedWriter {
                             }
                             lease.end_exclusive = new_end_exclusive;
                             Ok(lease.committed_cursor)
+                        })();
+                        let _ = reply.send(res);
+                    }
+                    WriterCmd::SplitSegment {
+                        generation,
+                        segment_id,
+                        min_remaining,
+                        reply,
+                    } => {
+                        // Runs on the writer thread, in-order with writes:
+                        // the split point is computed from the authoritative
+                        // cursor, so no write can race past the new boundary.
+                        let res = (|| {
+                            let lease = seg_map
+                                .get_mut(&segment_id)
+                                .ok_or(WriterError::UnknownSegment(segment_id))?;
+                            if lease.generation != generation {
+                                return Err(WriterError::Segment(SegmentError::StaleGeneration {
+                                    expected: lease.generation,
+                                    actual: generation,
+                                }));
+                            }
+                            let cursor = lease.committed_cursor;
+                            let remaining = lease.end_exclusive.saturating_sub(cursor);
+                            if remaining < min_remaining.max(2) {
+                                return Ok(None);
+                            }
+                            let split_at = cursor + remaining / 2;
+                            let new_id = SegmentId(next_segment_id);
+                            let new_lease = lease.split_at(cursor, split_at, new_id)?;
+                            let donor_new_end = lease.end_exclusive;
+                            seg_map.insert(new_lease.segment_id, new_lease);
+                            next_segment_id += 1;
+                            Ok(Some(SplitInfo {
+                                donor_segment_id: segment_id,
+                                donor_new_end,
+                                new_lease,
+                            }))
                         })();
                         let _ = reply.send(res);
                     }
@@ -443,6 +496,27 @@ impl FencedWriter {
                 generation,
                 segment_id,
                 new_end_exclusive,
+                reply: reply_tx,
+            })
+            .map_err(|_| WriterError::Disconnected)?;
+        reply_rx.recv().map_err(|_| WriterError::Disconnected)?
+    }
+
+    /// Splits a lease at the midpoint of its remaining tail (computed from
+    /// the writer's authoritative cursor). Returns `Ok(None)` when the
+    /// remaining range is below `min_remaining` (not worth splitting).
+    pub fn split_segment(
+        &self,
+        generation: Generation,
+        segment_id: SegmentId,
+        min_remaining: u64,
+    ) -> Result<Option<SplitInfo>, WriterError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriterCmd::SplitSegment {
+                generation,
+                segment_id,
+                min_remaining,
                 reply: reply_tx,
             })
             .map_err(|_| WriterError::Disconnected)?;

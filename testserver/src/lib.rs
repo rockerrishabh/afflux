@@ -389,6 +389,55 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
         return builder.body(stream.boxed()).unwrap();
     }
 
+    // Dynamic-segmentation tests: ranges starting in the first half are
+    // instant; ranges starting in the second half are throttled per chunk,
+    // so the first segments complete while slow donors still have large
+    // tails to carve.
+    if let Some(delay_ms_str) = path.strip_prefix("/tail-slow/") {
+        let delay_ms: u64 = delay_ms_str.parse().unwrap_or(10);
+        let range = req
+            .headers()
+            .get(RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_range_header(v, total));
+        let (status, slice, content_range, range_start) = match range {
+            Some((s, e)) => (
+                StatusCode::PARTIAL_CONTENT,
+                payload.slice(s..=e),
+                Some(format!("bytes {s}-{e}/{total}")),
+                Some(s),
+            ),
+            None => (StatusCode::OK, payload.clone(), None, None),
+        };
+        let mut builder = Response::builder()
+            .status(status)
+            .header(ACCEPT_RANGES, "bytes")
+            .header(ETAG, &etag_val)
+            .header(LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+            .header(CONTENT_LENGTH, slice.len().to_string());
+        if let Some(cr) = content_range {
+            builder = builder.header(CONTENT_RANGE, cr);
+        }
+        if is_head {
+            return builder.body(empty_body()).unwrap();
+        }
+        let throttled = range_start.is_some_and(|s| s >= total / 2);
+        let stream = StreamAdapter(ChunkedThrottleStream {
+            data: slice,
+            cursor: 0,
+            chunk_size: 4096,
+            delay: if throttled {
+                Duration::from_millis(delay_ms)
+            } else {
+                Duration::ZERO
+            },
+            drop_after: None,
+            sleep: None,
+            started: false,
+        });
+        return builder.body(stream.boxed()).unwrap();
+    }
+
     if let Some(delay_ms_str) = path.strip_prefix("/slow/") {
         let delay_ms: u64 = delay_ms_str.parse().unwrap_or(50);
         let range = req

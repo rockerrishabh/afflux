@@ -525,6 +525,71 @@ impl Store {
         Ok(())
     }
 
+    /// Dynamic segmentation: atomically shrink the donor lease to
+    /// `donor_new_end` and insert the carved-off tail lease, in one
+    /// generation-fenced transaction. Crash-safe by construction: either
+    /// both changes land (resume sees the split) or neither does (resume
+    /// re-downloads the tail idempotently at absolute offsets).
+    pub fn split_segment_lease(
+        &mut self,
+        download_id: DownloadId,
+        generation: Generation,
+        donor_segment_id: SegmentId,
+        donor_new_end: u64,
+        new_lease: &SegmentLease,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let db_gen: i64 = tx.query_row(
+            "SELECT generation FROM jobs WHERE id = ?1",
+            params![download_id.0 as i64],
+            |row| row.get(0),
+        )?;
+        let expected_gen = Generation(db_gen as u64);
+        if expected_gen != generation {
+            return Err(StoreError::StaleGeneration {
+                download_id,
+                expected: expected_gen,
+                actual: generation,
+            });
+        }
+        let updated = tx.execute(
+            "UPDATE segments SET end_exclusive = ?1
+             WHERE download_id = ?2 AND segment_id = ?3 AND generation = ?4",
+            params![
+                donor_new_end as i64,
+                download_id.0 as i64,
+                donor_segment_id.0 as i64,
+                generation.0 as i64,
+            ],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::MissingSegment {
+                download_id,
+                segment_id: donor_segment_id,
+            });
+        }
+        tx.execute(
+            "INSERT INTO segments (download_id, segment_id, generation, start_offset, end_exclusive, committed_cursor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                download_id.0 as i64,
+                new_lease.segment_id.0 as i64,
+                new_lease.generation.0 as i64,
+                new_lease.start as i64,
+                new_lease.end_exclusive as i64,
+                new_lease.committed_cursor as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET updated_at = ?1 WHERE id = ?2",
+            params![now_epoch_secs(), download_id.0 as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn load_segments(&self, download_id: DownloadId) -> Result<Vec<SegmentLease>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT segment_id, generation, start_offset, end_exclusive, committed_cursor

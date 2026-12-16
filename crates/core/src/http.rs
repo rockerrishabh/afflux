@@ -1,27 +1,23 @@
 pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
+use crate::probe::effective_client;
 pub use crate::probe::{
     ProbeResult, build_http1_client, build_http1_client_with, build_http2_client,
     build_http2_client_with, parse_header_pairs_json, probe, probe_with,
 };
-use crate::probe::{apply_request_headers, effective_client};
 use crate::rate_limit::TokenBucket;
+use crate::segment::{SegmentTask, download_one_segment};
 use crate::storage::{FencedWriter, OsFileTarget, WriterError};
-use afflux_domain::http::{
-    HttpRangeResponse, RepresentationIdentity, ResumeDecision, evaluate_ranged_response,
-};
+use afflux_domain::http::RepresentationIdentity;
 use afflux_domain::segment::partition_static;
 use afflux_domain::{
     CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, SegmentLease,
 };
 use afflux_store::{NewHttpJob, Store, StoreError};
-use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE,
-};
+use reqwest::header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -565,10 +561,13 @@ async fn checkpoint_now(
     Ok(snap)
 }
 
+/// Minimum remaining tail worth splitting (dynamic segmentation).
+const MIN_SPLIT_REMAINING: u64 = 1024 * 1024;
+
 async fn run_segments_inner(
     client: &reqwest::Client,
     store: &mut Store,
-    spec: RunSpec,
+    mut spec: RunSpec,
     opts: &DownloadOptions,
     _allow_restart: bool,
 ) -> Result<DownloadOutcome, EngineError> {
@@ -602,23 +601,33 @@ async fn run_segments_inner(
     ));
     let origin_sem = Arc::new(Semaphore::new(opts.per_origin_limit.max(1)));
 
-    let mut handles = Vec::new();
+    let mut handles: Vec<(
+        afflux_domain::SegmentId,
+        tokio::task::JoinHandle<Result<(), EngineError>>,
+    )> = Vec::new();
+    let mut end_overrides: HashMap<afflux_domain::SegmentId, Arc<AtomicU64>> = HashMap::new();
     for lease in &spec.leases {
         if lease.committed_cursor >= lease.end_exclusive {
             continue;
         }
-        handles.push(tokio::spawn(download_one_segment(
-            client.clone(),
-            SegmentTask {
-                url: spec.url.clone(),
-                prior: spec.prior_identity.clone(),
-                accepts_ranges: spec.accepts_ranges,
-                lease: *lease,
-                writer: Arc::clone(&writer),
-                origin_sem: Arc::clone(&origin_sem),
-                opts: opts.clone(),
-            },
-        )));
+        let end_override = Arc::new(AtomicU64::new(lease.end_exclusive));
+        end_overrides.insert(lease.segment_id, Arc::clone(&end_override));
+        handles.push((
+            lease.segment_id,
+            tokio::spawn(download_one_segment(
+                client.clone(),
+                SegmentTask {
+                    url: spec.url.clone(),
+                    prior: spec.prior_identity.clone(),
+                    accepts_ranges: spec.accepts_ranges,
+                    lease: *lease,
+                    end_override,
+                    writer: Arc::clone(&writer),
+                    origin_sem: Arc::clone(&origin_sem),
+                    opts: opts.clone(),
+                },
+            )),
+        ));
     }
 
     // (checkpointing factored into checkpoint_now below)
@@ -631,11 +640,101 @@ async fn run_segments_inner(
     // with the job marked Failed, instead of losing unbounded progress.
     let mut checkpoint_failures: u32 = 0;
     let mut checkpoint_error: Option<EngineError> = None;
-    while !handles.iter().all(|h| h.is_finished()) {
+    // Dynamic segmentation (split-on-complete): when a segment finishes
+    // while another still has a large tail, carve the tail into a new
+    // segment so idle connections join the remaining work. Bounded,
+    // range-capable downloads only.
+    let split_enabled = spec.total_len.is_some() && spec.accepts_ranges;
+    let max_segments = (opts.segments_count as usize)
+        .saturating_mul(4)
+        .clamp(8, 64)
+        .max(spec.leases.len());
+    let mut split_error: Option<EngineError> = None;
+    while !handles.iter().all(|(_, h)| h.is_finished()) {
         tokio::select! {
             _ = tick.tick() => {
                 match checkpoint_now(store, &writer, &spec, opts).await {
-                    Ok(_) => checkpoint_failures = 0,
+                    Ok(snap) => {
+                        checkpoint_failures = 0;
+                        if split_enabled && split_error.is_none() && !opts.cancel.load(Ordering::Relaxed) {
+                            let snap_map: HashMap<afflux_domain::SegmentId, u64> =
+                                snap.iter().copied().collect();
+                            let completed_count = spec.leases.iter().filter(|l| {
+                                snap_map.get(&l.segment_id).copied().unwrap_or(l.committed_cursor)
+                                    >= l.end_exclusive
+                            }).count();
+                            let mut splits_left = completed_count;
+                            while splits_left > 0 && spec.leases.len() < max_segments {
+                                let donor_id = spec.leases.iter()
+                                    .filter(|l| !handles.iter().any(|(id, h)| *id == l.segment_id && h.is_finished()))
+                                    .filter_map(|l| {
+                                        let cursor = snap_map.get(&l.segment_id).copied()
+                                            .unwrap_or(l.committed_cursor);
+                                        let remaining = l.end_exclusive.saturating_sub(cursor);
+                                        (remaining >= MIN_SPLIT_REMAINING).then_some((l.segment_id, remaining))
+                                    })
+                                    .max_by_key(|(_, remaining)| *remaining)
+                                    .map(|(id, _)| id);
+                                let Some(donor_id) = donor_id else { break };
+                                let split = match writer.split_segment(
+                                    spec.generation, donor_id, MIN_SPLIT_REMAINING,
+                                ) {
+                                    Ok(Some(split)) => split,
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        split_error = Some(EngineError::Writer(e));
+                                        opts.cancel.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                };
+                                if let Err(e) = store.split_segment_lease(
+                                    spec.download_id,
+                                    spec.generation,
+                                    split.donor_segment_id,
+                                    split.donor_new_end,
+                                    &split.new_lease,
+                                ) {
+                                    // Writer/runtime have diverged from the DB;
+                                    // abort this run. Resume replays from DB
+                                    // leases and re-downloads any in-memory-only
+                                    // tail writes idempotently.
+                                    split_error = Some(EngineError::Store(e));
+                                    opts.cancel.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                for l in &mut spec.leases {
+                                    if l.segment_id == split.donor_segment_id {
+                                        l.end_exclusive = split.donor_new_end;
+                                    }
+                                }
+                                if let Some(ov) = end_overrides.get(&split.donor_segment_id) {
+                                    ov.store(split.donor_new_end, Ordering::Relaxed);
+                                }
+                                let new_override =
+                                    Arc::new(AtomicU64::new(split.new_lease.end_exclusive));
+                                end_overrides
+                                    .insert(split.new_lease.segment_id, Arc::clone(&new_override));
+                                spec.leases.push(split.new_lease);
+                                handles.push((
+                                    split.new_lease.segment_id,
+                                    tokio::spawn(download_one_segment(
+                                        client.clone(),
+                                        SegmentTask {
+                                            url: spec.url.clone(),
+                                            prior: spec.prior_identity.clone(),
+                                            accepts_ranges: spec.accepts_ranges,
+                                            lease: split.new_lease,
+                                            end_override: new_override,
+                                            writer: Arc::clone(&writer),
+                                            origin_sem: Arc::clone(&origin_sem),
+                                            opts: opts.clone(),
+                                        },
+                                    )),
+                                ));
+                                splits_left -= 1;
+                            }
+                        }
+                    }
                     Err(err) => {
                         checkpoint_failures += 1;
                         if checkpoint_failures >= 3 && checkpoint_error.is_none() {
@@ -650,7 +749,7 @@ async fn run_segments_inner(
     }
 
     let mut first_err: Option<EngineError> = None;
-    for h in handles {
+    for (_, h) in handles {
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -666,7 +765,7 @@ async fn run_segments_inner(
         }
     }
 
-    if let Some(err) = checkpoint_error {
+    if let Some(err) = checkpoint_error.or(split_error) {
         let _ = checkpoint_now(store, &writer, &spec, opts).await;
         drop(writer);
         let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
@@ -784,214 +883,4 @@ pub async fn download_static_segmented(
         DownloadOutcome::Completed(_) | DownloadOutcome::DestinationConflict(_) => Ok(()),
         DownloadOutcome::Paused(_) => Err(EngineError::Paused),
     }
-}
-
-struct SegmentTask {
-    url: String,
-    prior: RepresentationIdentity,
-    accepts_ranges: bool,
-    lease: SegmentLease,
-    writer: Arc<FencedWriter>,
-    origin_sem: Arc<Semaphore>,
-    opts: DownloadOptions,
-}
-
-/// Total attempts per segment (initial try + retries) for transient errors.
-const MAX_SEGMENT_ATTEMPTS: u32 = 4;
-
-fn is_transient_segment_error(err: &EngineError) -> bool {
-    match err {
-        EngineError::Stalled(_) | EngineError::Http(_) | EngineError::Io(_) => true,
-        EngineError::UnexpectedStatus(status) => *status == 429 || *status >= 500,
-        EngineError::Writer(WriterError::Io(_)) => true,
-        _ => false,
-    }
-}
-
-/// Segment download with in-place retries: transient failures (stalls,
-/// connection resets, premature EOF, 429/5xx) re-issue the request from the
-/// already-written cursor with exponential backoff + jitter, instead of
-/// failing the whole job for a service-level resume cycle to repair.
-async fn download_one_segment(
-    client: reqwest::Client,
-    task: SegmentTask,
-) -> Result<(), EngineError> {
-    let mut cursor = task.lease.committed_cursor;
-    let mut attempt: u32 = 0;
-    loop {
-        match attempt_segment(&client, &task, &mut cursor).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if matches!(err, EngineError::Paused) {
-                    return Err(err);
-                }
-                if task.opts.cancel.load(Ordering::Relaxed) {
-                    return Err(EngineError::Paused);
-                }
-                if !is_transient_segment_error(&err) || attempt + 1 >= MAX_SEGMENT_ATTEMPTS {
-                    return Err(err);
-                }
-                let base =
-                    Duration::from_millis(100u64 << attempt.min(4)).min(Duration::from_secs(2));
-                let jitter_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| (d.subsec_nanos() % 50_000_000) / 1_000_000)
-                    .unwrap_or(0);
-                let delay = base + Duration::from_millis(jitter_ms as u64);
-                let deadline = std::time::Instant::now() + delay;
-                loop {
-                    if task.opts.cancel.load(Ordering::Relaxed) {
-                        return Err(EngineError::Paused);
-                    }
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
-                }
-                attempt += 1;
-            }
-        }
-    }
-}
-
-async fn attempt_segment(
-    client: &reqwest::Client,
-    task: &SegmentTask,
-    cursor: &mut u64,
-) -> Result<(), EngineError> {
-    let url = &task.url;
-    let prior = &task.prior;
-    let accepts_ranges = task.accepts_ranges;
-    let lease = task.lease;
-    let writer = &task.writer;
-    let origin_sem = &task.origin_sem;
-    let opts = &task.opts;
-    let cancel = &opts.cancel;
-    let stall_timeout = opts.stall_timeout;
-    let _permit = origin_sem
-        .acquire()
-        .await
-        .map_err(|e| EngineError::Io(std::io::Error::other(e)))?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err(EngineError::Paused);
-    }
-
-    let bounded = lease.end_exclusive != UNBOUNDED_END;
-    // Caller headers first so engine-owned Range/If-Range headers below
-    // always win; header values are secrets and are never logged.
-    let mut req = apply_request_headers(client.get(url.as_str()), &opts.request_headers)
-        .header(ACCEPT_ENCODING, "identity");
-    let ranged = accepts_ranges
-        && prior.has_trustworthy_range_validator()
-        && lease.end_exclusive > lease.start
-        && (bounded || *cursor > lease.start);
-    if ranged {
-        req = req.header(
-            RANGE,
-            format!("bytes={}-{}", *cursor, lease.end_exclusive - 1),
-        );
-        if let Some(if_range) = prior.if_range_value() {
-            req = req.header(IF_RANGE, if_range);
-        }
-    }
-
-    let mut resp = tokio::time::timeout(stall_timeout, req.send())
-        .await
-        .map_err(|_| EngineError::Stalled(stall_timeout))??;
-    let status = resp.status().as_u16();
-    let content_encoding = resp
-        .headers()
-        .get(CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    let parsed_cr = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range);
-    let resp_id = extract_identity(resp.headers(), parsed_cr.map(|(_, _, t)| t));
-
-    if ranged {
-        let check = HttpRangeResponse {
-            status,
-            content_range_start: parsed_cr.map(|(s, _, _)| s),
-            content_range_end_inclusive: parsed_cr.map(|(_, e, _)| e),
-            content_range_total: parsed_cr.map(|(_, _, t)| t),
-            content_encoding,
-            identity: resp_id,
-        };
-        match evaluate_ranged_response(
-            prior,
-            *cursor,
-            bounded.then_some(lease.end_exclusive),
-            &check,
-        ) {
-            ResumeDecision::AcceptPartial => {}
-            other => {
-                return Err(EngineError::RepresentationInvalidated(format!(
-                    "ranged response rejected: {other:?} (status {status})"
-                )));
-            }
-        }
-    } else if status != 200 {
-        return Err(EngineError::UnexpectedStatus(status));
-    }
-
-    // Per-connection bucket: this segment's own rate limit, if configured.
-    // Throttle waits happen after chunk arrival, so they never count
-    // toward the stall timeout (which measures inter-chunk gaps only).
-    let connection_bucket = opts
-        .connection_rate_bps
-        .filter(|rate| *rate > 0)
-        .map(TokenBucket::new);
-
-    while let Some(chunk) = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
-        Ok(result) => result?,
-        Err(_) => return Err(EngineError::Stalled(stall_timeout)),
-    } {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(EngineError::Paused);
-        }
-        if bounded && *cursor >= lease.end_exclusive {
-            break;
-        }
-        let allowed = if bounded {
-            ((lease.end_exclusive - *cursor) as usize).min(chunk.len())
-        } else {
-            chunk.len()
-        };
-        let slice = chunk[..allowed].to_vec();
-        // Hierarchical pacing: per-connection -> per-download -> global.
-        if let Some(bucket) = &connection_bucket {
-            bucket
-                .acquire(slice.len(), cancel)
-                .await
-                .map_err(|_| EngineError::Paused)?;
-        }
-        if let Some(bucket) = &opts.rate_limiter {
-            bucket
-                .acquire(slice.len(), cancel)
-                .await
-                .map_err(|_| EngineError::Paused)?;
-        }
-        if let Some(bucket) = &opts.global_limiter {
-            bucket
-                .acquire(slice.len(), cancel)
-                .await
-                .map_err(|_| EngineError::Paused)?;
-        }
-        *cursor = writer.write_chunk(lease.generation, lease.segment_id, *cursor, slice)?;
-    }
-
-    if bounded && *cursor != lease.end_exclusive {
-        return Err(EngineError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!(
-                "premature EOF at {cursor}, expected {}",
-                lease.end_exclusive
-            ),
-        )));
-    }
-    Ok(())
 }
