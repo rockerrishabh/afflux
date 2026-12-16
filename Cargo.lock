@@ -29,6 +29,8 @@ version = "0.1.0"
 dependencies = [
  "afflux-core",
  "afflux-domain",
+ "afflux-ipc",
+ "afflux-service",
  "afflux-store",
  "thiserror",
  "tokio",

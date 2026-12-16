@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 afflux-core = { version = "0.1.0", path = "../core" }
 afflux-domain = { version = "0.1.0", path = "../domain" }
+afflux-ipc = { version = "0.1.0", path = "../ipc" }
+afflux-service = { version = "0.1.0", path = "../service" }
 afflux-store = { version = "0.1.0", path = "../store" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }

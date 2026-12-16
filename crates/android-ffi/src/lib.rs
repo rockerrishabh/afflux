@@ -1,7 +1,9 @@
 use afflux_core::{SegmentedDownloadRequest, build_http1_client, download_static_segmented};
 use afflux_domain::{DownloadId, Generation};
+use afflux_ipc::{DataDirLock, IpcJobView};
+use afflux_service::{AddSpec, RetryPolicy, ServiceHandle};
 use afflux_store::Store;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -33,10 +35,44 @@ pub struct Gate6Checkpoint {
 
 const GATE6_CHECKPOINT_KEY: &str = "gate6_checkpoint";
 
+/// Job snapshot for the Android UI (mirrors `afflux_ipc::IpcJobView`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct JobViewRecord {
+    pub id: u64,
+    pub state: String,
+    pub generation: u64,
+    pub url: String,
+    pub total_len: Option<u64>,
+    pub bytes_committed: u64,
+    pub staging_path: String,
+    pub destination_path: String,
+}
+
+impl From<IpcJobView> for JobViewRecord {
+    fn from(view: IpcJobView) -> Self {
+        Self {
+            id: view.id,
+            state: view.state,
+            generation: view.generation,
+            url: view.url,
+            total_len: view.total_len,
+            bytes_committed: view.bytes_committed,
+            staging_path: view.staging_path,
+            destination_path: view.destination_path,
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct AndroidEngine {
     runtime: tokio::runtime::Runtime,
     store: Mutex<Store>,
+    data_dir: PathBuf,
+    service: Mutex<Option<ServiceHandle>>,
+}
+
+fn transfer_err(reason: String) -> FfiError {
+    FfiError::Transfer { reason }
 }
 
 #[uniffi::export]
@@ -52,9 +88,14 @@ impl AndroidEngine {
             .map_err(|e| FfiError::Transfer {
                 reason: e.to_string(),
             })?;
+        let data_dir = Path::new(&db_path)
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Self {
             runtime,
             store: Mutex::new(store),
+            data_dir,
+            service: Mutex::new(None),
         })
     }
 
@@ -151,6 +192,109 @@ impl AndroidEngine {
                 reason: e.to_string(),
             })
     }
+
+    /// Starts the embedded `afflux-service` actor (ADR-0011 hosting model),
+    /// acquiring the exclusive data-dir lock. Idempotent: later calls are
+    /// no-ops. `download_dir` is the default destination for new jobs.
+    /// Must be called from a non-runtime thread (it block_on's startup).
+    pub fn start_service(&self, download_dir: String) -> Result<(), FfiError> {
+        {
+            let guard = self
+                .service
+                .lock()
+                .map_err(|e| transfer_err(e.to_string()))?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let lock =
+            DataDirLock::try_acquire(&self.data_dir).map_err(|e| transfer_err(e.to_string()))?;
+        let handle = self
+            .runtime
+            .block_on(ServiceHandle::start_with_policy(
+                self.data_dir.clone(),
+                PathBuf::from(download_dir),
+                lock,
+                RetryPolicy::default(),
+            ))
+            .map_err(|e| transfer_err(e.to_string()))?;
+        let mut guard = self
+            .service
+            .lock()
+            .map_err(|e| transfer_err(e.to_string()))?;
+        *guard = Some(handle);
+        Ok(())
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<JobViewRecord>, FfiError> {
+        let handle = self.service_handle()?;
+        self.runtime
+            .block_on(handle.list())
+            .map(|views| views.into_iter().map(JobViewRecord::from).collect())
+            .map_err(transfer_err)
+    }
+
+    /// Queues a download in the service and returns immediately. The
+    /// service `add` call resolves only at completion, so it runs on a
+    /// detached thread; the UI observes the job via `list_jobs` polling.
+    pub fn add_download(&self, url: String, name: Option<String>) -> Result<(), FfiError> {
+        let handle = self.service_handle()?;
+        let runtime_handle = self.runtime.handle().clone();
+        std::thread::spawn(move || {
+            let result = runtime_handle.block_on(handle.add(AddSpec {
+                url,
+                dir: None,
+                name,
+                segments: afflux_service::DEFAULT_SEGMENTS,
+                rate_limit_bps: None,
+                expected_hash: None,
+            }));
+            if let Err(e) = result {
+                eprintln!("afflux-android: add_download failed: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    pub fn pause_job(&self, id: u64) -> Result<JobViewRecord, FfiError> {
+        let handle = self.service_handle()?;
+        self.runtime
+            .block_on(handle.pause(id))
+            .map(JobViewRecord::from)
+            .map_err(transfer_err)
+    }
+
+    /// Fire-and-forget like `add_download` (service resume resolves at
+    /// completion); the UI observes state via `list_jobs` polling.
+    pub fn resume_job(&self, id: u64) -> Result<(), FfiError> {
+        let handle = self.service_handle()?;
+        let runtime_handle = self.runtime.handle().clone();
+        std::thread::spawn(move || {
+            if let Err(e) = runtime_handle.block_on(handle.resume(id, None, None, None)) {
+                eprintln!("afflux-android: resume_job {id} failed: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    pub fn remove_job(&self, id: u64) -> Result<JobViewRecord, FfiError> {
+        let handle = self.service_handle()?;
+        self.runtime
+            .block_on(handle.remove(id))
+            .map(JobViewRecord::from)
+            .map_err(transfer_err)
+    }
+}
+
+// Non-exported helper (must stay out of the #[uniffi::export] impl block).
+impl AndroidEngine {
+    fn service_handle(&self) -> Result<ServiceHandle, FfiError> {
+        self.service
+            .lock()
+            .map_err(|e| transfer_err(e.to_string()))?
+            .clone()
+            .ok_or_else(|| transfer_err("service not started; call startService first".to_owned()))
+    }
 }
 
 /// Probes whether a duplicated Unix/Android FD supports seekable random-access `pwrite` and `sync_data` (Gate 7).
@@ -231,6 +375,33 @@ mod tests {
         );
         reopened.reset_gate6_checkpoint().unwrap();
         assert_eq!(reopened.load_gate6_checkpoint().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_starts_lists_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("afflux-ffi-svc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("afflux.db"));
+        let db_path = dir.join("afflux.db");
+
+        let engine = AndroidEngine::new(db_path.to_string_lossy().into_owned()).unwrap();
+        // list before start must fail cleanly.
+        assert!(engine.list_jobs().is_err());
+
+        engine
+            .start_service(dir.join("downloads").to_string_lossy().into_owned())
+            .unwrap();
+        // Idempotent second start.
+        engine
+            .start_service(dir.join("downloads").to_string_lossy().into_owned())
+            .unwrap();
+
+        assert_eq!(engine.list_jobs().unwrap(), Vec::<JobViewRecord>::new());
+        // Unknown job errors surface, not panics.
+        assert!(engine.pause_job(999).is_err());
+        assert!(engine.remove_job(999).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

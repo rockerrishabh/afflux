@@ -2,6 +2,7 @@ package dev.afflux.app
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -20,10 +21,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,9 +37,52 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import uniffi.afflux_android_ffi.AndroidEngine
+import uniffi.afflux_android_ffi.JobViewRecord
 import uniffi.afflux_android_ffi.probeFdCapabilities
+
+/**
+ * Process-wide engine singleton: hosts the embedded afflux-service actor
+ * (started lazily on first use). Downloads run in this process while it
+ * lives; hosting the service inside the foreground service (so transfers
+ * survive the activity/process being reclaimed) is the next increment.
+ */
+private object EngineHolder {
+    @Volatile
+    private var engine: AndroidEngine? = null
+
+    @Synchronized
+    fun get(context: Context): AndroidEngine {
+        engine?.let { return it }
+        val db = context.filesDir.resolve("afflux.db")
+        val created = AndroidEngine(db.absolutePath)
+        try {
+            val downloadDir = context.getExternalFilesDir(null)?.resolve("Download")
+                ?: context.filesDir.resolve("downloads")
+            downloadDir.mkdirs()
+            created.startService(downloadDir.absolutePath)
+        } catch (err: Throwable) {
+            created.close()
+            throw err
+        }
+        engine = created
+        return created
+    }
+}
+
+private fun fmtBytes(bytes: ULong): String = when {
+    bytes < 1024UL -> "$bytes B"
+    bytes < 1024UL * 1024UL -> "${"%.1f".format(bytes.toDouble() / 1024.0)} KiB"
+    bytes < 1024UL * 1024UL * 1024UL -> "${"%.1f".format(bytes.toDouble() / (1024.0 * 1024.0))} MiB"
+    else -> "${"%.2f".format(bytes.toDouble() / (1024.0 * 1024.0 * 1024.0))} GiB"
+}
+
+private fun isActiveJob(state: String): Boolean =
+    state in setOf("Downloading", "Probing", "Queued", "RetryScheduled")
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,7 +158,110 @@ class MainActivity : ComponentActivity() {
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text("Afflux Phase 0 Gate Harness", style = MaterialTheme.typography.titleLarge)
+                        Text("Afflux", style = MaterialTheme.typography.titleLarge)
+
+                        // --- Downloads (real product slice) ---
+                        var jobs by remember { mutableStateOf<List<JobViewRecord>>(emptyList()) }
+                        var dlUrl by remember { mutableStateOf("") }
+                        var dlError by remember { mutableStateOf("") }
+                        LaunchedEffect(Unit) {
+                            while (true) {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching { EngineHolder.get(this@MainActivity).listJobs() }
+                                }
+                                result.fold(
+                                    onSuccess = { jobs = it; dlError = "" },
+                                    onFailure = { dlError = it.message ?: "list failed" },
+                                )
+                                delay(1000)
+                            }
+                        }
+                        Text("Downloads", style = MaterialTheme.typography.titleMedium)
+                        if (dlError.isNotEmpty()) {
+                            Text("Download service error: $dlError")
+                        }
+                        if (jobs.isEmpty()) {
+                            Text("No downloads yet. Paste a URL below to get started.")
+                        }
+                        jobs.forEach { job ->
+                            Column {
+                                Text(
+                                    job.destinationPath.substringAfterLast('/').substringAfterLast('\\'),
+                                )
+                                Text(
+                                    buildString {
+                                        append(job.state)
+                                        append(" · ")
+                                        append(fmtBytes(job.bytesCommitted))
+                                        job.totalLen?.let { total ->
+                                            append(" / ")
+                                            append(fmtBytes(total))
+                                            if (total > 0UL) {
+                                                append(" (")
+                                                append(
+                                                    "%.1f".format(
+                                                        job.bytesCommitted.toDouble() * 100.0 / total.toDouble(),
+                                                    ),
+                                                )
+                                                append("%)")
+                                            }
+                                        }
+                                    },
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (isActiveJob(job.state)) {
+                                        OutlinedButton(onClick = {
+                                            Thread {
+                                                runCatching {
+                                                    EngineHolder.get(this@MainActivity).pauseJob(job.id)
+                                                }
+                                            }.start()
+                                        }) { Text("Pause") }
+                                    } else if (job.state != "Complete") {
+                                        OutlinedButton(onClick = {
+                                            Thread {
+                                                runCatching {
+                                                    EngineHolder.get(this@MainActivity).resumeJob(job.id)
+                                                }
+                                            }.start()
+                                        }) { Text("Resume") }
+                                    }
+                                    OutlinedButton(onClick = {
+                                        Thread {
+                                            runCatching {
+                                                EngineHolder.get(this@MainActivity).removeJob(job.id)
+                                            }
+                                        }.start()
+                                    }) { Text("Remove") }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextField(
+                                value = dlUrl,
+                                onValueChange = { dlUrl = it },
+                                label = { Text("URL") },
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(onClick = {
+                                val u = dlUrl.trim()
+                                if (u.isNotEmpty()) {
+                                    dlUrl = ""
+                                    Thread {
+                                        runCatching {
+                                            EngineHolder.get(this@MainActivity).addDownload(u, null)
+                                        }
+                                    }.start()
+                                }
+                            }) { Text("Add") }
+                        }
+                        Text(
+                            "Downloads run while the app process lives; foreground-service hosting is next.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+
+                        HorizontalDivider()
+                        Text("Phase 0 Gate Harness", style = MaterialTheme.typography.titleMedium)
                         Text(status)
                         Button(onClick = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
