@@ -40,7 +40,9 @@ Useful flags: `--segments N`, `--limit-rate 16K|1M|1048576` (per-download),
 Firefox: Mozilla-signed unlisted build via
 [AMO](https://addons.mozilla.org/) self-distribution — install flow is in
 the add-on page; updates are served from
-`releases/latest/download/updates.json`. Chromium: load the unpacked
+<https://rockerrishabh.github.io/afflux/updates.json> (GitHub Pages,
+published from the `gh-pages` branch by the release workflow).
+Chromium: load the unpacked
 `extension/dist/chromium` folder in Developer Mode (`npm run build` in
 `extension/` first).
 

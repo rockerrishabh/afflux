@@ -135,6 +135,29 @@ jobs:
           Path("dist/release-out/updates.json").write_text(json.dumps(updates, indent=2) + "\n")
           print(f"updates.json generated for {version} sha256:{digest}")
           PY
+      - name: Publish updates.json to GitHub Pages (gh-pages branch)
+        env:
+          EXT_VERSION: ${{ needs.validate.outputs.base_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SITE_DIR="$(mktemp -d)/site"
+          if git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$SITE_DIR" 2>/dev/null; then
+            echo "cloned existing gh-pages branch"
+          else
+            mkdir -p "$SITE_DIR"
+            git -C "$SITE_DIR" init -b gh-pages
+            git -C "$SITE_DIR" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          cp dist/release-out/updates.json "$SITE_DIR/updates.json"
+          touch "$SITE_DIR/.nojekyll"
+          git -C "$SITE_DIR" add updates.json .nojekyll
+          if git -C "$SITE_DIR" diff --cached --quiet; then
+            echo "updates.json unchanged on gh-pages; nothing to publish"
+          else
+            git -C "$SITE_DIR" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "extension updates for ext-v${EXT_VERSION}"
+            git -C "$SITE_DIR" push origin gh-pages
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ext-release

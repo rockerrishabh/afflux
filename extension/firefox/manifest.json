@@ -19,7 +19,7 @@
         "required": ["browsingActivity", "websiteContent", "websiteActivity"]
       },
       "strict_min_version": "140.0",
-      "update_url": "https://github.com/rockerrishabh/afflux/releases/latest/download/updates.json"
+      "update_url": "https://rockerrishabh.github.io/afflux/updates.json"
     },
     "gecko_android": {
       "strict_min_version": "142.0"

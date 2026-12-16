@@ -91,3 +91,16 @@ selection (reqwest exposes no direct toggle) remain follow-ups and must
 still land before/around the final tags per decision 2 above. System
 proxy env vars are deliberately not consulted implicitly: a configured
 transport profile is explicit.
+
+## Addendum (2026-12-16): Pages updates hosting landed
+
+Extension `updates.json` is now published to the `gh-pages` branch by
+the release workflow on every `ext-v*` tag and served from
+`https://rockerrishabh.github.io/afflux/updates.json` (Pages source:
+`gh-pages` branch, status built; branch seeded with the live 0.0.3
+manifest). The Firefox `update_url` points there from extension 0.1.0.
+The release-asset carry-forward is retained until 0.1.0 is adopted,
+since 0.0.3 installs still poll `releases/latest/download/updates.json`.
+Dynamic segmentation (split-on-complete) has also landed. Remaining
+pre-final items: keychain credential persistence, IP-family selection,
+and the full kill-suite rerun on final HEAD (decision 7).
