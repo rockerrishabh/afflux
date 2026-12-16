@@ -110,7 +110,7 @@ jobs:
           npm run build
 
   desktop-check:
-    name: Desktop App Check (windows-2025)
+    name: Desktop App Build (windows-2025)
     runs-on: windows-2025
     defaults:
       run:
@@ -137,3 +137,11 @@ jobs:
           npm run build
       - name: Clippy Tauri host (frontend dist must exist for codegen)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Build desktop executable for artifact upload
+        run: npm run tauri -- build --no-bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: afflux-desktop-windows-x64
+          path: src-tauri/target/release/afflux-desktop.exe
+          if-no-files-found: error
+          retention-days: 7
