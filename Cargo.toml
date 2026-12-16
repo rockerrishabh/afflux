@@ -14,6 +14,10 @@ members = [
     "crates/service",
 ]
 
+# The Tauri desktop host is its own workspace (WebKit/WebView2 system deps
+# must not leak into the headless CI workspace builds).
+exclude = ["apps/desktop/src-tauri"]
+
 [profile.release]
 opt-level = "z"
 lto = true

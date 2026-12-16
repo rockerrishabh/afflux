@@ -1,0 +1,183 @@
+//! Afflux desktop host: embeds `afflux-service` in-process (ADR-0001) and
+//! bridges its coalesced event stream to the Svelte window over Tauri events.
+//!
+//! The desktop app is the single owner of the data directory while running
+//! (exclusive `DataDirLock`, same as `affluxd`). If the lock is held — e.g.
+//! a daemon is already running — startup reports the conflict and commands
+//! fail until the owner exits; attaching to a running daemon over IPC is a
+//! later milestone.
+
+use afflux_ipc::{DataDirLock, IpcJobView, data_dir, download_dir};
+use afflux_service::{AddSpec, ServiceEvent, ServiceHandle};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager, State};
+
+struct AppState {
+    // Arc so the startup task can own a clone outside the setup closure.
+    service: Arc<Mutex<Option<ServiceHandle>>>,
+}
+
+impl AppState {
+    fn handle(&self) -> Result<ServiceHandle, String> {
+        self.service
+            .lock()
+            .map_err(|_| "desktop state poisoned".to_owned())?
+            .clone()
+            .ok_or_else(|| {
+                "service not ready (another Afflux process may own the data dir)".to_owned()
+            })
+    }
+}
+
+/// Wire DTO for `ServiceHandle::subscribe()` events. `JobProgress` is lossy
+/// by design; `Resync` tells the UI to re-list after a broadcast lag.
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EventDto {
+    JobUpdated {
+        view: IpcJobView,
+    },
+    JobProgress {
+        id: u64,
+        bytes_committed: u64,
+        total_len: Option<u64>,
+    },
+    JobRemoved {
+        id: u64,
+    },
+    Resync,
+}
+
+impl From<&ServiceEvent> for EventDto {
+    fn from(event: &ServiceEvent) -> Self {
+        match event {
+            ServiceEvent::JobUpdated { view } => Self::JobUpdated { view: view.clone() },
+            ServiceEvent::JobProgress {
+                id,
+                bytes_committed,
+                total_len,
+            } => Self::JobProgress {
+                id: *id,
+                bytes_committed: *bytes_committed,
+                total_len: *total_len,
+            },
+            ServiceEvent::JobRemoved { id } => Self::JobRemoved { id: *id },
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<IpcJobView>, String> {
+    state.handle()?.list().await
+}
+
+/// Queues a download and returns immediately; the waiter in `service.add`
+/// resolves only at completion, so the actual call runs detached and the UI
+/// learns about the job through the event stream (+ a timed re-list).
+#[tauri::command]
+async fn add_download(
+    state: State<'_, AppState>,
+    url: String,
+    name: Option<String>,
+    segments: Option<u32>,
+) -> Result<(), String> {
+    let handle = state.handle()?;
+    let spec = AddSpec {
+        url,
+        dir: None,
+        name,
+        segments: segments.unwrap_or(afflux_service::DEFAULT_SEGMENTS),
+        rate_limit_bps: None,
+        expected_hash: None,
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = handle.add(spec).await {
+            eprintln!("afflux-desktop: add failed: {e}");
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn pause_download(state: State<'_, AppState>, id: u64) -> Result<IpcJobView, String> {
+    state.handle()?.pause(id).await
+}
+
+/// Fire-and-forget like `add_download`: the service resume call resolves at
+/// completion; state changes reach the UI via events.
+#[tauri::command]
+async fn resume_download(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    let handle = state.handle()?;
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = handle.resume(id, None, None, None).await {
+            eprintln!("afflux-desktop: resume {id} failed: {e}");
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_download(state: State<'_, AppState>, id: u64) -> Result<IpcJobView, String> {
+    state.handle()?.remove(id).await
+}
+
+async fn start_service() -> Result<ServiceHandle, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create data dir {}: {e}", dir.display()))?;
+    let lock = DataDirLock::try_acquire(&dir).map_err(|e| e.to_string())?;
+    ServiceHandle::start(dir, download_dir(), lock)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState {
+            service: Arc::new(Mutex::new(None)),
+        })
+        .setup(|app| {
+            let slot = app.state::<AppState>().service.clone();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match start_service().await {
+                    Ok(service) => {
+                        let mut rx = service.subscribe();
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(service.clone());
+                        }
+                        // Bridge the service event stream into the window.
+                        // A lagged receiver resyncs from `list_downloads`.
+                        loop {
+                            match rx.recv().await {
+                                Ok(event) => {
+                                    let _ =
+                                        app_handle.emit("service-event", EventDto::from(&event));
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    let _ = app_handle.emit("service-event", EventDto::Resync);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("afflux-desktop: service failed to start: {e}");
+                        let _ =
+                            app_handle.emit("service-error", serde_json::json!({ "message": e }));
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_downloads,
+            add_download,
+            pause_download,
+            resume_download,
+            remove_download
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Afflux desktop");
+}

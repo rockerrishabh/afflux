@@ -1,0 +1,5 @@
+/* Global reset only; component styles live in App.svelte. */
+body {
+  margin: 0;
+  background: #1b1e24;
+}
