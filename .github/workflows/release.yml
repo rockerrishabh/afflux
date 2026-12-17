@@ -247,7 +247,7 @@ jobs:
                   z.write(p, p.name)
           print(f"created {out}")
           PY
-            tar -tf "dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip" > dist/release-out/listing.txt
+            python3 -c "import zipfile; print(chr(10).join(zipfile.ZipFile('dist/release-out/afflux-${BIN_VERSION}-windows-x86_64.zip').namelist()))" > dist/release-out/listing.txt
             cat dist/release-out/listing.txt
             grep -qx "afflux.exe" dist/release-out/listing.txt
             grep -qx "affluxd.exe" dist/release-out/listing.txt

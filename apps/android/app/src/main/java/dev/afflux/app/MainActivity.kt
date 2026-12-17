@@ -182,24 +182,27 @@ class MainActivity : ComponentActivity() {
                                     if (isActiveJob(job.state)) {
                                         OutlinedButton(onClick = {
                                             Thread {
-                                                runCatching {
+                                                try {
                                                     EngineHolder.get(this@MainActivity).pauseJob(job.id)
+                                                } catch (_: Throwable) {
                                                 }
                                             }.start()
                                         }) { Text("Pause") }
                                     } else if (job.state != "Complete") {
                                         OutlinedButton(onClick = {
                                             Thread {
-                                                runCatching {
+                                                try {
                                                     EngineHolder.get(this@MainActivity).resumeJob(job.id)
+                                                } catch (_: Throwable) {
                                                 }
                                             }.start()
                                         }) { Text("Resume") }
                                     }
                                     OutlinedButton(onClick = {
                                         Thread {
-                                            runCatching {
+                                            try {
                                                 EngineHolder.get(this@MainActivity).removeJob(job.id)
+                                            } catch (_: Throwable) {
                                             }
                                         }.start()
                                     }) { Text("Remove") }
@@ -218,13 +221,14 @@ class MainActivity : ComponentActivity() {
                                 if (u.isNotEmpty()) {
                                     dlUrl = ""
                                     Thread {
-                                        runCatching {
+                                        try {
                                             EngineHolder.get(this@MainActivity).addDownload(u, null)
+                                        } catch (_: Throwable) {
                                         }
                                     }.start()
                                     // Keep the process foreground while the
                                     // download is active (dataSync FGS).
-                                    runCatching {
+                                    try {
                                         ContextCompat.startForegroundService(
                                             this@MainActivity,
                                             Intent(
@@ -232,6 +236,7 @@ class MainActivity : ComponentActivity() {
                                                 AffluxForegroundService::class.java,
                                             ).setAction(AffluxForegroundService.ACTION_START_DOWNLOADS),
                                         )
+                                    } catch (_: Throwable) {
                                     }
                                 }
                             }) { Text("Add") }
