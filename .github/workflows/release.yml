@@ -58,7 +58,7 @@ jobs:
           from pathlib import Path
           tag = sys.argv[1]
           kind = "ext" if tag.startswith("ext-v") else "app" if tag.startswith("v") else None
-          stripped = tag[6:] if kind == "ext" else tag[1:] if kind == "app" else ""
+          stripped = tag[5:] if kind == "ext" else tag[1:] if kind == "app" else ""
           m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-rc\.(\d+))?", stripped)
           if kind is None or not m:
               print(f"::error::Tag {tag} is not ext-vX.Y.Z[-rc.N] or vX.Y.Z[-rc.N]")
