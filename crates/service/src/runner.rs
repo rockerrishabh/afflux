@@ -275,6 +275,19 @@ fn keychain_attempt(
     }
 }
 
+/// Returns the key-file key when it exists and matches the recorded id.
+#[cfg(not(target_os = "android"))]
+fn load_file_key_matching(
+    recorded: Option<&str>,
+    data_dir: &Path,
+) -> Option<([u8; 32], afflux_store::KeyId)> {
+    let recorded = recorded?;
+    let bytes = std::fs::read(data_dir.join("master.key")).ok()?;
+    let key: [u8; 32] = bytes.try_into().ok()?;
+    let key_id = afflux_store::derive_key_id(&key);
+    (afflux_store::key_id_hex(key_id) == recorded).then_some((key, key_id))
+}
+
 /// Loads or initializes the 256-bit credential master key (ADR-0008):
 /// OS keychain on desktop (`load_or_init_desktop_key`), falling back to a
 /// `0600` key file in the data dir when no keychain is available AND no
@@ -305,7 +318,16 @@ pub fn load_or_init_master_key(
             Ok(None) => {
                 // No usable keychain (headless): fall through to key file.
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Keychain failed with a recorded id: rescue via the key
+                // file when it is the recorded key (headless hosts that
+                // originally fell back to the file have no keychain at
+                // all — e.g. Linux without a default secret store).
+                if let Some(pair) = load_file_key_matching(recorded.as_deref(), data_dir) {
+                    return Ok(pair);
+                }
+                return Err(e);
+            }
         }
     }
     #[cfg(target_os = "android")]
@@ -461,4 +483,26 @@ pub(crate) fn create_sealed_placeholder(
     store
         .put_download_headers(key, key_id, download_id, &origin_of_url(url), headers)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_file_key_rescues_when_keychain_disagrees() {
+        // Simulates a headless host whose keychain cannot reproduce the
+        // recorded (file) key: load must fall back to the matching file
+        // key instead of failing closed permanently.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+        let file_key = [42u8; 32];
+        std::fs::write(dir.path().join("master.key"), file_key).unwrap();
+        let hex = afflux_store::key_id_hex(afflux_store::derive_key_id(&file_key));
+        store.set_setting("master_key_id", &hex).unwrap();
+
+        let (key, key_id) = load_or_init_master_key(&mut store, dir.path()).unwrap();
+        assert_eq!(key, file_key);
+        assert_eq!(afflux_store::key_id_hex(key_id), hex);
+    }
 }
