@@ -50,6 +50,8 @@ pub struct RetryPolicy {
     /// NOT consulted — reqwest builders here never enable them implicitly
     /// beyond urllib-style env handling in `Proxy::all` callers).
     pub proxy_url: Option<String>,
+    /// Preferred IP family for all clients built by this service.
+    pub ip_family: afflux_core::IpFamily,
     /// Extra request headers sent on probe + segment requests (e.g.
     /// Authorization for authenticated downloads). Values are secrets:
     /// kept only in memory in this slice (encrypted persistence via OS
@@ -68,6 +70,7 @@ impl Default for RetryPolicy {
             connection_rate_bps: None,
             force_http2: false,
             proxy_url: None,
+            ip_family: afflux_core::IpFamily::Any,
             request_headers: Vec::new(),
         }
     }
@@ -393,8 +396,11 @@ impl Actor {
             .store
             .allocate_download_id()
             .map_err(|e| e.to_string())?;
-        let client = build_http1_client_with(self.retry_policy.proxy_url.as_deref())
-            .map_err(|e| e.to_string())?;
+        let client = build_http1_client_with(
+            self.retry_policy.proxy_url.as_deref(),
+            self.retry_policy.ip_family,
+        )
+        .map_err(|e| e.to_string())?;
         let probe_headers: &[(String, String)] = if req.request_headers.is_empty() {
             &self.retry_policy.request_headers
         } else {
@@ -405,6 +411,7 @@ impl Actor {
             &req.url,
             probe_headers,
             self.retry_policy.proxy_url.as_deref(),
+            self.retry_policy.ip_family,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -468,83 +475,6 @@ impl Actor {
             expected_hash: req.expected_hash.clone(),
             waiters: vec![],
         })
-    }
-
-    /// Creates a durable placeholder job for a browser capture and queues its
-    /// download. Replies only after the job row is persisted, so a browser may
-    /// safely cancel its own download once acknowledged.
-    fn handle_capture(&mut self, url: String, filename: Option<String>, reply: Reply<IpcJobView>) {
-        let result = (|| -> Result<DownloadId, String> {
-            let download_id = self
-                .store
-                .allocate_download_id()
-                .map_err(|e| e.to_string())?;
-            let raw_name = filename
-                .clone()
-                .filter(|f| !f.trim().is_empty())
-                .or_else(|| {
-                    url.split(['?', '#'])
-                        .next()
-                        .and_then(|u| u.rsplit('/').next())
-                        .map(str::to_owned)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| format!("afflux-{}.bin", download_id.0));
-            let filename = sanitize_filename(&raw_name)
-                .unwrap_or_else(|_| format!("afflux-{}.bin", download_id.0));
-            let destination_path =
-                resolve_unique_destination(&self.default_download_dir, &filename)
-                    .map_err(|e| e.to_string())?;
-            let staging_path = self
-                .data_dir
-                .join("staging")
-                .join(format!("{}.part", download_id.0));
-            if let Some(parent) = staging_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let identity = afflux_domain::RepresentationIdentity {
-                etag: None,
-                last_modified: None,
-                total_len: None,
-            };
-            let segments = [afflux_domain::SegmentLease {
-                download_id,
-                segment_id: afflux_domain::SegmentId(0),
-                generation: Generation(1),
-                start: 0,
-                end_exclusive: afflux_core::UNBOUNDED_END,
-                committed_cursor: 0,
-            }];
-            self.store
-                .create_http_job(&afflux_store::NewHttpJob {
-                    download_id,
-                    generation: Generation(1),
-                    url: &url,
-                    identity: &identity,
-                    expected_hash: None,
-                    staging_path: &staging_path.to_string_lossy(),
-                    destination_path: &destination_path.to_string_lossy(),
-                    segments: &segments,
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(download_id)
-        })();
-        match result {
-            Ok(download_id) => {
-                self.pending.push_back(PendingWork::Resume {
-                    id: download_id.0,
-                    rate_limit_bps: None,
-                    expected_hash: None,
-                    waiters: vec![],
-                });
-                self.try_start_pending();
-                self.emit_updated(download_id.0);
-                let _ = reply.send(self.view(download_id.0));
-            }
-            Err(e) => {
-                let _ = reply.send(Err(e));
-            }
-        }
     }
 
     fn handle_finished(&mut self, id: u64, outcome: Result<DownloadOutcome, String>) {

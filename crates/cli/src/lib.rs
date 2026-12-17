@@ -118,6 +118,11 @@ fn apply_env_transport(opts: &mut DownloadOptions) {
     {
         opts.proxy_url = Some(proxy.trim().to_owned());
     }
+    if opts.ip_family == afflux_core::IpFamily::Any
+        && let Ok(raw) = std::env::var("AFFLUX_IP_FAMILY")
+    {
+        opts.ip_family = afflux_core::IpFamily::parse(&raw);
+    }
     if opts.request_headers.is_empty()
         && let Ok(raw) = std::env::var("AFFLUX_REQUEST_HEADERS")
         && !raw.trim().is_empty()
@@ -165,12 +170,13 @@ pub async fn add_download(
         opts.request_headers = req.headers.clone();
     }
     apply_env_transport(opts);
-    let client = build_http1_client_with(opts.proxy_url.as_deref())?;
+    let client = build_http1_client_with(opts.proxy_url.as_deref(), opts.ip_family)?;
     let probed = probe_with(
         &client,
         &req.url,
         &opts.request_headers,
         opts.proxy_url.as_deref(),
+        opts.ip_family,
     )
     .await?;
     let raw_name = req
@@ -285,7 +291,7 @@ pub async fn resume_download(
             .load_download_headers(&key, key_id, download_id)?
             .unwrap_or_default();
     }
-    let client = build_http1_client_with(opts.proxy_url.as_deref())?;
+    let client = build_http1_client_with(opts.proxy_url.as_deref(), opts.ip_family)?;
     let outcome = resume_segmented(&client, store, download_id, opts).await?;
     if matches!(outcome, DownloadOutcome::Completed(_)) {
         let _ = store.delete_download_headers(download_id);

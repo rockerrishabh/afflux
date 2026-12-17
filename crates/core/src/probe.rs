@@ -3,14 +3,54 @@ use afflux_domain::http::RepresentationIdentity;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use std::time::Duration;
 
+/// Preferred IP family for outbound connections. `V4`/`V6` pin the
+/// local bind address (0.0.0.0 / ::), which makes the connector prefer
+/// (and fall back within) that family; `Any` uses OS defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpFamily {
+    #[default]
+    Any,
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    /// Parses `ipv4` / `ipv6` / `any` (case-insensitive); anything else
+    /// (including empty) maps to `Any`.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ipv4" | "4" => Self::V4,
+            "ipv6" | "6" => Self::V6,
+            _ => Self::Any,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+}
+
 fn apply_proxy(
     builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
+    ip_family: IpFamily,
 ) -> Result<reqwest::ClientBuilder, reqwest::Error> {
-    match proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(proxy) => Ok(builder.proxy(reqwest::Proxy::all(proxy)?)),
-        None => Ok(builder),
-    }
+    let builder = match proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy)?),
+        None => builder,
+    };
+    let local_address = match ip_family {
+        IpFamily::Any => None,
+        IpFamily::V4 => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        IpFamily::V6 => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
+    };
+    Ok(builder.local_address(local_address))
 }
 
 /// ALPN-negotiated HTTP/2 client (falls back to HTTP/1.1 per-connection when
@@ -18,10 +58,13 @@ fn apply_proxy(
 /// HTTP/1.1 (505) or when `DownloadOptions::force_http2` is set — segmented
 /// transfers stay HTTP/1.1-first by default.
 pub fn build_http2_client() -> Result<reqwest::Client, reqwest::Error> {
-    build_http2_client_with(None)
+    build_http2_client_with(None, IpFamily::Any)
 }
 
-pub fn build_http2_client_with(proxy_url: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
+pub fn build_http2_client_with(
+    proxy_url: Option<&str>,
+    ip_family: IpFamily,
+) -> Result<reqwest::Client, reqwest::Error> {
     apply_proxy(
         reqwest::Client::builder()
             .no_gzip()
@@ -29,15 +72,19 @@ pub fn build_http2_client_with(proxy_url: Option<&str>) -> Result<reqwest::Clien
             .no_deflate()
             .connect_timeout(Duration::from_secs(30)),
         proxy_url,
+        ip_family,
     )?
     .build()
 }
 
 pub fn build_http1_client() -> Result<reqwest::Client, reqwest::Error> {
-    build_http1_client_with(None)
+    build_http1_client_with(None, IpFamily::Any)
 }
 
-pub fn build_http1_client_with(proxy_url: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
+pub fn build_http1_client_with(
+    proxy_url: Option<&str>,
+    ip_family: IpFamily,
+) -> Result<reqwest::Client, reqwest::Error> {
     apply_proxy(
         reqwest::Client::builder()
             .http1_only()
@@ -46,6 +93,7 @@ pub fn build_http1_client_with(proxy_url: Option<&str>) -> Result<reqwest::Clien
             .no_deflate()
             .connect_timeout(Duration::from_secs(30)),
         proxy_url,
+        ip_family,
     )?
     .build()
 }
@@ -254,7 +302,7 @@ async fn head_probe(
 }
 
 pub async fn probe(client: &reqwest::Client, url: &str) -> Result<ProbeResult, EngineError> {
-    probe_with(client, url, &[], None).await
+    probe_with(client, url, &[], None, IpFamily::Any).await
 }
 
 /// Like [`probe`], but sends caller request headers (e.g. Authorization)
@@ -267,13 +315,14 @@ pub async fn probe_with(
     url: &str,
     headers: &[(String, String)],
     proxy_url: Option<&str>,
+    ip_family: IpFamily,
 ) -> Result<ProbeResult, EngineError> {
     let resp = head_probe(client, url, headers).await?;
     let status = resp.status().as_u16();
     if status == 505 {
         // Explicit HTTP/1.1 rejection: retry once over ALPN-negotiated HTTP/2.
         drop(resp);
-        let h2 = build_http2_client_with(proxy_url)?;
+        let h2 = build_http2_client_with(proxy_url, ip_family)?;
         let resp2 = head_probe(&h2, url, headers).await?;
         let status2 = resp2.status().as_u16();
         if status2 == 505 {
@@ -306,10 +355,11 @@ pub(crate) fn effective_client<'a>(
     probed: &ProbeResult,
     force_http2: bool,
     proxy_url: Option<&str>,
+    ip_family: IpFamily,
 ) -> Result<&'a reqwest::Client, EngineError> {
     if force_http2 || probed.requires_http2 {
         if storage.is_none() {
-            *storage = Some(build_http2_client_with(proxy_url)?);
+            *storage = Some(build_http2_client_with(proxy_url, ip_family)?);
         }
         Ok(storage.as_ref().expect("h2 client just built"))
     } else {

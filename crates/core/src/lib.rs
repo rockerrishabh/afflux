@@ -9,7 +9,7 @@ pub mod storage;
 pub use rate_limit::TokenBucket;
 
 pub use http::{
-    CursorCommit, CursorSink, DownloadOptions, DownloadOutcome, EngineError, ProbeResult,
+    CursorCommit, CursorSink, DownloadOptions, DownloadOutcome, EngineError, IpFamily, ProbeResult,
     ProgressCallback, SegmentedDownloadRequest, UNBOUNDED_END, build_http1_client,
     build_http1_client_with, build_http2_client, build_http2_client_with, download_segmented,
     download_static_segmented, finalize_intent, parse_header_pairs_json, probe,

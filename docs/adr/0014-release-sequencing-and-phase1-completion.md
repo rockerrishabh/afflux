@@ -101,6 +101,8 @@ the release workflow on every `ext-v*` tag and served from
 manifest). The Firefox `update_url` points there from extension 0.1.0.
 The release-asset carry-forward is retained until 0.1.0 is adopted,
 since 0.0.3 installs still poll `releases/latest/download/updates.json`.
-Dynamic segmentation (split-on-complete) has also landed. Remaining
-pre-final items: keychain credential persistence, IP-family selection,
-and the full kill-suite rerun on final HEAD (decision 7).
+Dynamic segmentation (split-on-complete) has also landed, as have
+keychain/file credential persistence for per-download headers and
+IP-family selection (`AFFLUX_IP_FAMILY=any|ipv4|ipv6`, implemented via
+local-bind pinning). Remaining pre-final item: the full kill-suite
+rerun on final HEAD (decision 7).

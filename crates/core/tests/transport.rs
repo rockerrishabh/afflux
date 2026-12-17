@@ -1,7 +1,7 @@
 //! Transport-profile tests: request headers and proxy routing.
 
 use afflux_core::{
-    DownloadOptions, EngineError, SegmentedDownloadRequest, build_http1_client_with,
+    DownloadOptions, EngineError, IpFamily, SegmentedDownloadRequest, build_http1_client_with,
     download_segmented, parse_header_pairs_json,
 };
 use afflux_domain::{DownloadId, Generation};
@@ -27,7 +27,7 @@ async fn headers_required_endpoint_needs_authorization_header() {
     {
         let dir = tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
-        let client = build_http1_client_with(None).unwrap();
+        let client = build_http1_client_with(None, IpFamily::Any).unwrap();
         let err = download_segmented(
             &client,
             &mut store,
@@ -55,7 +55,7 @@ async fn headers_required_endpoint_needs_authorization_header() {
         let dir = tempdir().unwrap();
         let dest = dir.path().join("file.bin");
         let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
-        let client = build_http1_client_with(None).unwrap();
+        let client = build_http1_client_with(None, IpFamily::Any).unwrap();
         let opts = DownloadOptions {
             segments_count: 4,
             request_headers: vec![("Authorization".to_owned(), "Bearer afflux-test".to_owned())],
@@ -97,7 +97,7 @@ async fn proxy_client_routes_through_configured_proxy() {
     let dir = tempdir().unwrap();
     let dest = dir.path().join("file.bin");
     let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
-    let client = build_http1_client_with(Some(&proxy_url)).unwrap();
+    let client = build_http1_client_with(Some(&proxy_url), IpFamily::Any).unwrap();
     let opts = DownloadOptions {
         segments_count: 2,
         proxy_url: Some(proxy_url),
@@ -120,6 +120,55 @@ async fn proxy_client_routes_through_configured_proxy() {
     .await
     .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn ipv4_pinned_client_downloads_from_ipv4_server() {
+    let payload = deterministic_bytes(64 * 1024, 55);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("file.bin");
+    let mut store = Store::open(&dir.path().join("afflux.db")).unwrap();
+    // Testserver binds 127.0.0.1; a V4-pinned client (local bind
+    // 0.0.0.0) must still reach it and complete the transfer.
+    let client = build_http1_client_with(None, IpFamily::V4).unwrap();
+    let opts = DownloadOptions {
+        segments_count: 2,
+        ip_family: IpFamily::V4,
+        ..DownloadOptions::default()
+    };
+    let url = format!("{}/file.bin", server.base_url());
+    download_segmented(
+        &client,
+        &mut store,
+        &SegmentedDownloadRequest {
+            download_id: DownloadId(1),
+            generation: Generation(1),
+            url: &url,
+            staging_path: &dir.path().join("file.part"),
+            destination_path: &dest,
+            segments_count: 2,
+            per_origin_limit: 4,
+        },
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[test]
+fn ip_family_parse_rules() {
+    assert_eq!(IpFamily::parse("ipv4"), IpFamily::V4);
+    assert_eq!(IpFamily::parse(" IPv6 "), IpFamily::V6);
+    assert_eq!(IpFamily::parse("4"), IpFamily::V4);
+    assert_eq!(IpFamily::parse("6"), IpFamily::V6);
+    assert_eq!(IpFamily::parse("any"), IpFamily::Any);
+    assert_eq!(IpFamily::parse(""), IpFamily::Any);
+    assert_eq!(IpFamily::parse("bogus"), IpFamily::Any);
+    assert_eq!(IpFamily::default(), IpFamily::Any);
 }
 
 #[test]

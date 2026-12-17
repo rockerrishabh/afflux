@@ -1,7 +1,7 @@
 pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
 use crate::probe::effective_client;
 pub use crate::probe::{
-    ProbeResult, build_http1_client, build_http1_client_with, build_http2_client,
+    IpFamily, ProbeResult, build_http1_client, build_http1_client_with, build_http2_client,
     build_http2_client_with, parse_header_pairs_json, probe, probe_with,
 };
 use crate::rate_limit::TokenBucket;
@@ -89,6 +89,10 @@ pub struct DownloadOptions {
     /// HTTP/1.1 remains the default; servers explicitly rejecting it (505)
     /// automatically switch via `ProbeResult::requires_http2`.
     pub force_http2: bool,
+    /// Preferred IP family for internally-built clients (HTTP/2
+    /// fallback); callers building the primary client should pass the
+    /// same family via `build_http*_client_with`.
+    pub ip_family: crate::probe::IpFamily,
     /// Proxy URL for internally-built clients (HTTP/2 fallback). The
     /// primary client is caller-built; callers should build it with the
     /// same proxy via `build_http*_client_with`. Supports credentials in
@@ -120,6 +124,7 @@ impl Default for DownloadOptions {
             connection_rate_bps: None,
             expected_hash: None,
             force_http2: false,
+            ip_family: crate::probe::IpFamily::Any,
             proxy_url: None,
             request_headers: Vec::new(),
             cursor_sink: None,
@@ -257,6 +262,7 @@ pub async fn download_segmented(
         req.url,
         &opts.request_headers,
         opts.proxy_url.as_deref(),
+        opts.ip_family,
     )
     .await?;
     let leases = leases_for(
@@ -288,6 +294,7 @@ pub async fn download_segmented(
         &probed,
         opts.force_http2,
         opts.proxy_url.as_deref(),
+        opts.ip_family,
     )?;
     run_segments(
         client,
@@ -364,6 +371,7 @@ pub async fn resume_segmented(
         &stored.url,
         &opts.request_headers,
         opts.proxy_url.as_deref(),
+        opts.ip_family,
     )
     .await?;
     let total_changed = stored.identity.total_len != probed.identity.total_len;
@@ -419,6 +427,7 @@ pub async fn resume_segmented(
         &probed,
         effective_opts.force_http2,
         effective_opts.proxy_url.as_deref(),
+        effective_opts.ip_family,
     )?;
     run_segments(
         client,
@@ -455,6 +464,7 @@ async fn run_segments(
                 &spec.url,
                 &opts.request_headers,
                 opts.proxy_url.as_deref(),
+                opts.ip_family,
             )
             .await
             else {
@@ -487,6 +497,7 @@ async fn run_segments(
                 &probed,
                 opts.force_http2,
                 opts.proxy_url.as_deref(),
+                opts.ip_family,
             )?;
             run_segments_inner(
                 client,

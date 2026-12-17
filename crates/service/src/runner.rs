@@ -2,11 +2,12 @@
 //! retry policy, checkpointing cursor commits through the actor sink.
 
 use crate::channels::ProgressSink;
-use crate::{DEFAULT_SEGMENTS, ReconcileReport, RetryPolicy, ServiceError};
+use crate::{DEFAULT_SEGMENTS, PendingWork, ReconcileReport, Reply, RetryPolicy, ServiceError};
 use afflux_core::{
     CursorSink, DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest,
     TokenBucket, build_http1_client_with, download_segmented, resume_segmented,
 };
+use afflux_core::{resolve_unique_destination, sanitize_filename};
 use afflux_domain::{
     DownloadId, Generation, JobState, RepresentationIdentity, SegmentId, SegmentLease,
 };
@@ -107,7 +108,8 @@ pub(crate) async fn run_with_retries(params: RunParams) -> Result<DownloadOutcom
     } else {
         policy.request_headers.clone()
     };
-    let client = build_http1_client_with(policy.proxy_url.as_deref()).map_err(|e| e.to_string())?;
+    let client = build_http1_client_with(policy.proxy_url.as_deref(), policy.ip_family)
+        .map_err(|e| e.to_string())?;
     let max_attempts = policy.max_attempts.max(1);
     let mut attempt: u32 = 0;
     loop {
@@ -139,6 +141,7 @@ pub(crate) async fn run_with_retries(params: RunParams) -> Result<DownloadOutcom
             connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
             force_http2: policy.force_http2,
             proxy_url: policy.proxy_url.clone(),
+            ip_family: policy.ip_family,
             request_headers: effective_headers.clone(),
             cursor_sink: cursor_sink.clone(),
             progress_tx: progress_tx.clone(),
@@ -230,6 +233,9 @@ impl RetryPolicy {
                 Ok("1") | Ok("true")
             ),
             proxy_url,
+            ip_family: std::env::var("AFFLUX_IP_FAMILY")
+                .map(|v| afflux_core::IpFamily::parse(&v))
+                .unwrap_or_default(),
             request_headers,
             ..Self::default()
         }
@@ -504,5 +510,89 @@ mod tests {
         let (key, key_id) = load_or_init_master_key(&mut store, dir.path()).unwrap();
         assert_eq!(key, file_key);
         assert_eq!(afflux_store::key_id_hex(key_id), hex);
+    }
+}
+
+impl crate::Actor {
+    /// Creates a durable placeholder job for a browser capture and queues its
+    /// download. Replies only after the job row is persisted, so a browser may
+    /// safely cancel its own download once acknowledged.
+    pub(crate) fn handle_capture(
+        &mut self,
+        url: String,
+        filename: Option<String>,
+        reply: Reply<IpcJobView>,
+    ) {
+        let result = (|| -> Result<DownloadId, String> {
+            let download_id = self
+                .store
+                .allocate_download_id()
+                .map_err(|e| e.to_string())?;
+            let raw_name = filename
+                .clone()
+                .filter(|f| !f.trim().is_empty())
+                .or_else(|| {
+                    url.split(['?', '#'])
+                        .next()
+                        .and_then(|u| u.rsplit('/').next())
+                        .map(str::to_owned)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| format!("afflux-{}.bin", download_id.0));
+            let filename = sanitize_filename(&raw_name)
+                .unwrap_or_else(|_| format!("afflux-{}.bin", download_id.0));
+            let destination_path =
+                resolve_unique_destination(&self.default_download_dir, &filename)
+                    .map_err(|e| e.to_string())?;
+            let staging_path = self
+                .data_dir
+                .join("staging")
+                .join(format!("{}.part", download_id.0));
+            if let Some(parent) = staging_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let identity = afflux_domain::RepresentationIdentity {
+                etag: None,
+                last_modified: None,
+                total_len: None,
+            };
+            let segments = [afflux_domain::SegmentLease {
+                download_id,
+                segment_id: afflux_domain::SegmentId(0),
+                generation: Generation(1),
+                start: 0,
+                end_exclusive: afflux_core::UNBOUNDED_END,
+                committed_cursor: 0,
+            }];
+            self.store
+                .create_http_job(&afflux_store::NewHttpJob {
+                    download_id,
+                    generation: Generation(1),
+                    url: &url,
+                    identity: &identity,
+                    expected_hash: None,
+                    staging_path: &staging_path.to_string_lossy(),
+                    destination_path: &destination_path.to_string_lossy(),
+                    segments: &segments,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(download_id)
+        })();
+        match result {
+            Ok(download_id) => {
+                self.pending.push_back(PendingWork::Resume {
+                    id: download_id.0,
+                    rate_limit_bps: None,
+                    expected_hash: None,
+                    waiters: vec![],
+                });
+                self.try_start_pending();
+                self.emit_updated(download_id.0);
+                let _ = reply.send(self.view(download_id.0));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
     }
 }
