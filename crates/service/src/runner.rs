@@ -236,6 +236,45 @@ impl RetryPolicy {
     }
 }
 
+/// Detached, time-bounded OS-keychain attempt on its own Store connection.
+/// Headless keyrings can block indefinitely (no secret service, keychain
+/// prompt) or panic — neither may stall daemon startup or jobs. When a
+/// key id is already recorded (`recorded_exists`), any failure is fatal
+/// (fail-closed); otherwise the caller falls back to the key file.
+#[cfg(not(target_os = "android"))]
+fn keychain_attempt(
+    data_dir: &Path,
+    recorded_exists: bool,
+) -> Result<Option<([u8; 32], afflux_store::KeyId)>, String> {
+    let db_path = data_dir.join("afflux.db");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result: Result<([u8; 32], afflux_store::KeyId), String> = (|| {
+            let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
+            afflux_store::load_or_init_desktop_key(&mut store, "dev.afflux.app", "master-key-v1")
+                .map_err(|e| e.to_string())
+        })();
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(pair)) => Ok(Some(pair)),
+        Ok(Err(e)) => {
+            if recorded_exists {
+                Err(e)
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => {
+            if recorded_exists {
+                Err("keychain timed out (fail-closed)".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Loads or initializes the 256-bit credential master key (ADR-0008):
 /// OS keychain on desktop (`load_or_init_desktop_key`), falling back to a
 /// `0600` key file in the data dir when no keychain is available AND no
@@ -251,18 +290,28 @@ pub fn load_or_init_master_key(
         let recorded = store
             .get_setting("master_key_id")
             .map_err(|e| e.to_string())?;
-        match afflux_store::load_or_init_desktop_key(store, "dev.afflux.app", "master-key-v1") {
-            Ok(pair) => return Ok(pair),
-            Err(afflux_store::MasterKeyError::Keyring(_)) if recorded.is_none() => {
-                // No keychain service (headless): fall through to key file.
+        match keychain_attempt(data_dir, recorded.is_some()) {
+            Ok(Some(pair)) => {
+                let hex = afflux_store::key_id_hex(pair.1);
+                if recorded.is_none() {
+                    // The attempt already recorded it via its own
+                    // connection; set again idempotently on ours.
+                    store
+                        .set_setting("master_key_id", &hex)
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(pair);
             }
-            Err(e) => return Err(e.to_string()),
+            Ok(None) => {
+                // No usable keychain (headless): fall through to key file.
+            }
+            Err(e) => return Err(e),
         }
     }
     #[cfg(target_os = "android")]
     {
         let _ = (store, data_dir);
-        return Err("OS keychain unavailable on Android in this build".to_owned());
+        Err("OS keychain unavailable on Android in this build".to_owned())
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -307,6 +356,24 @@ pub fn load_or_init_master_key(
             .set_setting("master_key_id", &key_id_hex)
             .map_err(|e| e.to_string())?;
         Ok((key, key_id))
+    }
+}
+
+impl crate::Actor {
+    /// Lazily loads (once) and caches the credential vault master key.
+    pub(crate) fn master_key(&mut self) -> Option<([u8; 32], afflux_store::KeyId)> {
+        if self.vault.is_none() {
+            self.vault = Some(
+                match load_or_init_master_key(&mut self.store, &self.data_dir) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        eprintln!("warning: credential vault unavailable: {e}");
+                        None
+                    }
+                },
+            );
+        }
+        self.vault.flatten()
     }
 }
 

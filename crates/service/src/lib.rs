@@ -217,7 +217,8 @@ struct Actor {
     remove_on_finish: HashSet<u64>,
     events_tx: broadcast::Sender<ServiceEvent>,
     last_progress_emit: HashMap<u64, std::time::Instant>,
-    master_key: Option<([u8; 32], afflux_store::KeyId)>,
+    /// Lazily-loaded vault key (keychain access must never stall startup).
+    vault: Option<Option<([u8; 32], afflux_store::KeyId)>>,
 }
 
 impl Actor {
@@ -263,7 +264,9 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy.clone();
-        let master_key = self.master_key;
+        // Fresh jobs never carry a sealed record (header adds queue as
+        // Resume after sealing), so no vault key is needed here.
+        let master_key = None;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -305,7 +308,17 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy.clone();
-        let master_key = self.master_key;
+        // Load the vault key only when this job actually has a sealed
+        // header record (keeps keychain access off the common path).
+        let master_key = if self
+            .store
+            .has_download_headers(DownloadId(id))
+            .unwrap_or(false)
+        {
+            self.master_key()
+        } else {
+            None
+        };
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -420,7 +433,7 @@ impl Actor {
             // capture-style placeholder row first (FK), seal the headers,
             // then queue as Resume — resume repartitions placeholder rows
             // from a fresh probe and loads the sealed headers.
-            let Some((key, key_id)) = self.master_key else {
+            let Some((key, key_id)) = self.master_key() else {
                 return Err(
                     "per-download headers require a credential vault master key \
                      (unavailable on this host; fail-closed)"
@@ -860,16 +873,9 @@ impl ServiceHandle {
         let db_path = data_dir.join("afflux.db");
         let mut store = Store::open(&db_path)?;
         reconcile(&mut store)?;
-        // Credential vault: best-effort at startup. Failure only disables
-        // sealed-header persistence for this process (jobs that carry a
-        // sealed record fail closed in the runner with a clear error).
-        let master_key = match load_or_init_master_key(&mut store, &data_dir) {
-            Ok(pair) => Some(pair),
-            Err(e) => {
-                eprintln!("warning: credential vault unavailable: {e}");
-                None
-            }
-        };
+        // Credential vault loads lazily on first sealed-header use (see
+        // Actor::master_key) — keychain access at startup can block on
+        // headless hosts and must never stall the daemon.
         let (tx, rx) = mpsc::channel::<Command>(64);
         let (shutdown_tx, shutdown_watch) = watch::channel(false);
         let global_limiter = retry_policy
@@ -891,7 +897,7 @@ impl ServiceHandle {
             remove_on_finish: HashSet::new(),
             events_tx: events_tx.clone(),
             last_progress_emit: HashMap::new(),
-            master_key,
+            vault: None,
         };
         // Keep the lock alive for exactly the actor's lifetime.
         tokio::spawn(async move {
