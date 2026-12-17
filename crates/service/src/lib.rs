@@ -1,10 +1,10 @@
 use afflux_core::{
-    DownloadOutcome, EngineError, TokenBucket, build_http1_client_with, finalize_intent,
-    probe_with, resolve_unique_destination, sanitize_filename,
+    DownloadOutcome, EngineError, TokenBucket, build_http1_client_with, probe_with,
+    resolve_unique_destination, sanitize_filename,
 };
 use afflux_domain::{DownloadId, Generation, JobState};
 use afflux_ipc::{DataDirLock, IpcJobView};
-use afflux_store::{JobSummary, Store, StoreError};
+use afflux_store::{Store, StoreError};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +18,11 @@ mod events;
 mod runner;
 
 pub use events::ServiceEvent;
-use runner::{FreshSpec, RunParams, parse_hash, run_with_retries};
+use runner::{
+    FreshSpec, RunParams, create_sealed_placeholder, parse_hash, run_with_retries,
+    view_from_summary,
+};
+pub use runner::{load_or_init_master_key, reconcile};
 
 pub const MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_SEGMENTS: u32 = 8;
@@ -95,51 +99,18 @@ pub struct AddSpec {
     pub rate_limit_bps: Option<u64>,
     /// Expected content hash as `(kind, hex)` e.g. `("sha256", "ab…")`.
     pub expected_hash: Option<(String, String)>,
+    /// Per-download request headers. When non-empty they are sealed at
+    /// rest (master-key encrypted `credentials` row) before the download
+    /// starts, applied instead of policy/env headers, survive restarts,
+    /// and are purged on completion/removal. Values are secrets; never
+    /// echoed in views or logs.
+    pub request_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub finalized: usize,
     pub stale_paused: usize,
-}
-
-/// Startup recovery: finish pending finalization intents (quarantining failures
-/// so one poisoned intent cannot brick every other command) and mark jobs left
-/// in `Downloading` by a dead process as `Paused`.
-pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, ServiceError> {
-    let mut report = ReconcileReport::default();
-    for intent in store.pending_finalization_intents()? {
-        match finalize_intent(store, &intent) {
-            Ok(()) => report.finalized += 1,
-            Err(err) => {
-                eprintln!(
-                    "warning: finalization intent for job {} quarantined: {err}",
-                    intent.download_id.0
-                );
-            }
-        }
-    }
-    for summary in store.list_jobs()? {
-        if summary.state == JobState::Downloading {
-            store.set_job_state(summary.download_id, summary.generation, JobState::Paused)?;
-            report.stale_paused += 1;
-        }
-    }
-    Ok(report)
-}
-
-#[must_use]
-pub fn view_from_summary(s: &JobSummary) -> IpcJobView {
-    IpcJobView {
-        id: s.download_id.0,
-        state: format!("{:?}", s.state),
-        generation: s.generation.0,
-        url: s.url.clone(),
-        total_len: s.total_len,
-        bytes_committed: s.bytes_committed,
-        staging_path: s.staging_path.clone(),
-        destination_path: s.destination_path.clone(),
-    }
 }
 
 pub(crate) enum Command {
@@ -246,6 +217,7 @@ struct Actor {
     remove_on_finish: HashSet<u64>,
     events_tx: broadcast::Sender<ServiceEvent>,
     last_progress_emit: HashMap<u64, std::time::Instant>,
+    master_key: Option<([u8; 32], afflux_store::KeyId)>,
 }
 
 impl Actor {
@@ -291,6 +263,7 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy.clone();
+        let master_key = self.master_key;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -306,6 +279,7 @@ impl Actor {
                 expected_hash: parsed_hash,
                 cursor_sink,
                 progress_tx,
+                master_key,
             })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
@@ -331,6 +305,7 @@ impl Actor {
         let tx = self.tx.clone();
         let db_path = self.db_path.clone();
         let policy = self.retry_policy.clone();
+        let master_key = self.master_key;
         let global_limiter = self.global_limiter.clone();
         let parsed_hash = parse_hash(&expected_hash).ok().flatten();
         let (cursor_sink, progress_tx) = channels::task_channels(self.tx.clone(), id);
@@ -346,6 +321,7 @@ impl Actor {
                 expected_hash: parsed_hash,
                 cursor_sink,
                 progress_tx,
+                master_key,
             })
             .await;
             let _ = tx.send(Command::Finished { id, outcome }).await;
@@ -406,10 +382,15 @@ impl Actor {
             .map_err(|e| e.to_string())?;
         let client = build_http1_client_with(self.retry_policy.proxy_url.as_deref())
             .map_err(|e| e.to_string())?;
+        let probe_headers: &[(String, String)] = if req.request_headers.is_empty() {
+            &self.retry_policy.request_headers
+        } else {
+            &req.request_headers
+        };
         let probed = probe_with(
             &client,
             &req.url,
-            &self.retry_policy.request_headers,
+            probe_headers,
             self.retry_policy.proxy_url.as_deref(),
         )
         .await
@@ -433,6 +414,36 @@ impl Actor {
             .join(format!("{}.part", download_id.0));
         if let Some(parent) = staging_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if !req.request_headers.is_empty() {
+            // Persist sealed headers before any transfer: create the
+            // capture-style placeholder row first (FK), seal the headers,
+            // then queue as Resume — resume repartitions placeholder rows
+            // from a fresh probe and loads the sealed headers.
+            let Some((key, key_id)) = self.master_key else {
+                return Err(
+                    "per-download headers require a credential vault master key \
+                     (unavailable on this host; fail-closed)"
+                        .to_owned(),
+                );
+            };
+            create_sealed_placeholder(
+                &mut self.store,
+                &key,
+                key_id,
+                download_id,
+                &req.url,
+                &req.expected_hash,
+                &staging_path,
+                &destination_path,
+                &req.request_headers,
+            )?;
+            return Ok(PendingWork::Resume {
+                id: download_id.0,
+                rate_limit_bps: req.rate_limit_bps,
+                expected_hash: req.expected_hash.clone(),
+                waiters: vec![],
+            });
         }
         Ok(PendingWork::Fresh {
             id: download_id.0,
@@ -531,9 +542,15 @@ impl Actor {
             if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
                 let _ = std::fs::remove_file(&stored.staging_path);
             }
+            let _ = self.store.delete_download_headers(DownloadId(id));
             let _ = self.store.delete_job(DownloadId(id));
             Self::resolve_waiters(running.waiters, Err("download removed".to_owned()));
         } else {
+            // Purge sealed headers once the download completes (ADR-0008
+            // lifecycle); keep them for pause/failure resume.
+            if matches!(outcome, Ok(DownloadOutcome::Completed(_))) {
+                let _ = self.store.delete_download_headers(DownloadId(id));
+            }
             let result = match outcome {
                 Ok(_) => self.view(id),
                 Err(e) => Err(e),
@@ -730,6 +747,7 @@ impl Actor {
                         if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
                             let _ = std::fs::remove_file(&stored.staging_path);
                         }
+                        let _ = self.store.delete_download_headers(DownloadId(id));
                         let _ = self.store.delete_job(DownloadId(id));
                         let _ = self.events_tx.send(ServiceEvent::JobRemoved { id });
                         let _ = reply.send(view);
@@ -738,6 +756,7 @@ impl Actor {
                         if let Ok(Some(stored)) = self.store.load_job(DownloadId(id)) {
                             let _ = std::fs::remove_file(&stored.staging_path);
                         }
+                        let _ = self.store.delete_download_headers(DownloadId(id));
                         let _ = self.store.delete_job(DownloadId(id));
                         let _ = self.events_tx.send(ServiceEvent::JobRemoved { id });
                         let _ = reply.send(view);
@@ -841,6 +860,16 @@ impl ServiceHandle {
         let db_path = data_dir.join("afflux.db");
         let mut store = Store::open(&db_path)?;
         reconcile(&mut store)?;
+        // Credential vault: best-effort at startup. Failure only disables
+        // sealed-header persistence for this process (jobs that carry a
+        // sealed record fail closed in the runner with a clear error).
+        let master_key = match load_or_init_master_key(&mut store, &data_dir) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!("warning: credential vault unavailable: {e}");
+                None
+            }
+        };
         let (tx, rx) = mpsc::channel::<Command>(64);
         let (shutdown_tx, shutdown_watch) = watch::channel(false);
         let global_limiter = retry_policy
@@ -862,6 +891,7 @@ impl ServiceHandle {
             remove_on_finish: HashSet::new(),
             events_tx: events_tx.clone(),
             last_progress_emit: HashMap::new(),
+            master_key,
         };
         // Keep the lock alive for exactly the actor's lifetime.
         tokio::spawn(async move {

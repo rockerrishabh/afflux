@@ -2,14 +2,17 @@
 //! retry policy, checkpointing cursor commits through the actor sink.
 
 use crate::channels::ProgressSink;
-use crate::{DEFAULT_SEGMENTS, RetryPolicy};
+use crate::{DEFAULT_SEGMENTS, ReconcileReport, RetryPolicy, ServiceError};
 use afflux_core::{
     CursorSink, DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest,
     TokenBucket, build_http1_client_with, download_segmented, resume_segmented,
 };
-use afflux_domain::{DownloadId, Generation};
-use afflux_store::Store;
-use std::path::PathBuf;
+use afflux_domain::{
+    DownloadId, Generation, JobState, RepresentationIdentity, SegmentId, SegmentLease,
+};
+use afflux_ipc::IpcJobView;
+use afflux_store::{JobSummary, NewHttpJob, Store, origin_of_url};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -65,6 +68,10 @@ pub(crate) struct RunParams {
     pub(crate) expected_hash: Option<(afflux_core::HashKind, String)>,
     pub(crate) cursor_sink: Option<CursorSink>,
     pub(crate) progress_tx: Option<ProgressSink>,
+    /// Master key for opening sealed per-download headers, when the host
+    /// provisioned one (`None` on hosts without a keychain, e.g. Android
+    /// FFI starts — sealed-header jobs then fail closed).
+    pub(crate) master_key: Option<([u8; 32], afflux_store::KeyId)>,
 }
 
 pub(crate) async fn run_with_retries(params: RunParams) -> Result<DownloadOutcome, String> {
@@ -79,8 +86,27 @@ pub(crate) async fn run_with_retries(params: RunParams) -> Result<DownloadOutcom
         expected_hash,
         cursor_sink,
         progress_tx,
+        master_key,
     } = params;
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
+    // Sealed per-download headers (persisted at add time) win over the
+    // policy/env headers for this job. Fail closed when a sealed record
+    // exists but cannot be opened (no key / wrong key): never silently
+    // download unauthenticated into a confusing 401 loop.
+    let effective_headers: Vec<(String, String)> = if store
+        .has_download_headers(DownloadId(id))
+        .map_err(|e| e.to_string())?
+    {
+        let (key, key_id) = master_key.ok_or_else(|| {
+            "sealed request headers exist but no master key is available (fail-closed)".to_owned()
+        })?;
+        store
+            .load_download_headers(&key, key_id, DownloadId(id))
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default()
+    } else {
+        policy.request_headers.clone()
+    };
     let client = build_http1_client_with(policy.proxy_url.as_deref()).map_err(|e| e.to_string())?;
     let max_attempts = policy.max_attempts.max(1);
     let mut attempt: u32 = 0;
@@ -113,7 +139,7 @@ pub(crate) async fn run_with_retries(params: RunParams) -> Result<DownloadOutcom
             connection_rate_bps: policy.connection_rate_bps.filter(|rate| *rate > 0),
             force_http2: policy.force_http2,
             proxy_url: policy.proxy_url.clone(),
-            request_headers: policy.request_headers.clone(),
+            request_headers: effective_headers.clone(),
             cursor_sink: cursor_sink.clone(),
             progress_tx: progress_tx.clone(),
             expected_hash: expected_hash.clone(),
@@ -208,4 +234,164 @@ impl RetryPolicy {
             ..Self::default()
         }
     }
+}
+
+/// Loads or initializes the 256-bit credential master key (ADR-0008):
+/// OS keychain on desktop (`load_or_init_desktop_key`), falling back to a
+/// `0600` key file in the data dir when no keychain is available AND no
+/// key id has been recorded yet. Once a key id is recorded in settings,
+/// any keychain failure is fatal (fail-closed) — a fallback file would
+/// mint a different key and orphan sealed records.
+pub fn load_or_init_master_key(
+    store: &mut Store,
+    data_dir: &Path,
+) -> Result<([u8; 32], afflux_store::KeyId), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let recorded = store
+            .get_setting("master_key_id")
+            .map_err(|e| e.to_string())?;
+        match afflux_store::load_or_init_desktop_key(store, "dev.afflux.app", "master-key-v1") {
+            Ok(pair) => return Ok(pair),
+            Err(afflux_store::MasterKeyError::Keyring(_)) if recorded.is_none() => {
+                // No keychain service (headless): fall through to key file.
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (store, data_dir);
+        return Err("OS keychain unavailable on Android in this build".to_owned());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("cannot create data dir: {e}"))?;
+        let key_path = data_dir.join("master.key");
+        let key: [u8; 32] = match std::fs::read(&key_path) {
+            Ok(bytes) => bytes
+                .try_into()
+                .map_err(|_| "malformed master key file".to_owned())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut key = [0u8; 32];
+                rand::fill(&mut key);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts
+                    .open(&key_path)
+                    .map_err(|e| format!("cannot create master key file: {e}"))?;
+                use std::io::Write;
+                file.write_all(&key)
+                    .map_err(|e| format!("cannot write master key file: {e}"))?;
+                key
+            }
+            Err(e) => return Err(format!("cannot read master key file: {e}")),
+        };
+        let key_id = afflux_store::derive_key_id(&key);
+        let key_id_hex = afflux_store::key_id_hex(key_id);
+        if let Some(recorded) = store
+            .get_setting("master_key_id")
+            .map_err(|e| e.to_string())?
+            && recorded != key_id_hex
+        {
+            return Err(format!(
+                "master key file mismatch: recorded {recorded}, file {key_id_hex} (fail-closed)"
+            ));
+        }
+        store
+            .set_setting("master_key_id", &key_id_hex)
+            .map_err(|e| e.to_string())?;
+        Ok((key, key_id))
+    }
+}
+
+/// Startup recovery: finish pending finalization intents (quarantining failures
+/// so one poisoned intent cannot brick every other command) and mark jobs left
+/// in `Downloading` by a dead process as `Paused`.
+pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, ServiceError> {
+    let mut report = ReconcileReport::default();
+    for intent in store.pending_finalization_intents()? {
+        match afflux_core::finalize_intent(store, &intent) {
+            Ok(()) => report.finalized += 1,
+            Err(err) => {
+                eprintln!(
+                    "warning: finalization intent for job {} quarantined: {err}",
+                    intent.download_id.0
+                );
+            }
+        }
+    }
+    for summary in store.list_jobs()? {
+        if summary.state == JobState::Downloading {
+            store.set_job_state(summary.download_id, summary.generation, JobState::Paused)?;
+            report.stale_paused += 1;
+        }
+    }
+    Ok(report)
+}
+
+#[must_use]
+pub(crate) fn view_from_summary(s: &JobSummary) -> IpcJobView {
+    IpcJobView {
+        id: s.download_id.0,
+        state: format!("{:?}", s.state),
+        generation: s.generation.0,
+        url: s.url.clone(),
+        total_len: s.total_len,
+        bytes_committed: s.bytes_committed,
+        staging_path: s.staging_path.clone(),
+        destination_path: s.destination_path.clone(),
+    }
+}
+
+/// Creates the capture-style placeholder job row and seals per-download
+/// headers into it (FK requires the row first). Resume repartitions the
+/// placeholder (committed == 0) from a fresh probe and loads the secret.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sealed_placeholder(
+    store: &mut Store,
+    key: &[u8; 32],
+    key_id: afflux_store::KeyId,
+    download_id: DownloadId,
+    url: &str,
+    expected_hash: &Option<(String, String)>,
+    staging_path: &Path,
+    destination_path: &Path,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    let identity = RepresentationIdentity {
+        etag: None,
+        last_modified: None,
+        total_len: None,
+    };
+    let segments = [SegmentLease {
+        download_id,
+        segment_id: SegmentId(0),
+        generation: Generation(1),
+        start: 0,
+        end_exclusive: afflux_core::UNBOUNDED_END,
+        committed_cursor: 0,
+    }];
+    store
+        .create_http_job(&NewHttpJob {
+            download_id,
+            generation: Generation(1),
+            url,
+            identity: &identity,
+            expected_hash: expected_hash
+                .as_ref()
+                .map(|(kind, hex)| (kind.as_str(), hex.as_str())),
+            staging_path: &staging_path.to_string_lossy(),
+            destination_path: &destination_path.to_string_lossy(),
+            segments: &segments,
+        })
+        .map_err(|e| e.to_string())?;
+    store
+        .put_download_headers(key, key_id, download_id, &origin_of_url(url), headers)
+        .map_err(|e| e.to_string())
 }

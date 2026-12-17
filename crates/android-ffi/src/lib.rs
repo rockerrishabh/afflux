@@ -248,6 +248,7 @@ impl AndroidEngine {
                 segments: afflux_service::DEFAULT_SEGMENTS,
                 rate_limit_bps: None,
                 expected_hash: None,
+                request_headers: Vec::new(),
             }));
             if let Err(e) = result {
                 eprintln!("afflux-android: add_download failed: {e}");

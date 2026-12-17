@@ -35,6 +35,7 @@
   let jobs = $state<JobView[]>([])
   let url = $state('')
   let name = $state('')
+  let header = $state('')
   let error = $state('')
   let busy = $state(false)
   const samples = new Map<number, ProgressSample>()
@@ -77,13 +78,18 @@
     try {
       // The Rust command returns once the job is queued; progress and
       // completion arrive over the service-event channel.
+      const h = header.trim()
+      const colon = h.indexOf(':')
       await invoke('add_download', {
         url: u,
         name: name.trim() ? name.trim() : null,
         segments: null,
+        header:
+          colon > 0 ? [h.slice(0, colon).trim(), h.slice(colon + 1).trim()] : null,
       })
       url = ''
       name = ''
+      header = ''
       error = ''
       setTimeout(relist, 400)
     } catch (e) {
@@ -179,6 +185,11 @@
       required
     />
     <input type="text" placeholder="File name (optional)" bind:value={name} />
+    <input
+      type="text"
+      placeholder="Header (optional): Authorization: Bearer …"
+      bind:value={header}
+    />
     <button type="submit" disabled={busy || !url.trim()}>Add</button>
   </form>
 

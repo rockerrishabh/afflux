@@ -301,7 +301,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
     // Transport-profile tests: requires `Authorization: Bearer afflux-test`
     // on every request (probe HEAD, ranged GET fallback, and segments).
     // Absolute-form proxy requests also land here (routing is by path).
-    if path == "/needs-auth" {
+    if path.starts_with("/needs-auth") {
         let authorized = req
             .headers()
             .get(AUTHORIZATION)
@@ -438,7 +438,10 @@ async fn handle_request(req: Request<Incoming>, state: Arc<TestServerState>) -> 
         return builder.body(stream.boxed()).unwrap();
     }
 
-    if let Some(delay_ms_str) = path.strip_prefix("/slow/") {
+    if let Some(delay_ms_str) = path
+        .strip_prefix("/slow/")
+        .or_else(|| path.strip_prefix("/needs-auth-slow/"))
+    {
         let delay_ms: u64 = delay_ms_str.parse().unwrap_or(50);
         let range = req
             .headers()

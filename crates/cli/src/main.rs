@@ -184,6 +184,7 @@ struct ParsedAdd {
     segments: u32,
     rate_limit_bps: Option<u64>,
     expected_hash: Option<(afflux_core::HashKind, String)>,
+    headers: Vec<(String, String)>,
 }
 
 fn hash_flag_kind(flag: &str) -> Option<afflux_core::HashKind> {
@@ -229,6 +230,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
     let mut segments = 8u32;
     let mut rate_limit_bps = None;
     let mut expected_hash: Option<(afflux_core::HashKind, String)> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -261,6 +263,16 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
                     .ok_or_else(|| CliError::Message("--limit-rate requires a value".into()))?;
                 rate_limit_bps = Some(parse_rate(raw)?);
             }
+            "--header" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Message("--header requires a value".into()))?;
+                let (name, value) = raw.split_once(':').ok_or_else(|| {
+                    CliError::Message("--header value must be 'Name: Value'".into())
+                })?;
+                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
             flag if hash_flag_kind(flag).is_some() => {
                 i += 1;
                 let raw = args
@@ -285,6 +297,11 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
         }
         i += 1;
     }
+    if !headers.is_empty() {
+        let encoded = serde_json::to_string(&headers)
+            .map_err(|e| CliError::Message(format!("invalid --header value: {e}")))?;
+        afflux_core::parse_header_pairs_json(&encoded).map_err(CliError::Message)?;
+    }
     Ok(ParsedAdd {
         url: url.ok_or_else(|| CliError::Message("add requires a URL".into()))?,
         dir,
@@ -292,6 +309,7 @@ fn parse_add(args: &[String]) -> Result<ParsedAdd, CliError> {
         segments,
         rate_limit_bps,
         expected_hash,
+        headers,
     })
 }
 
@@ -424,6 +442,7 @@ async fn run() -> Result<i32, CliError> {
                             .as_ref()
                             .map(|(kind, _)| kind.as_str().to_owned()),
                         hash_value: parsed.expected_hash.as_ref().map(|(_, hex)| hex.clone()),
+                        headers: parsed.headers,
                     },
                 )
                 .await?;
@@ -512,6 +531,7 @@ async fn run() -> Result<i32, CliError> {
                 name: parsed.name,
                 rate_limit_bps: parsed.rate_limit_bps,
                 expected_hash: parsed.expected_hash,
+                headers: parsed.headers,
             };
             let (view, _outcome) =
                 add_download(&mut store, &data_dir_path, &req, &mut opts).await?;
@@ -542,8 +562,14 @@ async fn run() -> Result<i32, CliError> {
                 opts.expected_hash = Some(hash);
             }
             let url_override = parse_resume_url(&rest)?;
-            let (view, _outcome) =
-                resume_download(&mut store, id, url_override.as_deref(), &mut opts).await?;
+            let (view, _outcome) = resume_download(
+                &mut store,
+                &data_dir_path,
+                id,
+                url_override.as_deref(),
+                &mut opts,
+            )
+            .await?;
             print_view(&view, json)?;
         }
         "pause" => {

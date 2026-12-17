@@ -53,6 +53,7 @@ async fn retries_stalled_requests_until_complete() {
             segments: 1,
             rate_limit_bps: None,
             expected_hash: None,
+            request_headers: Vec::new(),
         })
         .await
         .unwrap();
@@ -90,6 +91,7 @@ async fn exhausted_stall_retries_leave_failed_job() {
             segments: 1,
             rate_limit_bps: None,
             expected_hash: None,
+            request_headers: Vec::new(),
         })
         .await;
     assert!(
@@ -139,6 +141,7 @@ async fn user_pause_survives_service_restart() {
                     segments: 1,
                     rate_limit_bps: None,
                     expected_hash: None,
+                    request_headers: Vec::new(),
                 })
                 .await
         })
@@ -226,6 +229,7 @@ async fn resume_with_url_override_uses_new_url() {
             segments: 1,
             rate_limit_bps: None,
             expected_hash: None,
+            request_headers: Vec::new(),
         })
         .await;
     assert!(failed.is_err());
@@ -271,6 +275,7 @@ async fn global_rate_limit_paces_download() {
             segments: 4,
             rate_limit_bps: None,
             expected_hash: None,
+            request_headers: Vec::new(),
         })
         .await
         .unwrap();
@@ -345,6 +350,7 @@ async fn events_stream_progress_and_completion() {
             segments: 2,
             rate_limit_bps: None,
             expected_hash: None,
+            request_headers: Vec::new(),
         })
         .await
         .unwrap();
@@ -384,5 +390,111 @@ async fn events_stream_progress_and_completion() {
         )),
         "missing pre-completion lifecycle update: {events:?}"
     );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn sealed_headers_survive_service_restart_and_purge_on_completion() {
+    let payload = deterministic_bytes(4 * 1024 * 1024, 43);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let url = format!("{}/needs-auth-slow/20", server.base_url());
+
+    let start = |data: std::path::PathBuf, downloads: std::path::PathBuf| async move {
+        // The previous actor may still be dropping its lock after shutdown.
+        let mut lock = None;
+        for _ in 0..50 {
+            match DataDirLock::try_acquire(&data) {
+                Ok(l) => {
+                    lock = Some(l);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        ServiceHandle::start_with_policy(
+            data,
+            downloads,
+            lock.expect("data dir lock"),
+            fast_policy(3),
+        )
+        .await
+        .unwrap()
+    };
+
+    let service = start(data.path().to_path_buf(), downloads.path().to_path_buf()).await;
+    let add_task = {
+        let service = service.clone();
+        let url = url.clone();
+        let dir = downloads.path().to_path_buf();
+        tokio::spawn(async move {
+            service
+                .add(AddSpec {
+                    url,
+                    dir: Some(dir),
+                    name: Some("payload.bin".to_owned()),
+                    segments: 2,
+                    rate_limit_bps: None,
+                    expected_hash: None,
+                    request_headers: vec![(
+                        "Authorization".to_owned(),
+                        "Bearer afflux-test".to_owned(),
+                    )],
+                })
+                .await
+        })
+    };
+
+    // Wait for the job row, then pause it mid-transfer.
+    let job_id = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let jobs = service.list().await.unwrap();
+            if let Some(job) = jobs.first() {
+                break job.id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job row never appeared"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    service.pause(job_id).await.unwrap();
+    let _ = add_task.await;
+
+    // The sealed header record must be persisted (and required to resume).
+    {
+        let store = afflux_store::Store::open(&data.path().join("afflux.db")).unwrap();
+        assert!(
+            store
+                .has_download_headers(afflux_domain::DownloadId(job_id))
+                .unwrap(),
+            "sealed headers must persist at rest while paused"
+        );
+    }
+    service.shutdown().await;
+
+    // Restart: resume supplies NO headers — they must come from the vault.
+    let service = start(data.path().to_path_buf(), downloads.path().to_path_buf()).await;
+    let view = service.resume(job_id, None, None, None).await.unwrap();
+    assert_eq!(view.state, "Complete");
+
+    let dest = downloads.path().join("payload.bin");
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    // Completion purges the sealed record.
+    {
+        let store = afflux_store::Store::open(&data.path().join("afflux.db")).unwrap();
+        assert!(
+            !store
+                .has_download_headers(afflux_domain::DownloadId(job_id))
+                .unwrap(),
+            "sealed headers must be purged on completion"
+        );
+    }
     service.shutdown().await;
 }

@@ -3,11 +3,13 @@ use afflux_core::{
     EngineError, SegmentedDownloadRequest, build_http1_client_with, parse_header_pairs_json,
     probe_with, resolve_unique_destination, resume_segmented, sanitize_filename,
 };
-use afflux_domain::{DownloadId, Generation, JobState};
+use afflux_domain::{
+    DownloadId, Generation, JobState, RepresentationIdentity, SegmentId, SegmentLease,
+};
 use afflux_ipc::{DataDirLock, LockError};
 pub use afflux_ipc::{daemon_endpoint, data_dir, download_dir};
 pub use afflux_service::{ReconcileReport, reconcile};
-use afflux_store::{JobSummary, Store, StoreError};
+use afflux_store::{JobSummary, NewHttpJob, Store, StoreError, origin_of_url};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,6 +147,10 @@ pub struct AddRequest {
     pub name: Option<String>,
     pub rate_limit_bps: Option<u64>,
     pub expected_hash: Option<(afflux_core::HashKind, String)>,
+    /// Per-download request headers; sealed at rest before transfer and
+    /// purged on completion (see service vault). Explicit CLI `--header`
+    /// values win over `AFFLUX_REQUEST_HEADERS` env headers.
+    pub headers: Vec<(String, String)>,
 }
 
 pub async fn add_download(
@@ -154,6 +160,10 @@ pub async fn add_download(
     opts: &mut DownloadOptions,
 ) -> Result<(JobView, DownloadOutcome), CliError> {
     let download_id = store.allocate_download_id()?;
+    if !req.headers.is_empty() {
+        // Explicit --header values win over env headers.
+        opts.request_headers = req.headers.clone();
+    }
     apply_env_transport(opts);
     let client = build_http1_client_with(opts.proxy_url.as_deref())?;
     let probed = probe_with(
@@ -189,26 +199,71 @@ pub async fn add_download(
     if opts.expected_hash.is_none() {
         opts.expected_hash = req.expected_hash.clone();
     }
-    let outcome = afflux_core::download_segmented(
-        &client,
-        store,
-        &SegmentedDownloadRequest {
+    let outcome = if opts.request_headers.is_empty() {
+        afflux_core::download_segmented(
+            &client,
+            store,
+            &SegmentedDownloadRequest {
+                download_id,
+                generation: Generation(1),
+                url: &req.url,
+                staging_path: &staging_path,
+                destination_path: &destination_path,
+                segments_count: opts.segments_count,
+                per_origin_limit: opts.per_origin_limit,
+            },
+            opts,
+        )
+        .await?
+    } else {
+        // Seal headers before transfer: placeholder row first (FK), then
+        // resume repartitions it from the probe and loads the secret.
+        let (key, key_id) =
+            afflux_service::load_or_init_master_key(store, data_dir).map_err(CliError::Message)?;
+        let identity = RepresentationIdentity {
+            etag: None,
+            last_modified: None,
+            total_len: None,
+        };
+        let segments = [SegmentLease {
+            download_id,
+            segment_id: SegmentId(0),
+            generation: Generation(1),
+            start: 0,
+            end_exclusive: afflux_core::UNBOUNDED_END,
+            committed_cursor: 0,
+        }];
+        store.create_http_job(&NewHttpJob {
             download_id,
             generation: Generation(1),
             url: &req.url,
-            staging_path: &staging_path,
-            destination_path: &destination_path,
-            segments_count: opts.segments_count,
-            per_origin_limit: opts.per_origin_limit,
-        },
-        opts,
-    )
-    .await?;
+            identity: &identity,
+            expected_hash: opts
+                .expected_hash
+                .as_ref()
+                .map(|(kind, hex)| (kind.as_str(), hex.as_str())),
+            staging_path: &staging_path.to_string_lossy(),
+            destination_path: &destination_path.to_string_lossy(),
+            segments: &segments,
+        })?;
+        store.put_download_headers(
+            &key,
+            key_id,
+            download_id,
+            &origin_of_url(&req.url),
+            &opts.request_headers,
+        )?;
+        afflux_core::resume_segmented(&client, store, download_id, opts).await?
+    };
+    if matches!(outcome, DownloadOutcome::Completed(_)) {
+        let _ = store.delete_download_headers(download_id);
+    }
     Ok((job_view(store, download_id)?, outcome))
 }
 
 pub async fn resume_download(
     store: &mut Store,
+    data_dir: &Path,
     download_id: DownloadId,
     url_override: Option<&str>,
     opts: &mut DownloadOptions,
@@ -221,8 +276,20 @@ pub async fn resume_download(
     }
     install_progress(opts, download_id);
     apply_env_transport(opts);
+    // Sealed per-download headers win over env headers; fail closed when
+    // present but unopenable.
+    if store.has_download_headers(download_id)? {
+        let (key, key_id) =
+            afflux_service::load_or_init_master_key(store, data_dir).map_err(CliError::Message)?;
+        opts.request_headers = store
+            .load_download_headers(&key, key_id, download_id)?
+            .unwrap_or_default();
+    }
     let client = build_http1_client_with(opts.proxy_url.as_deref())?;
     let outcome = resume_segmented(&client, store, download_id, opts).await?;
+    if matches!(outcome, DownloadOutcome::Completed(_)) {
+        let _ = store.delete_download_headers(download_id);
+    }
     Ok((job_view(store, download_id)?, outcome))
 }
 

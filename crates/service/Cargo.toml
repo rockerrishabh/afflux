@@ -11,6 +11,7 @@ afflux-core = { path = "../core" }
 afflux-domain = { workspace = true }
 afflux-ipc = { path = "../ipc" }
 afflux-store = { path = "../store" }
+rand.workspace = true
 reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

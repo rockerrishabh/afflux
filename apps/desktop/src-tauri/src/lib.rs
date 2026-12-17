@@ -83,8 +83,16 @@ async fn add_download(
     url: String,
     name: Option<String>,
     segments: Option<u32>,
+    // Optional single `[name, value]` request header pair. Sealed at
+    // rest by the service; never sent back to the UI.
+    header: Option<Vec<String>>,
 ) -> Result<(), String> {
     let handle = state.handle()?;
+    let request_headers = match &header {
+        None => Vec::new(),
+        Some(pair) if pair.len() == 2 => vec![(pair[0].clone(), pair[1].clone())],
+        Some(_) => return Err("header must be a [name, value] pair".to_owned()),
+    };
     let spec = AddSpec {
         url,
         dir: None,
@@ -92,6 +100,7 @@ async fn add_download(
         segments: segments.unwrap_or(afflux_service::DEFAULT_SEGMENTS),
         rate_limit_bps: None,
         expected_hash: None,
+        request_headers,
     };
     tauri::async_runtime::spawn(async move {
         if let Err(e) = handle.add(spec).await {
