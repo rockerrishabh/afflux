@@ -138,6 +138,7 @@ jobs:
       - name: Publish updates.json to GitHub Pages (gh-pages branch)
         env:
           EXT_VERSION: ${{ needs.validate.outputs.base_version }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
