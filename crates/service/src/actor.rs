@@ -24,6 +24,13 @@ pub(crate) enum Command {
         req: AddSpec,
         reply: Reply<IpcJobView>,
     },
+    /// Like `Add`, but the reply resolves as soon as the job is created
+    /// and queued (with the download id), surfacing probe/creation errors
+    /// to the caller instead of holding the reply until completion.
+    Queue {
+        req: AddSpec,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
     List {
         reply: oneshot::Sender<Result<Vec<IpcJobView>, String>>,
     },
@@ -415,6 +422,18 @@ impl Actor {
                         self.pending.push_back(work);
                         self.try_start_pending();
                         self.emit_updated(id);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                },
+                Command::Queue { req, reply } => match self.prepare_fresh(&req).await {
+                    Ok(work) => {
+                        let id = work.id();
+                        self.pending.push_back(work);
+                        self.try_start_pending();
+                        self.emit_updated(id);
+                        let _ = reply.send(Ok(id));
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e));

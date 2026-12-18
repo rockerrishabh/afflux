@@ -13,10 +13,19 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
   requires a sibling `affluxd` when an IPC server is already reachable.
 - Desktop service startup retries while another Afflux process owns the
   data dir and surfaces the real startup error in the UI.
+- Android engine forwards Rust panics to logcat (`afflux` tag) and
+  `panic.log`; queued downloads now surface probe errors in the UI
+  instead of vanishing into a detached thread.
 
 ### Fixed
 - Android engine transparently restarts its embedded service actor after
   it stops, instead of failing every call with `service actor stopped`.
+- Android HTTPS transfers no longer panic the service actor: reqwest
+  clients on Android now use bundled WebPKI roots instead of the
+  uninitialized `rustls-platform-verifier`.
+- Cross-device finalize on Android/FUSE now syncs via a writable handle,
+  falls back to rename when `link(2)` is unsupported, and marks jobs
+  `Failed` instead of stranding them in `Finalizing`.
 
 ## [0.1.1] - 2026-12-18
 

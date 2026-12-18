@@ -63,17 +63,74 @@ fn transfer_err(reason: String) -> FfiError {
     FfiError::Transfer { reason }
 }
 
+/// Writes one line to Android logcat (tag `afflux`); stderr is a /dev/null
+/// sink in release app processes, so `eprintln!` alone loses diagnostics.
+fn log_error(tag: &str, msg: &str) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        // `__android_log_write` from <android/log.h> (liblog), not bound in
+        // the `libc` crate. Priority 6 is ANDROID_LOG_ERROR.
+        unsafe extern "C" {
+            fn __android_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32;
+        }
+        if let (Ok(tag_c), Ok(msg_c)) = (std::ffi::CString::new(tag), std::ffi::CString::new(msg)) {
+            unsafe { __android_log_write(6, tag_c.as_ptr().cast(), msg_c.as_ptr().cast()) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{tag}: {msg}");
+}
+
+/// Forwards Rust panics (e.g. inside the service actor task, which would
+/// otherwise vanish with the task and surface only as a dropped reply) to
+/// logcat and appends them to `<data_dir>/panic.log`.
+fn install_panic_hook(data_dir: PathBuf) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            default_hook(info);
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Box<dyn Any>".to_owned()
+            };
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_default();
+            let msg = format!(
+                "panic in thread '{}': {payload} at {loc}",
+                std::thread::current().name().unwrap_or("<unnamed>")
+            );
+            log_error("afflux", &msg);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(data_dir.join("panic.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{msg}");
+            }
+        }));
+    });
+}
+
 #[uniffi::export]
 impl AndroidEngine {
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Self, FfiError> {
+        let data_dir = PathBuf::from(data_dir);
+        install_panic_hook(data_dir.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| transfer_err(e.to_string()))?;
         Ok(Self {
             runtime,
-            data_dir: PathBuf::from(data_dir),
+            data_dir,
             service: Mutex::new(None),
             download_dir: Mutex::new(None),
         })
@@ -97,14 +154,15 @@ impl AndroidEngine {
             .map_err(transfer_err)
     }
 
-    /// Queues a download in the service and returns immediately. The
-    /// service `add` call resolves only at completion, so it runs on a
-    /// detached thread; the UI observes the job via `list_jobs` polling.
+    /// Queues a download in the service. Returns after the job has been
+    /// probed and created, so probe/creation failures surface to the UI
+    /// as errors instead of vanishing into a detached thread; the UI
+    /// observes progress via `list_jobs` polling. Blocks for the probe
+    /// duration — callers use a background thread.
     pub fn add_download(&self, url: String, name: Option<String>) -> Result<(), FfiError> {
         let handle = self.service_handle()?;
-        let runtime_handle = self.runtime.handle().clone();
-        std::thread::spawn(move || {
-            let result = runtime_handle.block_on(handle.add(AddSpec {
+        self.runtime
+            .block_on(handle.queue(AddSpec {
                 url,
                 dir: None,
                 name,
@@ -112,12 +170,9 @@ impl AndroidEngine {
                 rate_limit_bps: None,
                 expected_hash: None,
                 request_headers: Vec::new(),
-            }));
-            if let Err(e) = result {
-                eprintln!("afflux-android: add_download failed: {e}");
-            }
-        });
-        Ok(())
+            }))
+            .map(|_| ())
+            .map_err(transfer_err)
     }
 
     pub fn pause_job(&self, id: u64) -> Result<JobViewRecord, FfiError> {
@@ -135,7 +190,7 @@ impl AndroidEngine {
         let runtime_handle = self.runtime.handle().clone();
         std::thread::spawn(move || {
             if let Err(e) = runtime_handle.block_on(handle.resume(id, None, None, None)) {
-                eprintln!("afflux-android: resume_job {id} failed: {e}");
+                log_error("afflux", &format!("resume_job {id} failed: {e}"));
             }
         });
         Ok(())

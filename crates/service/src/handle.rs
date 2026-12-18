@@ -104,6 +104,25 @@ impl ServiceHandle {
         self.call(move |reply| Command::Add { req, reply }).await
     }
 
+    /// Queues a download and returns its id as soon as the job has been
+    /// created and started, without waiting for completion. Probe and
+    /// creation errors are returned to the caller (unlike `add`, whose
+    /// waiter resolves only at completion); progress is observed via
+    /// `list` / the event stream.
+    pub async fn queue(&self, req: AddSpec) -> Result<u64, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Command::Queue {
+                req,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "service actor stopped".to_owned())?;
+        reply_rx
+            .await
+            .map_err(|_| "service actor dropped reply".to_owned())?
+    }
+
     pub async fn list(&self) -> Result<Vec<IpcJobView>, String> {
         self.call(|reply| Command::List { reply }).await
     }

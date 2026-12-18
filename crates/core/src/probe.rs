@@ -36,6 +36,45 @@ impl IpFamily {
     }
 }
 
+/// On Android, reqwest's rustls backend uses rustls-platform-verifier,
+/// which panics on first use until initialized with a JNI `Context` we
+/// don't have at this layer. Preconfigure TLS with bundled WebPKI roots
+/// instead (no initialization needed); other platforms keep the system
+/// trust store via the platform verifier.
+fn apply_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(target_os = "android")]
+    {
+        match android_client_config() {
+            Ok(config) => return builder.use_preconfigured_tls(config),
+            Err(e) => {
+                eprintln!(
+                    "warning: Android WebPKI TLS config unavailable ({e}); using platform verifier"
+                );
+            }
+        }
+    }
+    builder
+}
+
+#[cfg(target_os = "android")]
+fn android_client_config() -> Result<rustls::ClientConfig, String> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if roots.is_empty() {
+        return Err("no WebPKI root certificates loaded".to_owned());
+    }
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
+}
+
 fn apply_proxy(
     builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
@@ -66,11 +105,13 @@ pub fn build_http2_client_with(
     ip_family: IpFamily,
 ) -> Result<reqwest::Client, reqwest::Error> {
     apply_proxy(
-        reqwest::Client::builder()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .connect_timeout(Duration::from_secs(30)),
+        apply_tls(
+            reqwest::Client::builder()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .connect_timeout(Duration::from_secs(30)),
+        ),
         proxy_url,
         ip_family,
     )?
@@ -86,12 +127,14 @@ pub fn build_http1_client_with(
     ip_family: IpFamily,
 ) -> Result<reqwest::Client, reqwest::Error> {
     apply_proxy(
-        reqwest::Client::builder()
-            .http1_only()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .connect_timeout(Duration::from_secs(30)),
+        apply_tls(
+            reqwest::Client::builder()
+                .http1_only()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .connect_timeout(Duration::from_secs(30)),
+        ),
         proxy_url,
         ip_family,
     )?

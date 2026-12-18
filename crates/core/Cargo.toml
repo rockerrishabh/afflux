@@ -39,3 +39,9 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [target."cfg(unix)".dependencies]
 libc.workspace = true
+
+# Android reqwest uses rustls-platform-verifier, which panics until it is
+# initialized with a JNI Context; bundled WebPKI roots need no init.
+[target.'cfg(target_os = "android")'.dependencies]
+rustls = "0.23"
+webpki-roots = "0.26"

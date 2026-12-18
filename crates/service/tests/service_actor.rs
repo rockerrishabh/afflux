@@ -498,3 +498,78 @@ async fn sealed_headers_survive_service_restart_and_purge_on_completion() {
     }
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn queue_returns_id_before_completion_and_surfaces_probe_errors() {
+    let payload = deterministic_bytes(256 * 1024, 7);
+    let server = start_test_server(payload.clone(), payload.clone())
+        .await
+        .unwrap();
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let lock = DataDirLock::try_acquire(data.path()).unwrap();
+    let service = ServiceHandle::start_with_policy(
+        data.path().to_path_buf(),
+        downloads.path().to_path_buf(),
+        lock,
+        fast_policy(2),
+    )
+    .await
+    .unwrap();
+
+    // Slow body: queue must return after job creation, well before the
+    // transfer completes (the detached `add` waiter would block for the
+    // whole download).
+    let started = std::time::Instant::now();
+    let id = service
+        .queue(AddSpec {
+            url: format!("{}/slow/2", server.base_url()),
+            dir: Some(downloads.path().to_path_buf()),
+            name: Some("payload.bin".to_owned()),
+            segments: 1,
+            rate_limit_bps: None,
+            expected_hash: None,
+            request_headers: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "queue blocked past job creation: {:?}",
+        started.elapsed()
+    );
+    // The job row is created by the runner task queue() just spawned;
+    // poll briefly for it to appear (same pattern as other actor tests).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let jobs = loop {
+        let jobs = service.list().await.unwrap();
+        if !jobs.is_empty() {
+            break jobs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queued job row never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, id);
+    assert_ne!(jobs[0].state, "Complete");
+
+    // Probe failures are returned to the queue caller, not swallowed.
+    let err = service
+        .queue(AddSpec {
+            url: "http://127.0.0.1:1/unreachable.bin".to_owned(),
+            dir: None,
+            name: None,
+            segments: 1,
+            rate_limit_bps: None,
+            expected_hash: None,
+            request_headers: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(!err.is_empty(), "queue probe failure must surface an error");
+
+    service.shutdown().await;
+}
