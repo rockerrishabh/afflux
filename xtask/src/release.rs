@@ -734,14 +734,14 @@ mod tests {
     }
 
     #[test]
-    fn validates_current_repo_versions_for_v011_and_ext() {
+    fn validates_current_repo_versions_for_v012_and_ext() {
         let root = repo_root();
         assert_eq!(
-            validate_tag_against_repo(&root, "v0.1.1").unwrap().kind,
+            validate_tag_against_repo(&root, "v0.1.2").unwrap().kind,
             "app"
         );
         assert_eq!(
-            validate_tag_against_repo(&root, "ext-v0.1.1").unwrap().kind,
+            validate_tag_against_repo(&root, "ext-v0.1.2").unwrap().kind,
             "ext"
         );
         assert_eq!(expected_min_android_version_code("0.1.0").unwrap(), 100);
@@ -777,6 +777,6 @@ mod tests {
         );
         validate_updates_json_str(&json, "0.2.0").expect("generated updates.json must verify");
         let template = fs::read_to_string(root.join("extension/firefox/updates.json")).unwrap();
-        assert!(validate_updates_json_str(&template, "0.1.1").is_err());
+        assert!(validate_updates_json_str(&template, "0.1.2").is_err());
     }
 }

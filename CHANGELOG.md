@@ -6,6 +6,8 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
 ### Added
 - Desktop app now serves the daemon IPC endpoint from its embedded service,
   bundles `afflux-native-host` as a Tauri sidecar in installers, and

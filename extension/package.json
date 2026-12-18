@@ -1,6 +1,6 @@
 {
   "name": "afflux-extension",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Manifest V3 browser extension bridging Firefox and Chromium downloads to Afflux",
   "keywords": [

@@ -38,7 +38,7 @@ codegen-units = 1
 strip = "debuginfo"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.89"

@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-android-ffi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-ipc",
  "afflux-service",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-core",
  "afflux-domain",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-domain",
  "afflux-store",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-ipc",
  "afflux-native-host",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-domain"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "serde",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-domain",
  "libc",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-native-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-ipc",
  "serde",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-service"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-core",
  "afflux-domain",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "afflux-domain",
  "argon2",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-testserver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-updater"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5846,7 +5846,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rand",
  "reqwest",
