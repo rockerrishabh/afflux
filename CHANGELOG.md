@@ -60,6 +60,8 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
   manifests, and extended `cargo xtask release validate-tag` to enforce
   `apps/desktop/package.json` version and Android `versionName` / monotonic
   `versionCode` alignment on `v*` releases.
+- Cleaned up `deny.toml` by removing 5 unused license allowances and adding
+  version-pinned `[bans.skip]` entries for transitive duplicate major versions.
 
 ### Fixed
 - Removed invalid `android:maxSdkVersion="33"` from

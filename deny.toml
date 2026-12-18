@@ -10,19 +10,14 @@ allow = [
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
   "BSD-3-Clause",
   "ISC",
   "Zlib",
   "MPL-2.0",
   "Unicode-3.0",
-  "Unicode-DFS-2016",
   "CDLA-Permissive-2.0",
   "CC0-1.0",
-  "BSL-1.0",
-  "GPL-3.0",
   "GPL-3.0-only",
-  "GPL-3.0-or-later",
   "Unlicense",
 ]
 confidence-threshold = 0.8
@@ -31,6 +26,24 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+skip = [
+  # Legacy major versions pulled in by transitive GUI/crypto/FFI dependencies
+  # (`tauri`, `keyring`, `uniffi`, `aws-lc-sys`, `rustls-platform-verifier`).
+  { crate = "base64", version = "0.21", reason = "pulled in by swift-rs via tauri" },
+  { crate = "getrandom", version = "0.3", reason = "pulled in by rand_core/keyring/tauri deps alongside 0.4" },
+  { crate = "jni", version = "0.21", reason = "pulled in by wry/tao alongside 0.22 in rustls-platform-verifier" },
+  { crate = "jni-sys", version = "0.3", reason = "pulled in by jni 0.21 alongside 0.4" },
+  { crate = "miniz_oxide", version = "0.8", reason = "pulled in by flate2/png deps alongside 0.9" },
+  { crate = "r-efi", version = "5", reason = "pulled in alongside r-efi 7 in getrandom/rand_core deps" },
+  { crate = "syn", version = "2", reason = "pulled in by serde/tokio/tauri proc-macros alongside syn 3" },
+  { crate = "system-deps", version = "7", reason = "pulled in by gtk-sys/webkit2gtk alongside system-deps 9" },
+  { crate = "target-lexicon", version = "0.12", reason = "pulled in alongside 0.13 in uniffi" },
+  { crate = "thiserror", version = "1", reason = "pulled in by tauri/gtk deps alongside 2" },
+  { crate = "thiserror-impl", version = "1", reason = "pulled in by thiserror 1 alongside 2" },
+  { crate = "windows-link", version = "0.2", reason = "pulled in by windows-sys 0.61 alongside 0.101" },
+  { crate = "windows-sys", version = "0.45", reason = "pulled in by older Windows/sys crates alongside 0.101" },
+  { crate = "windows-sys", version = "0.61", reason = "pulled in by tauri/zbus/keyring deps alongside 0.101" },
+]
 
 [sources]
 unknown-registry = "deny"
