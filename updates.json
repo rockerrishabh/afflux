@@ -11,9 +11,9 @@
               "strict_min_version": "142.0"
             }
           },
-          "update_hash": "sha256:7952f3764e1083953edebec5c0228b0470f0adb06a3c487fd4354cde53f2e9dc",
-          "update_link": "https://github.com/rockerrishabh/afflux/releases/download/ext-v0.1.1/afflux-firefox-0.1.1.xpi",
-          "version": "0.1.1"
+          "update_hash": "sha256:a9bc2b51456daa6c674fb8e2419477abb5d183083db83a53c41c9c40a4796c6d",
+          "update_link": "https://github.com/rockerrishabh/afflux/releases/download/ext-v0.1.2/afflux-firefox-0.1.2.xpi",
+          "version": "0.1.2"
         }
       ]
     }
