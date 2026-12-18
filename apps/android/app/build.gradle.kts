@@ -30,7 +30,11 @@ val hasReleaseSigning =
 
 android {
     namespace = "dev.afflux.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
     providers.environmentVariable("ANDROID_NDK_HOME")
         .orNull
         ?.takeIf { it.isNotBlank() }
