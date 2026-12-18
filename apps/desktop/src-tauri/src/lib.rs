@@ -5,11 +5,15 @@
 //! (exclusive `DataDirLock`, same as `affluxd`). If the lock is held — e.g.
 //! a daemon is already running — startup reports the conflict and retries
 //! until the owner exits, then starts automatically; attaching to a running
-//! daemon over IPC is a later milestone.
+//! daemon over IPC is a later milestone. While the embedded service runs it
+//! also serves the daemon IPC endpoint, so the CLI and the bundled native
+//! host (registered on first run) can hand captures to whichever process
+//! owns the data dir.
 
 use afflux_ipc::{DataDirLock, IpcJobView, LockError, data_dir, download_dir};
 use afflux_service::{AddSpec, ServiceEvent, ServiceHandle};
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -177,6 +181,66 @@ async fn start_service() -> Result<ServiceHandle, StartError> {
     .map_err(|e| StartError::Fatal(e.to_string()))
 }
 
+/// File names the bundled `afflux-native-host` sidecar may arrive under:
+/// plain (installed next to the app) and Tauri `externalBin`-suffixed forms.
+const NATIVE_HOST_NAMES: [&str; 6] = [
+    "afflux-native-host.exe",
+    "afflux-native-host",
+    "afflux-native-host-x86_64-pc-windows-msvc.exe",
+    "afflux-native-host-x86_64-unknown-linux-gnu",
+    "afflux-native-host-aarch64-apple-darwin",
+    "afflux-native-host-x86_64-apple-darwin",
+];
+
+/// First non-empty native-host binary found under any of `dirs`. Empty files
+/// are the committed build placeholders (see `src-tauri/binaries/`), never a
+/// usable host.
+fn find_native_host(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in NATIVE_HOST_NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file()
+                && std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0) > 0
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Registers the bundled native host with Firefox/Chromium-family browsers
+/// so the extension can hand captures to this app's embedded service (via
+/// the IPC endpoint it serves). Best-effort: headless/dev builds without a
+/// real sidecar simply skip registration.
+fn register_bundled_native_host(resource_dir: Option<&Path>) {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(dir) = resource_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    let Some(host) = find_native_host(&dirs) else {
+        return;
+    };
+    match afflux_native_host::install::install_native_host(
+        &host,
+        &data_dir(),
+        afflux_native_host::install::BrowserTarget::All,
+        None,
+        None,
+    ) {
+        Ok(report) => eprintln!(
+            "afflux-desktop: registered native host ({} manifest(s))",
+            report.written_manifests.len()
+        ),
+        Err(e) => eprintln!("afflux-desktop: native host registration failed: {e}"),
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -260,6 +324,7 @@ pub fn run() {
                 let _ = tray_handle;
             }
             let error_slot = app.state::<AppState>().startup_error.clone();
+            let resource_dir = app_handle.path().resource_dir().ok();
             tauri::async_runtime::spawn(async move {
                 // Retry while another Afflux process owns the data dir so the
                 // app recovers on its own once that process exits, instead of
@@ -271,25 +336,51 @@ pub fn run() {
                                 *guard = None;
                             }
                             let mut rx = service.subscribe();
+                            let mut shutdown_watch = service.shutdown_watch();
                             if let Ok(mut guard) = slot.lock() {
                                 *guard = Some(service.clone());
                             }
+                            // Serve the same IPC endpoint `affluxd` would, so
+                            // the CLI and native host reach this embedded
+                            // service while the desktop owns the data dir.
+                            let endpoint = afflux_ipc::paths::daemon_endpoint(&data_dir());
+                            let ipc_service = service.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) = afflux_ipc::serve_ipc_endpoint(
+                                    &endpoint,
+                                    afflux_service::ipc_handler(ipc_service),
+                                )
+                                .await
+                                {
+                                    eprintln!("afflux-desktop: IPC endpoint failed: {e}");
+                                }
+                            });
+                            register_bundled_native_host(resource_dir.as_deref());
                             // Re-list so the UI clears any stale startup error.
                             let _ = app_handle.emit("service-event", EventDto::Resync);
                             // Bridge the service event stream into the window.
                             // A lagged receiver resyncs from `list_downloads`.
                             loop {
-                                match rx.recv().await {
-                                    Ok(event) => {
-                                        let _ = app_handle
-                                            .emit("service-event", EventDto::from(&event));
+                                tokio::select! {
+                                    event = rx.recv() => match event {
+                                        Ok(event) => {
+                                            let _ = app_handle
+                                                .emit("service-event", EventDto::from(&event));
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                            let _ = app_handle.emit("service-event", EventDto::Resync);
+                                        }
+                                        Err(_) => break,
+                                    },
+                                    changed = shutdown_watch.changed() => {
+                                        let _ = changed;
+                                        break;
                                     }
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        let _ = app_handle.emit("service-event", EventDto::Resync);
-                                    }
-                                    Err(_) => break,
                                 }
                             }
+                            // Service was shut down (e.g. `afflux stop` over
+                            // IPC): exit instead of idling as a zombie UI.
+                            app_handle.exit(0);
                             break;
                         }
                         Err(StartError::Locked(message)) => {
@@ -381,5 +472,23 @@ mod tests {
             state.handle().map(|_| ()).unwrap_err(),
             "data directory C:\\afflux is already owned by another active Afflux process"
         );
+    }
+
+    #[test]
+    fn find_native_host_skips_empty_placeholders() {
+        let base = std::env::temp_dir().join(format!(
+            "afflux-desktop-native-host-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        std::fs::write(base.join("a/afflux-native-host.exe"), b"").unwrap();
+        std::fs::write(base.join("b/afflux-native-host"), b"real").unwrap();
+        assert_eq!(
+            find_native_host(&[base.join("a"), base.join("b")]),
+            Some(base.join("b/afflux-native-host"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

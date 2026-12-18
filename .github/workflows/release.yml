@@ -222,6 +222,14 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile --filter afflux-desktop
           pnpm build:desktop:ui
+      - name: Build native-host sidecar
+        run: cargo build --release -p afflux-native-host --bin afflux-native-host
+      - name: Stage native-host sidecar (Windows)
+        if: runner.os == 'Windows'
+        run: Copy-Item target/release/afflux-native-host.exe apps/desktop/src-tauri/binaries/afflux-native-host-x86_64-pc-windows-msvc.exe -Force
+      - name: Stage native-host sidecar (Linux)
+        if: runner.os == 'Linux'
+        run: cp target/release/afflux-native-host apps/desktop/src-tauri/binaries/afflux-native-host-x86_64-unknown-linux-gnu
       - name: Build Windows NSIS/MSI bundles
         if: runner.os == 'Windows'
         run: pnpm --filter afflux-desktop tauri build --bundles nsis msi

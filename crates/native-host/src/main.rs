@@ -43,46 +43,42 @@ async fn main() {
                 ..
             } => match validate_capture_message(&msg) {
                 Ok(()) => {
-                    if let Some(exe) = daemon_exe.as_deref() {
-                        let req = IpcRequest::SubmitCapture {
-                            handoff_id: handoff_id.clone(),
-                            url: url.clone(),
-                            filename: filename.clone(),
-                            referrer: referrer.clone(),
-                            user_agent: user_agent.clone(),
-                        };
-                        match forward_with_autolaunch(
-                            &endpoint,
-                            Some(exe),
-                            &[],
-                            &req,
-                            Duration::from_secs(8),
-                        )
-                        .await
-                        {
-                            Ok(IpcResponse::CaptureAccepted { handoff_id }) => {
-                                HostReply::Accepted { handoff_id }
-                            }
-                            Ok(IpcResponse::CaptureRejected { handoff_id, reason }) => {
-                                HostReply::Rejected { handoff_id, reason }
-                            }
-                            Ok(_) => HostReply::Rejected {
-                                handoff_id: handoff_id.clone(),
-                                reason: "unexpected IPC reply".to_owned(),
-                            },
-                            Err(reason) => HostReply::Rejected {
-                                handoff_id: handoff_id.clone(),
-                                reason,
-                            },
+                    // Never accept without a reachable owner: acceptance tells
+                    // the browser to cancel its copy, which would lose the
+                    // download if Afflux never recorded a job. The roundtrip
+                    // succeeds against either a running `affluxd` or the
+                    // desktop app's embedded service; the sibling `affluxd`
+                    // is only auto-launched when neither is reachable.
+                    let req = IpcRequest::SubmitCapture {
+                        handoff_id: handoff_id.clone(),
+                        url: url.clone(),
+                        filename: filename.clone(),
+                        referrer: referrer.clone(),
+                        user_agent: user_agent.clone(),
+                    };
+                    match forward_with_autolaunch(
+                        &endpoint,
+                        daemon_exe.as_deref(),
+                        &[],
+                        &req,
+                        Duration::from_secs(8),
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::CaptureAccepted { handoff_id }) => {
+                            HostReply::Accepted { handoff_id }
                         }
-                    } else {
-                        // Never accept without a daemon: acceptance tells the
-                        // browser to cancel its copy, which would lose the
-                        // download if Afflux never recorded a job.
-                        HostReply::Rejected {
-                            handoff_id: handoff_id.clone(),
-                            reason: "affluxd not found next to native host".to_owned(),
+                        Ok(IpcResponse::CaptureRejected { handoff_id, reason }) => {
+                            HostReply::Rejected { handoff_id, reason }
                         }
+                        Ok(_) => HostReply::Rejected {
+                            handoff_id: handoff_id.clone(),
+                            reason: "unexpected IPC reply".to_owned(),
+                        },
+                        Err(reason) => HostReply::Rejected {
+                            handoff_id: handoff_id.clone(),
+                            reason,
+                        },
                     }
                 }
                 Err(e) => HostReply::Rejected {

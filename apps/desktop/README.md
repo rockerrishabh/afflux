@@ -20,7 +20,11 @@ Data dir and download dir honour the same env vars as the daemon
 `afflux_ipc::paths`), so desktop and `affluxd` share one database —
 but only one process may own it at a time (exclusive `DataDirLock`).
 Stop `affluxd` (`afflux stop`) before launching the desktop app, and
-vice versa.
+vice versa; if the lock is held, the desktop reports the conflict and
+retries startup until the owner exits. Whichever process owns the data
+dir also serves the daemon IPC endpoint, so the CLI and the bundled
+`afflux-native-host` sidecar (registered with browsers on first run)
+reach it either way.
 
 Closing the window hides Afflux to the system tray (the in-process
 service keeps downloading); left-click the tray icon to toggle the
@@ -35,6 +39,11 @@ pnpm test:desktop                   # Vite build + Rust host unit tests
 pnpm build:desktop:nobundle         # executable in target/release/
 pnpm build:desktop                  # + OS installers/bundles
 ```
+
+Installer builds bundle `afflux-native-host` as a Tauri sidecar; the empty
+files under `src-tauri/binaries/` are placeholders for headless cargo
+checks — see `src-tauri/binaries/PLACEHOLDERS.md` for staging the real
+binary before a local bundle build.
 
 `afflux-desktop` is a member of the root Cargo workspace (`Cargo.toml`),
 excluded from `default-members` so headless builds don't require system

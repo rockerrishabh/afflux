@@ -150,7 +150,7 @@ pub fn spawn_hidden_app(executable: &Path, args: &[&str]) -> io::Result<Child> {
     }
 }
 
-/// Forwards an IPC request, auto-launching the hidden tray app if no IPC server is reachable.
+/// Forwards an IPC request, auto-launching `affluxd` if no IPC server is reachable.
 pub async fn forward_with_autolaunch(
     endpoint: &IpcEndpoint,
     app_executable: Option<&Path>,
@@ -162,8 +162,10 @@ pub async fn forward_with_autolaunch(
         return Ok(resp);
     }
 
-    let exe =
-        app_executable.ok_or_else(|| "desktop application executable not configured".to_owned())?;
+    let exe = app_executable.ok_or_else(|| {
+        "no Afflux IPC server reachable and no affluxd executable found next to the native host"
+            .to_owned()
+    })?;
     if !exe.is_file() {
         return Err(format!(
             "desktop application not found at {}",

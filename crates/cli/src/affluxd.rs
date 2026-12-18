@@ -1,8 +1,6 @@
 use afflux_cli::{CliError, daemon_endpoint, data_dir, download_dir};
-use afflux_ipc::{DataDirLock, IpcRequest, IpcResponse, ServiceHandler, serve_ipc_endpoint};
-use afflux_service::{AddSpec, RetryPolicy, ServiceHandle};
-use std::path::PathBuf;
-use std::sync::Arc;
+use afflux_ipc::{DataDirLock, serve_ipc_endpoint};
+use afflux_service::{RetryPolicy, ServiceHandle};
 use std::time::Duration;
 
 /// `affluxd` — Afflux headless daemon.
@@ -81,105 +79,6 @@ async fn run_once() -> Result<i32, CliError> {
     }
 }
 
-fn service_handler(handle: ServiceHandle) -> ServiceHandler {
-    Arc::new(move |req| {
-        let handle = handle.clone();
-        Box::pin(async move {
-            match req {
-                IpcRequest::Ping => IpcResponse::Pong,
-                IpcRequest::Handshake { .. } => IpcResponse::HandshakeOk {
-                    protocol_version: afflux_ipc::PROTOCOL_VERSION,
-                },
-                IpcRequest::AddDownload {
-                    url,
-                    dir,
-                    name,
-                    segments,
-                    rate_limit_bps,
-                    hash_kind,
-                    hash_value,
-                    headers,
-                } => match handle
-                    .add(AddSpec {
-                        url,
-                        dir: dir.map(PathBuf::from),
-                        name,
-                        segments,
-                        rate_limit_bps,
-                        expected_hash: match (hash_kind, hash_value) {
-                            (Some(kind), Some(hex)) => Some((kind, hex)),
-                            _ => None,
-                        },
-                        request_headers: headers,
-                    })
-                    .await
-                {
-                    Ok(job) => IpcResponse::ServiceJob { job },
-                    Err(reason) => IpcResponse::ServiceError { reason },
-                },
-                IpcRequest::ListDownloads => match handle.list().await {
-                    Ok(jobs) => IpcResponse::ServiceJobList { jobs },
-                    Err(reason) => IpcResponse::ServiceError { reason },
-                },
-                IpcRequest::PauseDownload { id } => match handle.pause(id).await {
-                    Ok(job) => IpcResponse::ServiceJob { job },
-                    Err(reason) => IpcResponse::ServiceError { reason },
-                },
-                IpcRequest::ResumeDownload {
-                    id,
-                    rate_limit_bps,
-                    hash_kind,
-                    hash_value,
-                    url,
-                } => {
-                    match handle
-                        .resume(
-                            id,
-                            rate_limit_bps,
-                            match (hash_kind, hash_value) {
-                                (Some(kind), Some(hex)) => Some((kind, hex)),
-                                _ => None,
-                            },
-                            url,
-                        )
-                        .await
-                    {
-                        Ok(job) => IpcResponse::ServiceJob { job },
-                        Err(reason) => IpcResponse::ServiceError { reason },
-                    }
-                }
-                IpcRequest::RemoveDownload { id } => match handle.remove(id).await {
-                    Ok(job) => IpcResponse::ServiceJob { job },
-                    Err(reason) => IpcResponse::ServiceError { reason },
-                },
-                IpcRequest::Shutdown => {
-                    handle.shutdown().await;
-                    IpcResponse::ShutdownOk
-                }
-                IpcRequest::SubmitCapture {
-                    handoff_id,
-                    url,
-                    filename,
-                    ..
-                } => {
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
-                        IpcResponse::CaptureRejected {
-                            handoff_id,
-                            reason: "unsupported URL scheme".to_owned(),
-                        }
-                    } else {
-                        match handle.capture(url, filename).await {
-                            Ok(_) => IpcResponse::CaptureAccepted { handoff_id },
-                            Err(reason) => IpcResponse::CaptureRejected { handoff_id, reason },
-                        }
-                    }
-                }
-                IpcRequest::AbortProvisional { handoff_id } => IpcResponse::Aborted { handoff_id },
-            }
-        })
-    })
-}
-
 async fn run_daemon() -> Result<i32, CliError> {
     let dir = data_dir();
     std::fs::create_dir_all(dir.join("staging"))?;
@@ -193,7 +92,7 @@ async fn run_daemon() -> Result<i32, CliError> {
     std::fs::write(&pid_path, std::process::id().to_string())?;
     let endpoint = daemon_endpoint(&dir);
     let mut shutdown_watch = handle.shutdown_watch();
-    let serve = serve_ipc_endpoint(&endpoint, service_handler(handle.clone()));
+    let serve = serve_ipc_endpoint(&endpoint, afflux_service::ipc_handler(handle.clone()));
 
     println!("affluxd: serving (pid {})", std::process::id());
     tokio::select! {

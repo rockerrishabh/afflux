@@ -6,6 +6,14 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
 
 ## [Unreleased]
 
+### Added
+- Desktop app now serves the daemon IPC endpoint from its embedded service,
+  bundles `afflux-native-host` as a Tauri sidecar in installers, and
+  registers it with browsers on first run; the native host no longer
+  requires a sibling `affluxd` when an IPC server is already reachable.
+- Desktop service startup retries while another Afflux process owns the
+  data dir and surfaces the real startup error in the UI.
+
 ## [0.1.1] - 2026-12-18
 
 ### Changed

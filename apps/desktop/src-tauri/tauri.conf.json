@@ -27,6 +27,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/afflux-native-host"],
     "publisher": "Rishabh Kumar",
     "homepage": "https://github.com/rockerrishabh/afflux",
     "copyright": "Copyright (C) 2026 Rishabh Kumar",

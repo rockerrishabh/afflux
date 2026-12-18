@@ -24,6 +24,7 @@ tauri-build.workspace = true
 
 [dependencies]
 afflux-ipc.workspace = true
+afflux-native-host.workspace = true
 afflux-service.workspace = true
 serde.workspace = true
 serde_json.workspace = true
