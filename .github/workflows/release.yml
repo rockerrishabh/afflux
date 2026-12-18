@@ -217,10 +217,10 @@ jobs:
           pnpm build:desktop:ui
       - name: Build Windows NSIS/MSI bundles
         if: runner.os == 'Windows'
-        run: pnpm --filter afflux-desktop tauri build --bundles nsis,msi
+        run: pnpm --filter afflux-desktop tauri build --bundles nsis msi
       - name: Build Linux AppImage/deb bundles
         if: runner.os == 'Linux'
-        run: pnpm --filter afflux-desktop tauri build --bundles appimage,deb
+        run: pnpm --filter afflux-desktop tauri build --bundles appimage deb
       - name: Stage Desktop bundles
         shell: bash
         run: |
