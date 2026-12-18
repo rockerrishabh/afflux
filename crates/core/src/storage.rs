@@ -167,6 +167,32 @@ pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOut
                 Ok(PublishOutcome::Published)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PublishOutcome::Conflict),
+            // Some filesystems (e.g. Android FUSE) reject link(2) outright
+            // even within one directory. Fall back to rename after
+            // re-checking the destination is still absent; the tiny race
+            // window is preferable to never being able to publish there.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                if dest.exists() {
+                    Ok(PublishOutcome::Conflict)
+                } else {
+                    match std::fs::rename(src, dest) {
+                        Ok(()) => Ok(PublishOutcome::Published),
+                        Err(rename_err)
+                            if rename_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            Ok(PublishOutcome::Conflict)
+                        }
+                        Err(rename_err) => Err(rename_err),
+                    }
+                }
+            }
             Err(e) => Err(e),
         }
     }

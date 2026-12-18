@@ -126,6 +126,55 @@ fn finalize_publishes_staging_file_to_destination() {
     assert_eq!(store.job_state(dl).unwrap(), Some(JobState::Complete));
 }
 
+#[test]
+fn finalize_io_error_marks_job_failed_not_finalizing() {
+    let dir = tempdir().unwrap();
+    let staging = dir.path().join("job.part");
+    std::fs::write(&staging, vec![7u8; 100]).unwrap();
+    // Destination parent is a regular file, so publishing must fail.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    let dest = blocker.join("job.bin");
+
+    let dl = DownloadId(4);
+    let generation = Generation(1);
+    let segs = partition_static(dl, generation, 100, 1);
+    let identity = RepresentationIdentity {
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
+        total_len: Some(100),
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let staging_str = staging.to_string_lossy().into_owned();
+    let dest_str = dest.to_string_lossy().into_owned();
+    store
+        .create_http_job(&NewHttpJob {
+            download_id: dl,
+            generation,
+            url: "http://example/file",
+            identity: &identity,
+            expected_hash: None,
+            staging_path: &staging_str,
+            destination_path: &dest_str,
+            segments: &segs,
+        })
+        .unwrap();
+    let intent = FinalizationIntent {
+        download_id: dl,
+        generation,
+        staging_path: staging_str,
+        destination_path: dest_str,
+        expected_len: 100,
+        sha256_hex: None,
+        collision_policy: CollisionPolicy::FailOnConflict,
+    };
+    store.record_finalization_intent(&intent).unwrap();
+    assert_eq!(store.job_state(dl).unwrap(), Some(JobState::Finalizing));
+
+    assert!(finalize_intent(&mut store, &intent).is_err());
+    assert_eq!(store.job_state(dl).unwrap(), Some(JobState::Failed));
+}
+
 #[tokio::test]
 async fn hash_verification_passes_and_mismatch_fails() {
     use afflux_core::{HashKind, compute_hash_file};

@@ -92,6 +92,23 @@ pub fn compute_hash_file(kind: HashKind, path: &Path) -> Result<String, EngineEr
 }
 
 pub fn finalize_intent(store: &mut Store, intent: &FinalizationIntent) -> Result<(), EngineError> {
+    match finalize_intent_inner(store, intent) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Never strand the job in `Finalizing`: later applies (runner
+            // retries, startup reconciliation) only resume from a terminal
+            // or resumable state, so an errored finalize must land in
+            // `Failed` where the user can see and retry it.
+            let _ = store.set_job_state(intent.download_id, intent.generation, JobState::Failed);
+            Err(e)
+        }
+    }
+}
+
+fn finalize_intent_inner(
+    store: &mut Store,
+    intent: &FinalizationIntent,
+) -> Result<(), EngineError> {
     let staging = Path::new(&intent.staging_path);
     let dest = Path::new(&intent.destination_path);
 
@@ -136,7 +153,13 @@ pub fn finalize_intent(store: &mut Store, intent: &FinalizationIntent) -> Result
                     ));
                     let copied = (|| -> std::io::Result<bool> {
                         std::fs::copy(staging, &tmp)?;
-                        std::fs::File::open(&tmp)?.sync_all()?;
+                        // Sync through a writable handle: `fsync` on a
+                        // read-only fd fails on Android/FUSE external
+                        // storage, which aborted every cross-device publish.
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&tmp)?
+                            .sync_all()?;
                         verify_file(&tmp, intent.expected_len, intent.sha256_hex.as_deref())
                     })();
                     match copied {
