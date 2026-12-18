@@ -89,43 +89,6 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-pub async fn handle_ipc_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-) -> Result<(), TransportError> {
-    handshake(&mut stream).await?;
-    while let Ok(req) = read_frame::<_, IpcRequest>(&mut stream).await {
-        let resp = match req {
-            IpcRequest::Ping => IpcResponse::Pong,
-            IpcRequest::SubmitCapture {
-                handoff_id, url, ..
-            } => {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    IpcResponse::CaptureAccepted { handoff_id }
-                } else {
-                    IpcResponse::CaptureRejected {
-                        handoff_id,
-                        reason: "unsupported URL scheme".to_owned(),
-                    }
-                }
-            }
-            IpcRequest::AbortProvisional { handoff_id } => IpcResponse::Aborted { handoff_id },
-            IpcRequest::Handshake { .. } => IpcResponse::HandshakeOk {
-                protocol_version: PROTOCOL_VERSION,
-            },
-            IpcRequest::AddDownload { .. }
-            | IpcRequest::ListDownloads
-            | IpcRequest::PauseDownload { .. }
-            | IpcRequest::ResumeDownload { .. }
-            | IpcRequest::RemoveDownload { .. }
-            | IpcRequest::Shutdown => IpcResponse::ServiceError {
-                reason: "service commands not supported by probe daemon".to_owned(),
-            },
-        };
-        write_frame(&mut stream, &resp).await?;
-    }
-    Ok(())
-}
-
 pub type ServiceHandler = std::sync::Arc<
     dyn Fn(IpcRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = IpcResponse> + Send>>
         + Send
@@ -239,12 +202,26 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn gate4_local_ipc_handshake_and_capture_roundtrip() {
+    async fn local_ipc_handshake_and_capture_roundtrip() {
         let dir = tempdir().unwrap();
         let _lock = DataDirLock::try_acquire(dir.path()).unwrap();
         let tag = format!("test-{}", std::process::id());
         let endpoint = IpcEndpoint::for_data_dir(dir.path(), &tag);
         let (ready_tx, ready_rx) = oneshot::channel();
+
+        let handler: ServiceHandler = std::sync::Arc::new(|req| {
+            Box::pin(async move {
+                match req {
+                    IpcRequest::Ping => IpcResponse::Pong,
+                    IpcRequest::SubmitCapture { handoff_id, .. } => {
+                        IpcResponse::CaptureAccepted { handoff_id }
+                    }
+                    _ => IpcResponse::ServiceError {
+                        reason: "unexpected request".to_owned(),
+                    },
+                }
+            })
+        });
 
         let server_ep = endpoint.clone();
         let srv = tokio::spawn(async move {
@@ -261,8 +238,9 @@ mod tests {
                     server.connect().await.unwrap();
                     let next = ServerOptions::new().create(&name).unwrap();
                     let conn = std::mem::replace(&mut server, next);
+                    let handler = std::sync::Arc::clone(&handler);
                     tokio::spawn(async move {
-                        let _ = handle_ipc_stream(conn).await;
+                        let _ = handle_service_stream(conn, handler).await;
                     });
                 }
             }
@@ -275,8 +253,9 @@ mod tests {
                 let _ = ready_tx.send(());
                 for _ in 0..2 {
                     let (conn, _) = listener.accept().await.unwrap();
+                    let handler = std::sync::Arc::clone(&handler);
                     tokio::spawn(async move {
-                        let _ = handle_ipc_stream(conn).await;
+                        let _ = handle_service_stream(conn, handler).await;
                     });
                 }
             }

@@ -3,10 +3,21 @@
   "name": "Afflux Download Manager",
   "version": "0.1.0",
   "description": "Capture downloads into Afflux.",
+  "homepage_url": "https://github.com/rockerrishabh/afflux",
+  "icons": {
+    "16": "icons/mark-16.png",
+    "32": "icons/mark-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz7oEz9AVD3nmIEijRjVnIO0uq9cM6oxnljx4xudF7s0s3p9rT/3oXuVOY8Al+obHiLr7X6l9afIiUHEprKrYebdZ606pxZQY2jW2q4Jjh6PIq3ksuC8CkUJNw6uzAbIwVG/E4jqxpZy2PcGGW7ky62EzDBv+c0DInr809r63eBKdn7pjhWNGD/x6dhYpIc1E2TK1uQtM5o025k93cSSVIcbA8U19o3STCgX0mnh+EjljtNUdySUHFjl8y9eqRynFHSkVvT2dqYCXM9dTth0/T7UwDYavCy2NwxnRssjs3hjq1gKc11gSOJvGhcY4iQbVUX9KPmI/Bo2b02FT8VMRrwIDAQAB",
   "permissions": ["downloads", "nativeMessaging", "storage", "cookies", "contextMenus"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {
+    "default_icon": {
+      "16": "icons/mark-16.png",
+      "32": "icons/mark-32.png"
+    },
     "default_title": "Afflux"
   },
   "background": {

@@ -1,155 +1,31 @@
 pub use crate::finalize::{HashKind, compute_hash_file, finalize_intent};
+pub use crate::options::{
+    CursorCommit, CursorSink, DownloadOptions, DownloadOutcome, EngineError, ProgressCallback,
+    SegmentedDownloadRequest, UNBOUNDED_END,
+};
 use crate::probe::effective_client;
 pub use crate::probe::{
     IpFamily, ProbeResult, build_http1_client, build_http1_client_with, build_http2_client,
     build_http2_client_with, parse_header_pairs_json, probe, probe_with,
 };
-use crate::rate_limit::TokenBucket;
 use crate::segment::{SegmentTask, download_one_segment};
-use crate::storage::{FencedWriter, OsFileTarget, WriterError};
+use crate::storage::{FencedWriter, OsFileTarget};
 use afflux_domain::http::RepresentationIdentity;
 use afflux_domain::segment::partition_static;
 use afflux_domain::{
-    CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, SegmentLease,
+    CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, SegmentId, SegmentLease,
 };
-use afflux_store::{NewHttpJob, Store, StoreError};
+use afflux_store::{NewHttpJob, Store};
 use reqwest::header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use thiserror::Error;
 use tokio::sync::Semaphore;
 
-#[derive(Debug, Error)]
-pub enum EngineError {
-    #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("writer error: {0}")]
-    Writer(#[from] WriterError),
-    #[error("store error: {0}")]
-    Store(#[from] StoreError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("server representation invalidated: {0}")]
-    RepresentationInvalidated(String),
-    #[error("unexpected response status {0}")]
-    UnexpectedStatus(u16),
-    #[error("checksum mismatch")]
-    ChecksumMismatch,
-    #[error("insufficient free space: needed {needed} bytes, available {available} bytes")]
-    InsufficientSpace { needed: u64, available: u64 },
-    #[error("download paused")]
-    Paused,
-    #[error("stall timeout after {0:?} without data")]
-    Stalled(Duration),
-    #[error("job not found: {0:?}")]
-    JobNotFound(afflux_domain::DownloadId),
-}
-
-/// Sentinel `end_exclusive` for unknown-length single-stream segments.
-pub const UNBOUNDED_END: u64 = i64::MAX as u64;
-
-pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
-
-/// A cursor-commit request handed to the service actor (see
-/// `DownloadOptions::cursor_sink`). The receiver commits through its
-/// single writer connection and replies on the included oneshot.
-pub struct CursorCommit {
-    pub download_id: afflux_domain::DownloadId,
-    pub generation: afflux_domain::Generation,
-    pub updates: Vec<(afflux_domain::SegmentId, u64)>,
-    pub reply: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
-}
-
-/// Channel type for cursor commits. When set on `DownloadOptions`,
-/// checkpoint snapshots are handed to the sink (awaited asynchronously)
-/// instead of committing through the engine's own `Store` connection —
-/// the service actor uses this to serialize all cursor commits through
-/// its single writer connection.
-pub type CursorSink = tokio::sync::mpsc::Sender<CursorCommit>;
-
-#[derive(Clone)]
-pub struct DownloadOptions {
-    pub segments_count: u32,
-    pub per_origin_limit: usize,
-    pub checkpoint_interval: Duration,
-    pub stall_timeout: Duration,
-    /// Per-download body-read rate limit (bytes/second).
-    pub rate_limiter: Option<Arc<TokenBucket>>,
-    /// Global body-read rate limit shared across downloads (bytes/second).
-    pub global_limiter: Option<Arc<TokenBucket>>,
-    /// Per-connection (per-segment) rate limit in bytes/second; each segment
-    /// task gets its own bucket at this rate.
-    pub connection_rate_bps: Option<u64>,
-    /// Expected content hash verified (streaming) after download, before finalize.
-    pub expected_hash: Option<(HashKind, String)>,
-    /// Force the ALPN-negotiated HTTP/2 client instead of HTTP/1.1.
-    /// HTTP/1.1 remains the default; servers explicitly rejecting it (505)
-    /// automatically switch via `ProbeResult::requires_http2`.
-    pub force_http2: bool,
-    /// Preferred IP family for internally-built clients (HTTP/2
-    /// fallback); callers building the primary client should pass the
-    /// same family via `build_http*_client_with`.
-    pub ip_family: crate::probe::IpFamily,
-    /// Proxy URL for internally-built clients (HTTP/2 fallback). The
-    /// primary client is caller-built; callers should build it with the
-    /// same proxy via `build_http*_client_with`. Supports credentials in
-    /// URL userinfo (never logged).
-    pub proxy_url: Option<String>,
-    /// Extra request headers (e.g. Authorization, Cookie) sent on probe
-    /// and segment requests. Engine-managed headers are rejected by
-    /// `parse_header_pairs_json` at config edges. Values are secrets —
-    /// never log them.
-    pub request_headers: Vec<(String, String)>,
-    /// Optional cursor-commit sink (see `CursorSink`); `None` commits
-    /// directly through the engine's own store connection.
-    pub cursor_sink: Option<CursorSink>,
-    /// Async progress channel (bytes_committed, total_len); lossy try_send.
-    pub progress_tx: Option<tokio::sync::mpsc::Sender<(u64, Option<u64>)>>,
-    pub cancel: Arc<AtomicBool>,
-    pub on_progress: Option<ProgressCallback>,
-}
-
-impl Default for DownloadOptions {
-    fn default() -> Self {
-        Self {
-            segments_count: 8,
-            per_origin_limit: 8,
-            checkpoint_interval: Duration::from_secs(1),
-            stall_timeout: Duration::from_secs(30),
-            rate_limiter: None,
-            global_limiter: None,
-            connection_rate_bps: None,
-            expected_hash: None,
-            force_http2: false,
-            ip_family: crate::probe::IpFamily::Any,
-            proxy_url: None,
-            request_headers: Vec::new(),
-            cursor_sink: None,
-            progress_tx: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            on_progress: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadOutcome {
-    Completed(u64),
-    Paused(u64),
-    DestinationConflict(u64),
-}
-
-impl DownloadOutcome {
-    #[must_use]
-    pub fn bytes(self) -> u64 {
-        match self {
-            Self::Completed(b) | Self::Paused(b) | Self::DestinationConflict(b) => b,
-        }
-    }
-}
+/// Minimum remaining tail worth splitting (dynamic segmentation).
+const MIN_SPLIT_REMAINING: u64 = 1024 * 1024;
 
 fn failpoint_hit(name: &str) -> bool {
     std::env::var("AFFLUX_FAILPOINT").ok().as_deref() == Some(name)
@@ -199,19 +75,9 @@ pub async fn probe_representation(
     Ok((result.identity, result.accepts_ranges))
 }
 
-pub struct SegmentedDownloadRequest<'a> {
-    pub download_id: DownloadId,
-    pub generation: Generation,
-    pub url: &'a str,
-    pub staging_path: &'a Path,
-    pub destination_path: &'a Path,
-    pub segments_count: u32,
-    pub per_origin_limit: usize,
-}
-
 fn leases_for(
-    download_id: afflux_domain::DownloadId,
-    generation: afflux_domain::Generation,
+    download_id: DownloadId,
+    generation: Generation,
     identity: &RepresentationIdentity,
     accepts_ranges: bool,
     segments_count: u32,
@@ -227,7 +93,7 @@ fn leases_for(
         }
         None => vec![SegmentLease {
             download_id,
-            segment_id: afflux_domain::SegmentId(0),
+            segment_id: SegmentId(0),
             generation,
             start: 0,
             end_exclusive: UNBOUNDED_END,
@@ -238,8 +104,8 @@ fn leases_for(
 
 #[derive(Clone)]
 struct RunSpec {
-    download_id: afflux_domain::DownloadId,
-    generation: afflux_domain::Generation,
+    download_id: DownloadId,
+    generation: Generation,
     url: String,
     prior_identity: RepresentationIdentity,
     leases: Vec<SegmentLease>,
@@ -320,7 +186,7 @@ pub async fn download_segmented(
 pub async fn resume_segmented(
     client: &reqwest::Client,
     store: &mut Store,
-    download_id: afflux_domain::DownloadId,
+    download_id: DownloadId,
     opts: &DownloadOptions,
 ) -> Result<DownloadOutcome, EngineError> {
     let stored = store
@@ -347,10 +213,7 @@ pub async fn resume_segmented(
         });
     }
 
-    // Staging must physically support the persisted checkpoint: a deleted or
-    // truncated `.part` would otherwise be re-extended with zero-filled holes
-    // inside supposedly-committed ranges. Bounded stages are allocated to
-    // exactly `total_len` at creation, so any other length means tampering.
+    // Staging must physically support persisted checkpoints.
     let staging_meta = std::fs::metadata(&stored.staging_path).ok();
     let max_cursor = stored
         .segments
@@ -380,9 +243,7 @@ pub async fn resume_segmented(
             && (total_changed
                 || !stored.identity.matches_equivalent(&probed.identity)
                 || !probed.identity.has_trustworthy_range_validator()));
-    let new_gen = afflux_domain::Generation(stored.generation.0 + 1);
-    // committed == 0 (e.g. browser-capture placeholder rows) repartitions
-    // from the fresh probe instead of keeping placeholder segments.
+    let new_gen = Generation(stored.generation.0 + 1);
     let leases = if restart || stored.segments.is_empty() || committed == 0 {
         leases_for(
             download_id,
@@ -401,7 +262,7 @@ pub async fn resume_segmented(
             })
             .collect()
     };
-    // Effective hash: caller-supplied wins, else the persisted expectation.
+
     let mut effective_opts = opts.clone();
     if effective_opts.expected_hash.is_none() {
         effective_opts.expected_hash = stored
@@ -455,10 +316,8 @@ async fn run_segments(
     spec: RunSpec,
     opts: &DownloadOptions,
 ) -> Result<DownloadOutcome, EngineError> {
-    match run_segments_inner(client, store, spec.clone(), opts, true).await {
+    match run_segments_inner(client, store, spec.clone(), opts).await {
         Err(err @ EngineError::RepresentationInvalidated(_)) => {
-            // One controlled restart: re-probe, reset segments at a new
-            // generation, discard the staging file, and run fresh.
             let Ok(probed) = probe_with(
                 client,
                 &spec.url,
@@ -470,7 +329,7 @@ async fn run_segments(
             else {
                 return Err(err);
             };
-            let new_gen = afflux_domain::Generation(spec.generation.0 + 1);
+            let new_gen = Generation(spec.generation.0 + 1);
             let leases = leases_for(
                 spec.download_id,
                 new_gen,
@@ -512,7 +371,6 @@ async fn run_segments(
                     ..spec
                 },
                 opts,
-                false,
             )
             .await
         }
@@ -520,16 +378,12 @@ async fn run_segments(
     }
 }
 
-/// One checkpoint cycle: sync the writer, then commit the snapshot either
-/// directly (own store) or via the actor cursor sink (async round-trip —
-/// never block the runtime thread waiting on the actor). Failpoints for
-/// the 100-kill suite sit exactly on the sync/commit boundary.
 async fn checkpoint_now(
     store: &mut Store,
     writer: &FencedWriter,
     spec: &RunSpec,
     opts: &DownloadOptions,
-) -> Result<Vec<(afflux_domain::SegmentId, u64)>, EngineError> {
+) -> Result<Vec<(SegmentId, u64)>, EngineError> {
     let snap = writer.sync_barrier()?;
     if failpoint_hit("after-sync-before-commit") {
         std::process::exit(137);
@@ -554,15 +408,7 @@ async fn checkpoint_now(
     if failpoint_hit("after-commit") {
         std::process::exit(137);
     }
-    let starts: HashMap<afflux_domain::SegmentId, u64> = spec
-        .leases
-        .iter()
-        .map(|l| (l.segment_id, l.start))
-        .collect();
-    let bytes: u64 = snap
-        .iter()
-        .map(|(id, c)| c.saturating_sub(starts.get(id).copied().unwrap_or(0)))
-        .sum();
+    let bytes = committed_bytes(&spec.leases, &snap);
     if let Some(cb) = &opts.on_progress {
         cb(bytes, spec.total_len);
     }
@@ -572,268 +418,130 @@ async fn checkpoint_now(
     Ok(snap)
 }
 
-/// Minimum remaining tail worth splitting (dynamic segmentation).
-const MIN_SPLIT_REMAINING: u64 = 1024 * 1024;
+fn committed_bytes(leases: &[SegmentLease], snap: &[(SegmentId, u64)]) -> u64 {
+    let snap_map: HashMap<SegmentId, u64> = snap.iter().copied().collect();
+    leases
+        .iter()
+        .map(|l| {
+            snap_map
+                .get(&l.segment_id)
+                .copied()
+                .unwrap_or(l.committed_cursor)
+                .saturating_sub(l.start)
+        })
+        .sum()
+}
 
-async fn run_segments_inner(
-    client: &reqwest::Client,
-    store: &mut Store,
-    mut spec: RunSpec,
-    opts: &DownloadOptions,
-    _allow_restart: bool,
-) -> Result<DownloadOutcome, EngineError> {
-    // Free-space pre-flight for bounded downloads: fail before allocating
-    // the sparse `.part` when the staging volume cannot hold the remainder.
-    if let Some(total) = spec.total_len
-        && let Some(dir) = spec.staging_path.parent()
-    {
-        let current = std::fs::metadata(&spec.staging_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let needed = total.saturating_sub(current);
-        if needed > 0
-            && let Some(available) = crate::storage::free_space_bytes(dir)
-            && available < needed
-        {
-            let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
-            return Err(EngineError::InsufficientSpace { needed, available });
-        }
-    }
+type SegmentHandles = Vec<(SegmentId, tokio::task::JoinHandle<Result<(), EngineError>>)>;
 
-    let target = match spec.total_len {
-        Some(total) => OsFileTarget::open_or_create(&spec.staging_path, total)?,
-        None => OsFileTarget::open_growing(&spec.staging_path, spec.truncate_staging)?,
-    };
-    let writer = Arc::new(FencedWriter::spawn(
-        spec.download_id,
-        spec.leases.clone(),
-        target,
-        16 * 1024 * 1024,
-    ));
-    let origin_sem = Arc::new(Semaphore::new(opts.per_origin_limit.max(1)));
+struct SplitContext<'a> {
+    client: &'a reqwest::Client,
+    store: &'a mut Store,
+    writer: &'a Arc<FencedWriter>,
+    spec: &'a mut RunSpec,
+    opts: &'a DownloadOptions,
+    origin_sem: &'a Arc<Semaphore>,
+    handles: &'a mut SegmentHandles,
+    end_overrides: &'a mut HashMap<SegmentId, Arc<AtomicU64>>,
+    max_segments: usize,
+}
 
-    let mut handles: Vec<(
-        afflux_domain::SegmentId,
-        tokio::task::JoinHandle<Result<(), EngineError>>,
-    )> = Vec::new();
-    let mut end_overrides: HashMap<afflux_domain::SegmentId, Arc<AtomicU64>> = HashMap::new();
-    for lease in &spec.leases {
-        if lease.committed_cursor >= lease.end_exclusive {
-            continue;
-        }
-        let end_override = Arc::new(AtomicU64::new(lease.end_exclusive));
-        end_overrides.insert(lease.segment_id, Arc::clone(&end_override));
-        handles.push((
-            lease.segment_id,
-            tokio::spawn(download_one_segment(
-                client.clone(),
-                SegmentTask {
-                    url: spec.url.clone(),
-                    prior: spec.prior_identity.clone(),
-                    accepts_ranges: spec.accepts_ranges,
-                    lease: *lease,
-                    end_override,
-                    writer: Arc::clone(&writer),
-                    origin_sem: Arc::clone(&origin_sem),
-                    opts: opts.clone(),
-                },
-            )),
-        ));
-    }
-
-    // (checkpointing factored into checkpoint_now below)
-
-    let mut tick = tokio::time::interval(opts.checkpoint_interval.max(Duration::from_millis(10)));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = tick.tick().await;
-    // Checkpoint failures are never silently swallowed: three consecutive
-    // failures abort the run (tasks are cancelled) and surface as an error
-    // with the job marked Failed, instead of losing unbounded progress.
-    let mut checkpoint_failures: u32 = 0;
-    let mut checkpoint_error: Option<EngineError> = None;
-    // Dynamic segmentation (split-on-complete): when a segment finishes
-    // while another still has a large tail, carve the tail into a new
-    // segment so idle connections join the remaining work. Bounded,
-    // range-capable downloads only.
-    let split_enabled = spec.total_len.is_some() && spec.accepts_ranges;
-    let max_segments = (opts.segments_count as usize)
-        .saturating_mul(4)
-        .clamp(8, 64)
-        .max(spec.leases.len());
-    let mut split_error: Option<EngineError> = None;
-    while !handles.iter().all(|(_, h)| h.is_finished()) {
-        tokio::select! {
-            _ = tick.tick() => {
-                match checkpoint_now(store, &writer, &spec, opts).await {
-                    Ok(snap) => {
-                        checkpoint_failures = 0;
-                        if split_enabled && split_error.is_none() && !opts.cancel.load(Ordering::Relaxed) {
-                            let snap_map: HashMap<afflux_domain::SegmentId, u64> =
-                                snap.iter().copied().collect();
-                            let completed_count = spec.leases.iter().filter(|l| {
-                                snap_map.get(&l.segment_id).copied().unwrap_or(l.committed_cursor)
-                                    >= l.end_exclusive
-                            }).count();
-                            let mut splits_left = completed_count;
-                            while splits_left > 0 && spec.leases.len() < max_segments {
-                                let donor_id = spec.leases.iter()
-                                    .filter(|l| !handles.iter().any(|(id, h)| *id == l.segment_id && h.is_finished()))
-                                    .filter_map(|l| {
-                                        let cursor = snap_map.get(&l.segment_id).copied()
-                                            .unwrap_or(l.committed_cursor);
-                                        let remaining = l.end_exclusive.saturating_sub(cursor);
-                                        (remaining >= MIN_SPLIT_REMAINING).then_some((l.segment_id, remaining))
-                                    })
-                                    .max_by_key(|(_, remaining)| *remaining)
-                                    .map(|(id, _)| id);
-                                let Some(donor_id) = donor_id else { break };
-                                let split = match writer.split_segment(
-                                    spec.generation, donor_id, MIN_SPLIT_REMAINING,
-                                ) {
-                                    Ok(Some(split)) => split,
-                                    Ok(None) => break,
-                                    Err(e) => {
-                                        split_error = Some(EngineError::Writer(e));
-                                        opts.cancel.store(true, Ordering::Relaxed);
-                                        break;
-                                    }
-                                };
-                                if let Err(e) = store.split_segment_lease(
-                                    spec.download_id,
-                                    spec.generation,
-                                    split.donor_segment_id,
-                                    split.donor_new_end,
-                                    &split.new_lease,
-                                ) {
-                                    // Writer/runtime have diverged from the DB;
-                                    // abort this run. Resume replays from DB
-                                    // leases and re-downloads any in-memory-only
-                                    // tail writes idempotently.
-                                    split_error = Some(EngineError::Store(e));
-                                    opts.cancel.store(true, Ordering::Relaxed);
-                                    break;
-                                }
-                                for l in &mut spec.leases {
-                                    if l.segment_id == split.donor_segment_id {
-                                        l.end_exclusive = split.donor_new_end;
-                                    }
-                                }
-                                if let Some(ov) = end_overrides.get(&split.donor_segment_id) {
-                                    ov.store(split.donor_new_end, Ordering::Relaxed);
-                                }
-                                let new_override =
-                                    Arc::new(AtomicU64::new(split.new_lease.end_exclusive));
-                                end_overrides
-                                    .insert(split.new_lease.segment_id, Arc::clone(&new_override));
-                                spec.leases.push(split.new_lease);
-                                handles.push((
-                                    split.new_lease.segment_id,
-                                    tokio::spawn(download_one_segment(
-                                        client.clone(),
-                                        SegmentTask {
-                                            url: spec.url.clone(),
-                                            prior: spec.prior_identity.clone(),
-                                            accepts_ranges: spec.accepts_ranges,
-                                            lease: split.new_lease,
-                                            end_override: new_override,
-                                            writer: Arc::clone(&writer),
-                                            origin_sem: Arc::clone(&origin_sem),
-                                            opts: opts.clone(),
-                                        },
-                                    )),
-                                ));
-                                splits_left -= 1;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        checkpoint_failures += 1;
-                        if checkpoint_failures >= 3 && checkpoint_error.is_none() {
-                            checkpoint_error = Some(err);
-                            opts.cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-        }
-    }
-
-    let mut first_err: Option<EngineError> = None;
-    for (_, h) in handles {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(join_err) => {
-                if first_err.is_none() {
-                    first_err = Some(EngineError::Io(std::io::Error::other(join_err)));
-                }
-            }
-        }
-    }
-
-    if let Some(err) = checkpoint_error.or(split_error) {
-        let _ = checkpoint_now(store, &writer, &spec, opts).await;
-        drop(writer);
-        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
-        return Err(err);
-    }
-
-    let snap = checkpoint_now(store, &writer, &spec, opts).await?;
-    let snap_map: HashMap<afflux_domain::SegmentId, u64> = snap.into_iter().collect();
-    drop(writer);
-
-    let bounded_complete = spec.total_len.is_some()
-        && spec.leases.iter().all(|l| {
+fn split_largest_segments(
+    ctx: SplitContext<'_>,
+    snap: &[(SegmentId, u64)],
+) -> Result<(), EngineError> {
+    let snap_map: HashMap<SegmentId, u64> = snap.iter().copied().collect();
+    let mut splits_left = ctx
+        .spec
+        .leases
+        .iter()
+        .filter(|l| {
             snap_map
                 .get(&l.segment_id)
                 .copied()
                 .unwrap_or(l.committed_cursor)
                 >= l.end_exclusive
-        });
-    let paused = opts.cancel.load(Ordering::Relaxed) && !bounded_complete;
-    if paused || matches!(first_err, Some(EngineError::Paused)) {
-        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Paused);
-        let bytes: u64 = spec
+        })
+        .count();
+
+    while splits_left > 0 && ctx.spec.leases.len() < ctx.max_segments {
+        let donor_id = ctx
+            .spec
             .leases
             .iter()
-            .map(|l| {
-                snap_map
+            .filter(|l| {
+                !ctx.handles
+                    .iter()
+                    .any(|(id, h)| *id == l.segment_id && h.is_finished())
+            })
+            .filter_map(|l| {
+                let cursor = snap_map
                     .get(&l.segment_id)
                     .copied()
-                    .unwrap_or(l.committed_cursor)
-                    .saturating_sub(l.start)
+                    .unwrap_or(l.committed_cursor);
+                let remaining = l.end_exclusive.saturating_sub(cursor);
+                (remaining >= MIN_SPLIT_REMAINING).then_some((l.segment_id, remaining))
             })
-            .sum();
-        return Ok(DownloadOutcome::Paused(bytes));
-    }
-    if let Some(err) = first_err {
-        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
-        return Err(err);
-    }
+            .max_by_key(|(_, remaining)| *remaining)
+            .map(|(id, _)| id);
+        let Some(donor_id) = donor_id else { break };
 
-    let expected_len = spec.total_len.unwrap_or_else(|| {
-        spec.leases
-            .iter()
-            .map(|l| {
-                snap_map
-                    .get(&l.segment_id)
-                    .copied()
-                    .unwrap_or(l.committed_cursor)
-                    .saturating_sub(l.start)
-            })
-            .sum()
-    });
+        let Some(split) =
+            ctx.writer
+                .split_segment(ctx.spec.generation, donor_id, MIN_SPLIT_REMAINING)?
+        else {
+            break;
+        };
+
+        ctx.store.split_segment_lease(
+            ctx.spec.download_id,
+            ctx.spec.generation,
+            split.donor_segment_id,
+            split.donor_new_end,
+            &split.new_lease,
+        )?;
+        for lease in &mut ctx.spec.leases {
+            if lease.segment_id == split.donor_segment_id {
+                lease.end_exclusive = split.donor_new_end;
+            }
+        }
+        if let Some(ov) = ctx.end_overrides.get(&split.donor_segment_id) {
+            ov.store(split.donor_new_end, Ordering::Relaxed);
+        }
+        let new_override = Arc::new(AtomicU64::new(split.new_lease.end_exclusive));
+        ctx.end_overrides
+            .insert(split.new_lease.segment_id, Arc::clone(&new_override));
+        ctx.spec.leases.push(split.new_lease);
+        ctx.handles.push((
+            split.new_lease.segment_id,
+            tokio::spawn(download_one_segment(
+                ctx.client.clone(),
+                SegmentTask {
+                    url: ctx.spec.url.clone(),
+                    prior: ctx.spec.prior_identity.clone(),
+                    accepts_ranges: ctx.spec.accepts_ranges,
+                    lease: split.new_lease,
+                    end_override: new_override,
+                    writer: Arc::clone(ctx.writer),
+                    origin_sem: Arc::clone(ctx.origin_sem),
+                    opts: ctx.opts.clone(),
+                },
+            )),
+        ));
+        splits_left -= 1;
+    }
+    Ok(())
+}
+
+fn verify_and_finalize_run(
+    store: &mut Store,
+    spec: &RunSpec,
+    opts: &DownloadOptions,
+    expected_len: u64,
+) -> Result<DownloadOutcome, EngineError> {
     if spec.total_len.is_none() {
         store.record_total_len(spec.download_id, expected_len)?;
     }
-    // Content-hash verification over the staged bytes before finalizing.
-    // The verified SHA-256 is persisted in the intent so crash recovery can
-    // distinguish our staged file from an unrelated same-size destination.
     let mut verified_sha256: Option<String> = None;
     if let Some((kind, expected_hex)) = &opts.expected_hash {
         let actual = compute_hash_file(*kind, &spec.staging_path)?;
@@ -871,15 +579,171 @@ async fn run_segments_inner(
         Some(JobState::DestinationConflict) => {
             Ok(DownloadOutcome::DestinationConflict(expected_len))
         }
-        other => {
-            let _ = other;
-            Err(EngineError::ChecksumMismatch)
-        }
+        _ => Err(EngineError::ChecksumMismatch),
     }
 }
 
-/// Phase 0 Gate 1–3 reference segmented downloader demonstrating strict validation,
-/// fenced writer ownership, 4-cursor sync barrier, and atomic finalization intent.
+async fn run_segments_inner(
+    client: &reqwest::Client,
+    store: &mut Store,
+    mut spec: RunSpec,
+    opts: &DownloadOptions,
+) -> Result<DownloadOutcome, EngineError> {
+    if let Some(total) = spec.total_len
+        && let Some(dir) = spec.staging_path.parent()
+    {
+        let current = std::fs::metadata(&spec.staging_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let needed = total.saturating_sub(current);
+        if needed > 0
+            && let Some(available) = crate::storage::free_space_bytes(dir)
+            && available < needed
+        {
+            let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+            return Err(EngineError::InsufficientSpace { needed, available });
+        }
+    }
+
+    let target = match spec.total_len {
+        Some(total) => OsFileTarget::open_or_create(&spec.staging_path, total)?,
+        None => OsFileTarget::open_growing(&spec.staging_path, spec.truncate_staging)?,
+    };
+    let writer = Arc::new(FencedWriter::spawn(
+        spec.download_id,
+        spec.leases.clone(),
+        target,
+        16 * 1024 * 1024,
+    ));
+    let origin_sem = Arc::new(Semaphore::new(opts.per_origin_limit.max(1)));
+
+    let mut handles: SegmentHandles = Vec::new();
+    let mut end_overrides: HashMap<SegmentId, Arc<AtomicU64>> = HashMap::new();
+    for lease in &spec.leases {
+        if lease.committed_cursor >= lease.end_exclusive {
+            continue;
+        }
+        let end_override = Arc::new(AtomicU64::new(lease.end_exclusive));
+        end_overrides.insert(lease.segment_id, Arc::clone(&end_override));
+        handles.push((
+            lease.segment_id,
+            tokio::spawn(download_one_segment(
+                client.clone(),
+                SegmentTask {
+                    url: spec.url.clone(),
+                    prior: spec.prior_identity.clone(),
+                    accepts_ranges: spec.accepts_ranges,
+                    lease: *lease,
+                    end_override,
+                    writer: Arc::clone(&writer),
+                    origin_sem: Arc::clone(&origin_sem),
+                    opts: opts.clone(),
+                },
+            )),
+        ));
+    }
+
+    let mut tick = tokio::time::interval(opts.checkpoint_interval.max(Duration::from_millis(10)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let _ = tick.tick().await;
+    let mut checkpoint_failures: u32 = 0;
+    let mut checkpoint_error: Option<EngineError> = None;
+    let split_enabled = spec.total_len.is_some() && spec.accepts_ranges;
+    let max_segments = (opts.segments_count as usize)
+        .saturating_mul(4)
+        .clamp(8, 64)
+        .max(spec.leases.len());
+    let mut split_error: Option<EngineError> = None;
+
+    while !handles.iter().all(|(_, h)| h.is_finished()) {
+        tokio::select! {
+            _ = tick.tick() => {
+                match checkpoint_now(store, &writer, &spec, opts).await {
+                    Ok(snap) => {
+                        checkpoint_failures = 0;
+                        if split_enabled && split_error.is_none() && !opts.cancel.load(Ordering::Relaxed)
+                            && let Err(e) = split_largest_segments(
+                                SplitContext {
+                                    client,
+                                    store,
+                                    writer: &writer,
+                                    spec: &mut spec,
+                                    opts,
+                                    origin_sem: &origin_sem,
+                                    handles: &mut handles,
+                                    end_overrides: &mut end_overrides,
+                                    max_segments,
+                                },
+                                &snap,
+                            )
+                        {
+                            split_error = Some(e);
+                            opts.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Err(err) => {
+                        checkpoint_failures += 1;
+                        if checkpoint_failures >= 3 && checkpoint_error.is_none() {
+                            checkpoint_error = Some(err);
+                            opts.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+
+    let mut first_err: Option<EngineError> = None;
+    for (_, h) in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+            Err(join_err) if first_err.is_none() => {
+                first_err = Some(EngineError::Io(std::io::Error::other(join_err)));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(err) = checkpoint_error.or(split_error) {
+        let _ = checkpoint_now(store, &writer, &spec, opts).await;
+        drop(writer);
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+        return Err(err);
+    }
+
+    let snap = checkpoint_now(store, &writer, &spec, opts).await?;
+    drop(writer);
+
+    let snap_map: HashMap<SegmentId, u64> = snap.iter().copied().collect();
+    let bounded_complete = spec.total_len.is_some()
+        && spec.leases.iter().all(|l| {
+            snap_map
+                .get(&l.segment_id)
+                .copied()
+                .unwrap_or(l.committed_cursor)
+                >= l.end_exclusive
+        });
+    let paused = opts.cancel.load(Ordering::Relaxed) && !bounded_complete;
+    if paused || matches!(first_err, Some(EngineError::Paused)) {
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Paused);
+        return Ok(DownloadOutcome::Paused(committed_bytes(
+            &spec.leases,
+            &snap,
+        )));
+    }
+    if let Some(err) = first_err {
+        let _ = store.set_job_state(spec.download_id, spec.generation, JobState::Failed);
+        return Err(err);
+    }
+
+    let expected_len = spec
+        .total_len
+        .unwrap_or_else(|| committed_bytes(&spec.leases, &snap));
+    verify_and_finalize_run(store, &spec, opts, expected_len)
+}
+
 pub async fn download_static_segmented(
     client: &reqwest::Client,
     store: &mut Store,

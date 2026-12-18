@@ -2,7 +2,7 @@
 //! cursor commits (actor-serialized through its single Store connection)
 //! and lossy progress ticks.
 
-use crate::Command;
+use crate::actor::Command;
 use afflux_core::CursorSink;
 use tokio::sync::mpsc;
 

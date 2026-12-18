@@ -3,9 +3,24 @@
   "name": "Afflux Download Manager",
   "version": "0.1.0",
   "description": "Capture downloads into Afflux.",
+  "homepage_url": "https://github.com/rockerrishabh/afflux",
+  "developer": {
+    "name": "Rishabh Kumar",
+    "url": "https://github.com/rockerrishabh/afflux"
+  },
+  "icons": {
+    "16": "icons/mark-16.png",
+    "32": "icons/mark-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": ["downloads", "nativeMessaging", "storage", "cookies", "menus"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {
+    "default_icon": {
+      "16": "icons/mark-16.png",
+      "32": "icons/mark-32.png"
+    },
     "default_title": "Afflux"
   },
   "background": {

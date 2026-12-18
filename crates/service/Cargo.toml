@@ -1,21 +1,30 @@
 [package]
 name = "afflux-service"
+description = "Single-owner actor coordinator and event bus driving Afflux downloads"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-afflux-core = { path = "../core" }
-afflux-domain = { workspace = true }
-afflux-ipc = { path = "../ipc" }
-afflux-store = { path = "../store" }
+afflux-core.workspace = true
+afflux-domain.workspace = true
+afflux-ipc.workspace = true
+afflux-store.workspace = true
 rand.workspace = true
-reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
-thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-afflux-testserver = { path = "../../testserver" }
-tempfile = "3.27.0"
+afflux-testserver.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

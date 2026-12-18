@@ -78,11 +78,20 @@ android {
         }
     }
 
+    val configuredAbis =
+        providers.gradleProperty("affluxAbis")
+            .orNull
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf("arm64-v8a", "x86_64")
+
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "x86_64")
+            include(*configuredAbis.toTypedArray())
             isUniversalApk = false
         }
     }
@@ -124,4 +133,6 @@ dependencies {
     val youtubedlAndroid = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
+
+    testImplementation("junit:junit:4.13.2")
 }

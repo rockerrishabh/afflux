@@ -5,6 +5,7 @@
 
 # Node / WebExtension / Desktop UI
 node_modules/
+.pnpm-store/
 dist/
 .vite/
 extension/dist/
@@ -13,7 +14,6 @@ extension/dist/
 apps/android/.gradle/
 apps/android/build/
 apps/android/*/build/
-.idea/
 apps/android/local.properties
 *.apk
 *.aab
@@ -33,3 +33,14 @@ apps/android/app/src/main/java/uniffi/
 .env
 .DS_Store
 Thumbs.db
+
+# IDEs & editors
+.idea/
+.vscode/
+.zed/
+.fleet/
+.vs/
+*.iml
+*.swp
+*.swo
+*~

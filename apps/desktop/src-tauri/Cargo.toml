@@ -1,25 +1,32 @@
 [package]
 name = "afflux-desktop"
-version = "0.1.0"
-edition = "2024"
-license = "GPL-3.0-only"
-rust-version = "1.89"
+description = "Tauri desktop host application for the Afflux download manager"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
 publish = false
+
+[lints]
+workspace = true
 
 [lib]
 name = "afflux_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build.workspace = true
 
 [dependencies]
-afflux-ipc = { version = "0.1.0", path = "../../../crates/ipc" }
-afflux-service = { version = "0.1.0", path = "../../../crates/service" }
-serde = "1.0.230"
-serde_json = "1.0.157"
-tauri = { version = "2.11.6", features = ["tray-icon"] }
-tauri-plugin-single-instance = "2.4.5"
-tokio = "1.54.2"
-
-[workspace]
+afflux-ipc.workspace = true
+afflux-service.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+tokio = { workspace = true, features = ["sync"] }

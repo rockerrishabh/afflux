@@ -26,25 +26,27 @@ afflux/
 │   ├── cli/           # `afflux` CLI and `affluxd` headless daemon
 │   └── protocols/     # Deferred to v1.x (FTP, SFTP, torrent, Metalink)
 ├── apps/
-│   ├── desktop/       # Tauri 2 + Svelte 5 + Vite + TypeScript
+│   ├── desktop/       # Tauri 2 + Svelte 5 + Vite + TypeScript (excluded from Cargo default-members)
 │   └── android/       # Kotlin + Jetpack Compose
 ├── extension/
 │   ├── src/           # Shared Manifest V3 TypeScript WebExtension
 │   ├── chromium/      # Unpacked Chromium config (fixed `key`, manual Developer mode)
 │   └── firefox/       # Firefox config (unlisted AMO ID + permanent HTTPS `update_url`)
+├── xtask/             # Pure-Rust workspace tooling (guardrails, Android build, release helpers)
 ├── testserver/        # Deliberately unreliable HTTP server
 ├── docs/
 │   ├── Roadmap.md
 │   ├── Architecture.md
-│   └── adr/           # ADR-0001..ADR-0012
+│   └── adr/           # ADR-0001..ADR-0015
 └── .github/workflows/ # CI builds, dependency checks, guardrails
 ```
 
 ### Hard Dependency & Code Guardrails
-- `crates/domain` (if extracted) MUST contain only stable domain types and MUST NOT depend on Tokio, Tauri, SQLite, UniFFI, or platform APIs.
+- `crates/domain` MUST contain only stable domain types and MUST NOT depend on Tokio, Tauri, SQLite, UniFFI, reqwest, or platform APIs.
 - `crates/service` MUST NOT depend on Tauri, UniFFI, Android APIs, or UI frameworks.
+- `afflux-desktop` (`apps/desktop/src-tauri`) MUST interact with the engine through `afflux-service` / `afflux-ipc` and MUST NOT depend directly on `afflux-core`, `afflux-store`, `rusqlite`, or `reqwest`.
 - **License**: `GPL-3.0-only` across the Cargo workspace, enforced in CI via `cargo-deny` alongside npm, Gradle, Python, FFmpeg, and JS runtime license audits.
-- **Code quality ratchet**: Responsibility-based modules (no monolithic `lib.rs`); 1,000-line production-file growth ratchet in CI with documented exceptions (excluding generated code and tests, without mechanically splitting cohesive modules); architectural dependency checks in CI.
+- **Code quality ratchet**: Responsibility-based modules (no monolithic `lib.rs`); 1,000-line production-file growth ratchet in CI with documented exceptions (excluding generated code and tests, without mechanically splitting cohesive modules); architectural dependency checks enforced via `cargo xtask check-guardrails`.
 
 ---
 

@@ -6,33 +6,77 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
 
 ## [Unreleased]
 
+### Changed
+- Unified `apps/desktop/src-tauri` into the root Cargo workspace (single
+  `Cargo.lock`, shared `fmt`/`cargo-deny`/guardrails coverage, excluded from
+  `default-members` so headless builds stay WebKit-free), and unified JS/TS
+  packages under a `pnpm` workspace with root `package.json` scripts.
+- Replaced `scripts/*.py` and `scripts/*.ps1` helpers with a pure-Rust `xtask`
+  crate (`cargo xtask check-guardrails`, `build-android`, `init-android-keystore`,
+  `release`) and added `afflux native-host install` for cross-platform browser
+  native-messaging registration.
+- Split oversized modules (`crates/store/src/repo.rs`, `crates/service/src/lib.rs`,
+  `crates/core/src/http.rs`) by responsibility, centralized `JobState` and
+  `CollisionPolicy` serialization in `crates/domain`, and unified CLI direct
+  fallback and `affluxd --once` onto `afflux-service`.
+- Reorganized integration tests by capability/invariant and added Rust unit tests
+  for `afflux-desktop` and Kotlin unit tests for `apps/android`.
+- Overhauled GitHub Actions (`ci.yml`, `kill-suite.yml`, `release.yml`) with
+  concurrency cancellation, surface-aware CI gating (`cargo xtask ci-changes` +
+  `CI Status` summary check), sampled `kill-suite` on `master` pushes (full
+  100-scenario suite weekly/manual), Linux + Windows desktop CI/release builds,
+  `xtask` release helpers, `.github/CODEOWNERS`, and `.github/dependabot.yml`.
+
+### Removed
+- Deleted the obsolete Phase-0 `affluxd-probe` binary, dummy `handle_ipc_stream`
+  stub, and Android Phase-0 Gate 6/7/8/9 harness UI/service scaffolding.
+
 ### Added
-- 100-kill qualification suite (env-gated `AFFLUX_KILL_SUITE=1`, dedicated
-  CI job) with deterministic engine failpoints: transfer kills at seeded
-  progress points, sync/commit/finalize window exits, cross-volume
-  publication, and retry-path kills — all resuming to byte-exact files.
-- Gate-style guards around releases: tag/version consistency, RC tags,
-  artifact verification, SHA256SUMS, apksigner certificate pinning.
+- `CODE_OF_CONDUCT.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/dependabot.yml`,
+  and [ADR-0015](docs/adr/0015-oss-cleanup-and-workspace-unification.md).
+- Unified JS/TS/Svelte linting and formatting via `oxlint` and `oxfmt`
+  (`.oxlintrc.json`, `.oxfmtrc.json`, `pnpm lint`, `pnpm lint:fix`, `pnpm fmt`),
+  plus stricter Rust `[workspace.lints.clippy]` lints (`unimplemented`,
+  `undocumented_unsafe_blocks`, `manual_let_else`, `inefficient_to_string`,
+  `implicit_clone`).
+- GitHub release artifact build-provenance attestations
+  (`actions/attest-build-provenance`), explicit signing/verification matrix in
+  `SECURITY.md` and release notes, and `arm64-v8a`-only default Android
+  release builds (`-PaffluxAbis`) so `--mode release` skips unused `x86_64`
+  compilation.
+- Added Afflux app icon and transparent brand mark across Tauri desktop icons,
+  system tray, desktop header UI & favicon, custom Windows NSIS/WiX installer
+  artwork and bundle metadata, Android adaptive + Material You monochrome
+  launcher icons, browser extension manifests, and `README.md`.
+- Standardized package metadata (`authors`/`author`, `description`, `license`,
+  `repository`, `homepage`, `bugs`, `readme`, `keywords`, `categories`) across
+  [Cargo.toml](Cargo.toml), all workspace crates, all `package.json` manifests,
+  and [tauri.conf.json](apps/desktop/src-tauri/tauri.conf.json).
+- Hardened Firefox `updates.json` release publishing (`--tag` support on
+  `ext-v*-rc.*` prereleases, skipping `gh-pages` updates on dry runs or
+  prereleases, excluding `-rc` tags from `v*` carry-forward, and stricter
+  digest/URL checks in `xtask release verify-updates`).
+- Added `homepage_url` / Firefox `developer` metadata in the extension
+  manifests, and extended `cargo xtask release validate-tag` to enforce
+  `apps/desktop/package.json` version and Android `versionName` / monotonic
+  `versionCode` alignment on `v*` releases.
 
 ### Fixed
-- Finalization can no longer overwrite an existing destination (atomic
-  no-clobber publish; cross-volume copy via verified temp file).
-- Resume validates that the staging file physically supports persisted
-  checkpoints (deleted/truncated `.part` restarts instead of fabricating
-  zero-filled committed ranges).
-- `finalize_intent` outcomes map strictly: only explicit `Complete`
-  reports success.
-- Browser handoff no longer accepts captures without a durable Afflux job;
-  the native host rejects instead of auto-accepting when `affluxd` is absent.
-- Android release signing env-var alignment (Gradle/script/workflow) so
-  release APKs are actually signed in CI.
+- Removed invalid `android:maxSdkVersion="33"` from
+  `android.permission.FOREGROUND_SERVICE` in `apps/android` (which caused
+  `SecurityException` on Android 14+), sequenced `AffluxForegroundService`
+  startup after `addDownload`/`resumeJob` commits, surfaced errors in the UI,
+  added edge-to-edge `systemBarsPadding()`/`imePadding()`, and added an Android
+  13+ `POST_NOTIFICATIONS` permission request.
 
-## [0.1.0] - TBD
+## [0.1.0] - 2026-12-16
 
-First engine/CLI release (in progress): checkpointed segmented HTTP
-engine with resume/pause/retry, token-bucket speed limits, content-hash
-verification, service actor + IPC daemon (`affluxd`), `afflux` CLI,
-exclusive data-dir locking, and self-hosted extension updates.
+First engine/CLI release: checkpointed segmented HTTP engine with
+dynamic tail-splitting, pause/resume/retry, hierarchical token-bucket speed
+limits, proxy + IP-family transport profiles, sealed per-download request
+headers, content-hash verification, `afflux-service` actor + IPC daemon
+(`affluxd`), `afflux` CLI, exclusive data-dir locking, and self-hosted
+extension updates.
 
 ## [0.0.3] - 2026-12-15 (extension only)
 

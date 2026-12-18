@@ -105,6 +105,7 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
         let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
         wide.push(0);
         let mut available: u64 = 0;
+        // SAFETY: `wide` is null-terminated UTF-16 and `available` is a valid out-pointer.
         let ok = unsafe {
             GetDiskFreeSpaceExW(
                 wide.as_ptr() as windows_sys::core::PCWSTR,
@@ -123,10 +124,12 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
         use std::os::unix::ffi::OsStrExt;
         let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
         let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `c_path` is NUL-terminated and `stat` is writable `statvfs` storage.
         let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
         if rc != 0 {
             return None;
         }
+        // SAFETY: `statvfs` succeeded and initialized `stat`.
         let stat = unsafe { stat.assume_init() };
         // Darwin statvfs: f_bavail is u32 while f_frsize is u64; Linux/Android use u64 for both.
         #[cfg(target_os = "macos")]
@@ -179,6 +182,7 @@ pub fn publish_no_clobber(src: &Path, dest: &Path) -> std::io::Result<PublishOut
         }
         let src_w = wide(src);
         let dest_w = wide(dest);
+        // SAFETY: `src_w` and `dest_w` are NUL-terminated UTF-16 strings.
         let ok = unsafe {
             MoveFileExW(
                 src_w.as_ptr() as windows_sys::core::PCWSTR,

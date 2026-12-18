@@ -32,7 +32,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gate9_redacts_credentials_queries_and_sensitive_headers() {
+    fn redacts_credentials_queries_and_sensitive_headers() {
         assert_eq!(
             redact_url("https://user:pass@cdn.example.com/video.mp4?token=secret#frag"),
             "https://cdn.example.com/video.mp4"

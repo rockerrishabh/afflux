@@ -49,7 +49,8 @@ extension/
   chromium/     Chromium unpacked configuration (fixed key)
   firefox/      Firefox configuration (unlisted AMO ID + permanent HTTPS update_url)
 testserver/     deliberately unreliable HTTP server
-docs/adr/       Architecture Decision Records (ADR-0001..ADR-0012)
+xtask/          pure-Rust CI/build/release workspace tooling
+docs/adr/       Architecture Decision Records (ADR-0001..ADR-0015)
 .github/workflows/
 ```
 
@@ -85,7 +86,7 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 - [x] **Segment ownership and writer fencing:** Prove `SegmentLease` rejects stale/out-of-range writes, preserves non-overlapping `[start, end)` ranges, and bounds queue memory (`phase0_gates.rs` + `proptest`)
 - [x] **Durable storage and finalization:** Demonstrate 4-cursor barrier ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$), `sync_data()` before SQLite `synchronous=FULL` commit, `finalization_intents` recovery, and power-cut simulation (`phase0_gates.rs`)
 - [x] **Desktop process ownership and IPC:** Verify exclusive data-dir OS lock, concurrent startup contention, user-scoped authenticated local IPC, and owner exit behavior (`crates/ipc`)
-- [x] **Browser handoff feasibility:** Verify real Chrome and Firefox capture, pause/cancel races, lost acknowledgements, service-worker restart recovery, and Windows `CREATE_BREAKAWAY_FROM_JOB` fallback behavior (`extension` unit tests, live Firefox `pong` & Chrome fixed-ID load, `affluxd-probe` auto-launch + Windows Job-Object breakaway & denied fallback tests)
+- [x] **Browser handoff feasibility:** Verify real Chrome and Firefox capture, pause/cancel races, lost acknowledgements, service-worker restart recovery, and Windows `CREATE_BREAKAWAY_FROM_JOB` fallback behavior (`extension` unit tests, live Firefox `pong` & Chrome fixed-ID load, `native-host` auto-launch + Windows Job-Object breakaway & denied fallback tests)
 - [x] **Android lifecycle (real phones):** Verify process death recovery, screen-off transfer, UIDT (`JobService` on Android 14+) / foreground service interruption, and network changes *(Done on real phone 2026-12-15, Motorola Edge 30 Pro: earlier UIDT harness survived swipe-away completing 15/15 ticks, and the SQLite-checkpointed 30s harness in `AffluxTransferService` completed 30/30 ticks (`gen=1, drops=0`, DB `gate6_checkpoint='30|30|1|0|complete'`, `integrity_check=ok`) with screen locked (`power_button` off/on) and Airplane Mode ON mid-run; JobScheduler recorded `3x successful_finish` with no canceled/constraints stops and the checkpoint persisted across multiple swipe-away kills/relaunches (PIDs 10489→11390→12180→14331→15115) — screen-off/Airplane did not stop the UIDT job, so no `onStopJob` pause occurred on device (paused-checkpoint resume covered by `AndroidEngine` reopen tests))*
 - [x] **Android storage capability (real phones):** Qualify `MediaStore` seekable/sync/reopen behavior vs automatic app-private staging fallback, explicit FD duplication/ownership, and revoked-permission recovery *(Done on real phone 2026-12-15, Motorola Edge 30 Pro: `MediaStore` `seekable=true, sync=true, staging=false` & SAF `1 B` `pwrite`; persisted SAF URI (`Downloads` document/4507, picked 15:39) reopened `seekable=true, sync=true` in new processes after repeated swipe-away kills (PID 15115, 15:56); deleting the file in Files does **not** revoke access on this provider — `DownloadStorageProvider` recreates it on `"rw"` reopen (new MediaStore row) — whereas `releasePersistableUriPermission` + reopen correctly yielded `SecurityException: Permission Denial` → `state=Waiting for storage permission` + app-staging fallback `ready`)*
 - [x] **Media backend qualification:** Verify pinned `yt-dlp`/FFmpeg/Deno execution, `--config-locations -` stdin config, cancellation, orphan cleanup, and `youtubedl-android` + QuickJS on real Android hardware (`crates/media` `ProcessTreeChild` Job-Object/pgid grandchild kill + cookie cleanup tests, plus real-phone `youtubedl-android:0.18.1` `yt-dlp` update `2026.12.12` & `30,073,110` B fetch)
@@ -95,49 +96,48 @@ Do not begin full Phase 1 implementation until all 11 feasibility and architectu
 
 **Done when:** all 11 Phase 0 gates pass with reproducible evidence and ADRs in [docs/adr/](adr/) are updated with qualification results.
 
-## Phase 1: Engine and CLI (v0.1)
+## Phase 1: Engine and CLI (v0.1 — Shipped `v0.1.0`)
 
 **Transfer**
 
-- [ ] HTTP/1.1 (`http1_only()` cached per network profile behind a transport capability trait) and HTTPS with certificate checks *(Progress 2026-12-15: HTTP/1.1 primary; servers explicitly rejecting it (505) automatically fall back to an ALPN-negotiated HTTP/2 client, with `AFFLUX_FORCE_HTTP2` daemon override. Per-profile client caching lands with proxies below)*
-- [ ] Automatic decompression disabled and `Accept-Encoding: identity` sent so byte ranges match server bytes
-- [ ] RFC 9110 strong representation validation (`ETag`, `Last-Modified`, `If-Range`, strict `206`/`200`/`416` semantics; weak `ETag` never used for `If-Range`)
-- [ ] Static segmentation implemented and verified first; dynamic segmentation added only after fixed-range invariants pass, using fenced `SegmentLease` generations
-- [ ] Hierarchical connection limits (initial defaults: 3 active downloads, 8 segments/download, max 16, 8/origin, 32 global, fair scheduling without starvation)
-- [ ] Single-connection fallback when ranges or trustworthy representation identity are unavailable
-- [ ] Unknown file sizes and redirect validation
+- [x] HTTP/1.1 (`http1_only()` per profile, with automatic HTTP/2 ALPN fallback on `505` or `AFFLUX_FORCE_HTTP2`) and HTTPS with certificate checks
+- [x] Automatic decompression disabled and `Accept-Encoding: identity` sent so byte ranges match server bytes
+- [x] RFC 9110 strong representation validation (`ETag`, `Last-Modified`, `If-Range`, strict `206`/`200`/`416` semantics; weak `ETag` never used for `If-Range`)
+- [x] Static segmentation verified first, followed by split-on-complete dynamic segmentation using fenced `SegmentLease` generations
+- [x] Hierarchical connection limits (3 active downloads, 8 segments/download default, per-origin semaphore)
+- [x] Single-connection fallback when ranges or trustworthy representation identity are unavailable
+- [x] Unknown file sizes and redirect validation
 
 **Reliability**
 
-- [ ] Pause, resume, and recovery after a crash or power cut *(Progress 2026-12-15: checkpointed engine (`download_segmented`/`resume_segmented`, periodic `sync_data` barrier + SQLite cursor commits, Ctrl-C pause) behind standalone CLI; kill-mid-download → checkpoint → `resume` completion e2e-tested against `testserver`; power-cut via Phase 0 sim target)*
-- [ ] Dedicated blocking writer thread with byte-bounded queue (16–32 MiB global budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
-- [ ] Single `.part` file (sparse on Windows after free-space check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`) *(Progress 2026-12-15: free-space pre-flight on the staging volume before allocating bounded `.part`; sparse `set_len` allocation retained)*
-- [ ] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/publish -> `complete`, no-clobber)
-- [ ] Retries with backoff, timeouts, stalled-connection detection (read timeouts excluding throttle delays) *(Progress 2026-12-15: 30s stall/connect timeout, per-segment in-place retries (4 attempts, exponential backoff + jitter, resume from local cursor on stall/reset/EOF/429/5xx), plus service-level exponential-backoff retries (default 3 attempts) resuming from checkpoints; deterministic stall-first testserver route e2e-tested. Throttle-aware stall clocks pending with speed limits)*
-- [ ] Resume automatically when the network returns or the app restarts
-- [ ] Refresh an expired link without losing progress (retaining partial data only when replacement representation identity matches)
-- [ ] Accept both filesystem paths and capability-qualified open file descriptors
+- [x] Pause, resume, and recovery after a crash or power cut
+- [x] Dedicated blocking writer thread with byte-bounded queue (16 MiB budget), writer sync barrier, and 4-cursor invariant ($C_{\mathrm{db}} \le C_{\mathrm{synced}} \le C_{\mathrm{written}} \le C_{\mathrm{received}}$)
+- [x] Single `.part` file (sparse allocation after free-space pre-flight check), `sync_data()` before single-transaction SQLite commit (`synchronous=FULL`)
+- [x] Atomic finalization intent + startup reconciliation table (`finalizing` -> verified rename/cross-volume publish -> `complete`, no-clobber)
+- [x] Retries with exponential backoff + jitter, timeouts, stalled-connection detection (read timeouts excluding throttle delays)
+- [x] Auto-resume incomplete jobs on service startup (respecting explicit user pause)
+- [x] Refresh an expired link without losing progress (`resume --url`, retaining partial data only when representation identity matches)
+- [ ] Capability-qualified open file descriptor targets (`MediaStore` / SAF export path — deferred to Phase 5)
 
 **Files and integrity**
 
-- [ ] Filename from `Content-Disposition` or URL, safely cleaned against traversal, Windows reserved names, ADS, UNC, symlinks, junctions, and reparse points *(Progress 2026-12-15: probe extracts Content-Disposition/URL filename, `sanitize_filename` + authorized-dir resolution, rename-on-collision in CLI `add`)*
-- [ ] Duplicate handling: rename, overwrite, skip or resume (never clobber unrelated files)
-- [ ] SHA-256, SHA-1, MD5 and BLAKE3 verification *(Progress 2026-12-15: streaming verification pre-finalize for all four kinds; expected hash persisted per download (schema v2) and re-verified on resume; CLI `--sha256/--sha1/--md5/--blake3` on `add`/`resume`, mismatch test-covered end to end)*
+- [x] Filename from `Content-Disposition` or URL, safely cleaned against traversal, Windows reserved names, ADS, UNC, symlinks, junctions, and reparse points
+- [x] Duplicate handling (`resolve_unique_destination` rename-on-collision; `FailOnConflict` no-clobber at finalize)
+- [x] SHA-256, SHA-1, MD5 and BLAKE3 streaming verification
 
 **Network**
 
-- [ ] Global, per-download, and per-connection token-bucket speed limits on body reads *(Progress 2026-12-15: hierarchical token buckets in `crates/core` applied per-connection → per-download → global on body reads (stall clock measures inter-chunk gaps only, so throttle waits never trip it); daemon-wide limits via `AFFLUX_GLOBAL_LIMIT_BPS`/`AFFLUX_CONNECTION_LIMIT_BPS`, per-download via `--limit-rate` on `add`/`resume`; timing-tested at service and CLI level)*
-- [ ] HTTP, HTTPS and SOCKS5 proxies, system proxy (full PAC deferred to v1.x)
-- [ ] Per-download isolated credential contexts (Basic/Digest login, bearer tokens, cookies, custom headers; origin-scoped across redirects)
-- [ ] IPv4/IPv6 selection
+- [x] Global, per-download, and per-connection token-bucket speed limits on body reads
+- [x] Explicit proxy (`AFFLUX_PROXY_URL`: HTTP/HTTPS/SOCKS5) and IPv4/IPv6 family selection (`AFFLUX_IP_FAMILY`); full PAC deferred to v1.x
+- [x] Per-download sealed request header contexts (`--header`, encrypted at rest via keychain / `0600` master key); full Basic/Digest login manager lands in Phase 2
 
 **IPC and CLI**
 
-- [ ] Authoritative `service` actor managing state transitions, coalesced events, and dedicated blocking SQLite writer connection *(Progress 2026-12-15: `crates/service` actor shipped — owns the store/lock, bounded 3 concurrent downloads, generation-fenced engine tasks with per-job cancel, auto-resume on startup; coalesced event stream + single dedicated writer connection pending (engine tasks currently use their own WAL connections))*
-- [x] Local IPC (`crates/ipc`: Windows named pipe / Unix socket, current-user scoped, protocol version check) and exclusive data-directory file lock *(Verified 2026-12-15: protocol v2 handshake, per-data-dir daemon endpoint, `DataDirLock` held by `affluxd` + mutating CLI commands, service commands Add/List/Pause/Resume/Remove/Shutdown over IPC)*
-- [ ] `afflux` CLI (`add`, `list`, `pause`, `resume`, `remove`, JSON output) and `affluxd` headless entry point for Phase 1 standalone runs *(Progress 2026-12-15: daemon-backed `afflux` (auto-spawns `affluxd`, `stop` command, direct fallback) + long-lived `affluxd` IPC daemon with `--once` mode; kill-daemon → checkpoint → resume e2e-tested)*
+- [x] Authoritative `service` actor managing state transitions, coalesced events, and dedicated blocking SQLite writer connection (`CursorSink`)
+- [x] Local IPC (`crates/ipc`: Windows named pipe / Unix socket, current-user scoped, protocol version check) and exclusive data-directory file lock
+- [x] `afflux` CLI (`add`, `list`, `pause`, `resume`, `remove`, `native-host install`, `stop`, JSON output) and `affluxd` headless daemon (`--once` mode)
 
-**Done when:** all invariants (`I-01`..`I-15`) pass layered verification (unit, property-based, fault injection, deterministic stage crash recovery, 100-kill test, and power-cut simulation). *(Progress 2026-12-15: 100-kill suite implemented and passing (env-gated locally, dedicated CI job; deterministic `AFFLUX_FAILPOINT` exits cover sync/commit/finalize windows, plus seeded transfer kills, cross-volume publication, and retry-path kills — final SHA-256 + SQLite integrity asserted every iteration). Remaining for the gate: proxies/credentials/IP-selection, coalesced service events + dedicated writer connection, dynamic segmentation, expired-link refresh beyond manual `--url`, and expanded power-cut simulation coverage.)*
+**Done:** All `I-01`..`I-15` engine invariants pass unit, property-based, `testserver/`, e2e, and 100-kill qualification suites. Remaining desktop-only items (per-download UI proxy/credentials, full collision prompt) carry forward into Phase 2.
 
 ## Phase 2: Desktop app (v0.2–v0.3)
 

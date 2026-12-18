@@ -1,22 +1,17 @@
-use afflux_cli::{
-    CliError, DownloadOptions, daemon_endpoint, data_dir, download_dir, open_store_exclusive,
-    reconcile, resume_download,
-};
-use afflux_domain::JobState;
+use afflux_cli::{CliError, daemon_endpoint, data_dir, download_dir};
 use afflux_ipc::{DataDirLock, IpcRequest, IpcResponse, ServiceHandler, serve_ipc_endpoint};
 use afflux_service::{AddSpec, RetryPolicy, ServiceHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// `affluxd` — Afflux headless daemon.
 ///
 /// Default mode: long-lived service daemon. Holds the exclusive data-dir lock,
 /// reconciles the store, auto-resumes incomplete downloads, and serves the
-/// local IPC endpoint (`afflux` CLI and future UI clients connect here).
-/// `--once`: legacy standalone mode — reconcile, resume every incomplete job
-/// sequentially in-process, then exit.
+/// local IPC endpoint.
+/// `--once`: reconcile, auto-resume incomplete jobs via `afflux-service`, wait
+/// for active transfers to finish, then exit.
 #[tokio::main]
 async fn main() {
     std::process::exit(match run().await {
@@ -29,8 +24,6 @@ async fn main() {
 }
 
 async fn run() -> Result<i32, CliError> {
-    // Accept --data-dir <path> (probe-style invocation) by mapping it onto
-    // the AFFLUX_DATA_DIR env var the rest of the process already honours.
     let mut arg_iter = std::env::args().skip(1).peekable();
     while let Some(arg) = arg_iter.next() {
         if arg == "--data-dir"
@@ -47,73 +40,45 @@ async fn run() -> Result<i32, CliError> {
     }
 }
 
+fn is_active_state(state: &str) -> bool {
+    matches!(
+        state,
+        "Queued" | "Probing" | "Downloading" | "Verifying" | "Finalizing" | "RetryScheduled"
+    )
+}
+
 async fn run_once() -> Result<i32, CliError> {
-    let (mut store, _data_dir, _lock) = open_store_exclusive()?;
-    let report = reconcile(&mut store)?;
-    println!(
-        "affluxd: reconciled ({} finalized, {} stale paused)",
-        report.finalized, report.stale_paused
-    );
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let cancel = Arc::clone(&cancel);
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    let mut opts = DownloadOptions {
-        checkpoint_interval: Duration::from_millis(250),
-        cancel,
-        ..DownloadOptions::default()
-    };
-
-    let resumable: Vec<(u64, String, String)> = store
-        .list_jobs()?
-        .into_iter()
-        .filter(|j| {
-            matches!(
-                j.state,
-                JobState::Paused
-                    | JobState::Failed
-                    | JobState::Queued
-                    | JobState::Probing
-                    | JobState::RetryScheduled
-                    | JobState::Downloading
-            )
-        })
-        .map(|j| (j.download_id.0, format!("{:?}", j.state), j.url.clone()))
-        .collect();
-
-    if resumable.is_empty() {
-        println!("affluxd: no resumable jobs");
-        return Ok(0);
-    }
-
-    let mut failures = 0;
-    for (id, state, url) in &resumable {
-        println!("affluxd: resuming #{id} ({state}) {url}");
-        match resume_download(
-            &mut store,
-            &_data_dir,
-            afflux_domain::DownloadId(*id),
-            None,
-            &mut opts,
-        )
+    let dir = data_dir();
+    std::fs::create_dir_all(dir.join("staging"))?;
+    let lock = DataDirLock::try_acquire(&dir)?;
+    let policy = RetryPolicy::from_env();
+    let handle = ServiceHandle::start_with_policy(dir, download_dir(), lock, policy)
         .await
-        {
-            Ok((view, _outcome)) => {
-                println!("affluxd: #{} -> {}", view.id, view.state);
+        .map_err(|e| CliError::Message(e.to_string()))?;
+
+    let ctrl_handle = handle.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_handle.shutdown().await;
+        }
+    });
+
+    let mut events = handle.subscribe();
+    loop {
+        let jobs = handle.list().await.map_err(CliError::Message)?;
+        if !jobs.iter().any(|j| is_active_state(&j.state)) {
+            let failures = jobs.iter().filter(|j| j.state == "Failed").count();
+            for j in &jobs {
+                println!("affluxd: #{} -> {} ({})", j.id, j.state, j.destination_path);
             }
-            Err(err) => {
-                failures += 1;
-                eprintln!("affluxd: #{id} failed: {err}");
-            }
+            handle.shutdown().await;
+            return Ok(if failures > 0 { 1 } else { 0 });
+        }
+        tokio::select! {
+            _ = events.recv() => {}
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
-    Ok(if failures > 0 { 1 } else { 0 })
 }
 
 fn service_handler(handle: ServiceHandle) -> ServiceHandler {
@@ -203,8 +168,6 @@ fn service_handler(handle: ServiceHandle) -> ServiceHandler {
                             reason: "unsupported URL scheme".to_owned(),
                         }
                     } else {
-                        // Accept only after the job is durably recorded; the
-                        // browser may then safely cancel its own download.
                         match handle.capture(url, filename).await {
                             Ok(_) => IpcResponse::CaptureAccepted { handoff_id },
                             Err(reason) => IpcResponse::CaptureRejected { handoff_id, reason },
@@ -223,14 +186,10 @@ async fn run_daemon() -> Result<i32, CliError> {
     let lock = DataDirLock::try_acquire(&dir)?;
     let pid_path = dir.join("affluxd.pid");
 
-    // Env-driven transport/limit policy (see RetryPolicy::from_env):
-    // stall timeout, rate limits, HTTP/2 override, proxy, request headers.
     let policy = RetryPolicy::from_env();
     let handle = ServiceHandle::start_with_policy(dir.clone(), download_dir(), lock, policy)
         .await
         .map_err(|e| CliError::Message(e.to_string()))?;
-    // Pidfile only once the service is up (still just before serving; clients
-    // should treat connectability, not pidfile presence, as readiness).
     std::fs::write(&pid_path, std::process::id().to_string())?;
     let endpoint = daemon_endpoint(&dir);
     let mut shutdown_watch = handle.shutdown_watch();
@@ -251,8 +210,6 @@ async fn run_daemon() -> Result<i32, CliError> {
         }
         changed = shutdown_watch.changed() => {
             let _ = changed;
-            // Grace period so the ShutdownOk response can flush to the client
-            // before this process exits.
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }

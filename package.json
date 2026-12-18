@@ -1,0 +1,56 @@
+{
+  "name": "afflux-workspace",
+  "private": true,
+  "description": "Cross-platform crash-safe segmented download manager monorepo (Rust engine, Tauri desktop app, Android app, WebExtension)",
+  "keywords": [
+    "afflux",
+    "download-manager",
+    "rust",
+    "tauri",
+    "webextension"
+  ],
+  "homepage": "https://github.com/rockerrishabh/afflux",
+  "bugs": {
+    "url": "https://github.com/rockerrishabh/afflux/issues"
+  },
+  "license": "GPL-3.0-only",
+  "author": "Rishabh Kumar <admin@rockerrishabh.me>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rockerrishabh/afflux.git"
+  },
+  "scripts": {
+    "dev:desktop": "pnpm --filter afflux-desktop tauri dev",
+    "build:desktop": "pnpm --filter afflux-desktop tauri build",
+    "build:desktop:nobundle": "pnpm --filter afflux-desktop tauri build --no-bundle",
+    "build:desktop:ui": "pnpm --filter afflux-desktop build",
+    "build:ext": "pnpm --filter afflux-extension build",
+    "build:cli": "cargo build --release -p afflux-cli -p afflux-native-host --bins",
+    "build:android": "cargo xtask build-android --mode debug --lint",
+    "build:android:release": "cargo xtask build-android --mode release",
+    "check": "pnpm fmt:check && pnpm lint && pnpm check:js && pnpm check:guardrails",
+    "check:js": "pnpm -r --if-present check",
+    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --exclude afflux-desktop --all-targets -- -D warnings",
+    "check:desktop": "pnpm --filter afflux-desktop check && pnpm --filter afflux-desktop build && cargo clippy -p afflux-desktop --all-targets -- -D warnings",
+    "check:guardrails": "cargo xtask check-guardrails && cargo deny check",
+    "lint": "pnpm lint:rust && pnpm lint:js",
+    "lint:rust": "cargo clippy --workspace --exclude afflux-desktop --all-targets -- -D warnings",
+    "lint:js": "oxlint --deny-warnings apps/desktop extension",
+    "lint:fix": "oxlint --fix apps/desktop extension",
+    "test": "pnpm test:rust && pnpm test:js",
+    "test:rust": "cargo test --workspace --exclude afflux-desktop && cargo test -p xtask",
+    "test:desktop": "pnpm --filter afflux-desktop build && cargo test -p afflux-desktop",
+    "test:js": "pnpm --filter afflux-extension check",
+    "fmt": "cargo fmt --all && oxfmt",
+    "fmt:check": "cargo fmt --all -- --check && oxfmt --check"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0"
+  },
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=10"
+  },
+  "packageManager": "pnpm@12.29.0"
+}

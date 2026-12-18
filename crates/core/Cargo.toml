@@ -1,32 +1,41 @@
 [package]
 name = "afflux-core"
+description = "Crash-safe segmented HTTP download engine and file finalizer for Afflux"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-afflux-domain = { version = "0.1.0", path = "../domain" }
-afflux-store = { version = "0.1.0", path = "../store" }
-blake3 = "1.8.9"
+afflux-domain.workspace = true
+afflux-store.workspace = true
+blake3.workspace = true
 bytes.workspace = true
-md5 = "0.8.1"
-reqwest = { workspace = true, features = ["http2", "rustls", "stream"], default-features = false }
+md5.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
-sha1 = "0.11.0"
+sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["full"] }
-tracing.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 url.workspace = true
 
 [dev-dependencies]
-afflux-testserver = { path = "../../testserver" }
-tempfile = "3.27.0"
+afflux-testserver.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target."cfg(unix)".dependencies]
-libc = "0.2.191"
+libc.workspace = true

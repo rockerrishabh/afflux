@@ -1,5 +1,6 @@
 use crate::ids::{DownloadId, Generation};
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollisionPolicy {
@@ -7,6 +8,32 @@ pub enum CollisionPolicy {
     OverwriteAuthorized,
     Skip,
     FailOnConflict,
+}
+
+impl CollisionPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rename => "Rename",
+            Self::OverwriteAuthorized => "OverwriteAuthorized",
+            Self::Skip => "Skip",
+            Self::FailOnConflict => "FailOnConflict",
+        }
+    }
+}
+
+impl FromStr for CollisionPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "Rename" => Ok(Self::Rename),
+            "OverwriteAuthorized" => Ok(Self::OverwriteAuthorized),
+            "Skip" => Ok(Self::Skip),
+            "FailOnConflict" => Ok(Self::FailOnConflict),
+            other => Err(other.to_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn gate10_valid_signed_manifest_and_key_rotation_succeeds() {
+    fn valid_signed_manifest_and_key_rotation_succeeds() {
         let old_key = signing_key_from_seed(1);
         let new_key = signing_key_from_seed(2);
         let keys = TrustedKeySet {
@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn gate10_rejects_tampered_payload_wrong_channel_arch_and_downgrade() {
+    fn rejects_tampered_payload_wrong_channel_arch_and_downgrade() {
         let key = signing_key_from_seed(7);
         let keys = TrustedKeySet {
             keys: vec![TrustedPublicKey {
@@ -435,12 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn gate10_artifact_sha256_verification_fails_on_tampered_bytes() {
+    fn artifact_sha256_verification_fails_on_tampered_bytes() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("afflux-gate10-{unique}.bin"));
+        let path = std::env::temp_dir().join(format!("afflux-updater-test-{unique}.bin"));
         {
             let mut f = std::fs::File::create(&path).unwrap();
             f.write_all(b"afflux-signed-binary-payload").unwrap();

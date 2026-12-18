@@ -1,4 +1,12 @@
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 
@@ -7,7 +15,7 @@ const jsDir = resolve(root, "dist", "js");
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 
 function collectFiles(dir, baseDir = dir) {
-  const entries = readdirSync(dir).sort();
+  const entries = readdirSync(dir).toSorted();
   const out = [];
   for (const entry of entries) {
     if (entry.startsWith(".")) continue;
@@ -84,6 +92,7 @@ for (const browser of ["chromium", "firefox"]) {
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   cpSync(jsDir, outDir, { recursive: true });
+  cpSync(resolve(root, "icons"), resolve(outDir, "icons"), { recursive: true });
   cpSync(resolve(root, browser, "manifest.json"), resolve(outDir, "manifest.json"));
   const archiveName =
     browser === "firefox"

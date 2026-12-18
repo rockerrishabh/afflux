@@ -1,163 +1,35 @@
-use crate::crypto::{KeyId, open_secret, seal_secret};
 use crate::schema::MIGRATIONS;
+use crate::types::{JobSummary, NewHttpJob, StoreError, StoredJob, now_epoch_secs};
 use afflux_domain::{
-    CollisionPolicy, DownloadId, FinalizationIntent, Generation, JobState, RepresentationIdentity,
-    SegmentId, SegmentLease,
+    CollisionPolicy, DownloadId, Generation, JobState, RepresentationIdentity, SegmentId,
+    SegmentLease,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("stale generation for {download_id}: expected {expected:?}, got {actual:?}")]
-    StaleGeneration {
-        download_id: DownloadId,
-        expected: Generation,
-        actual: Generation,
-    },
-    #[error("cursor moved backwards for {download_id} {segment_id}: db={db}, incoming={incoming}")]
-    BackwardCursor {
-        download_id: DownloadId,
-        segment_id: SegmentId,
-        db: u64,
-        incoming: u64,
-    },
-    #[error("missing segment {segment_id} for {download_id}")]
-    MissingSegment {
-        download_id: DownloadId,
-        segment_id: SegmentId,
-    },
-    #[error("invalid state serialization: {0}")]
-    InvalidState(String),
-    #[error("secret decryption failed (fail-closed): {0}")]
-    Secret(String),
-}
-
-/// `credentials.field_type` for sealed per-download request headers.
-pub const HEADERS_FIELD_TYPE: &str = "request_headers";
-
-/// `scheme://authority` origin of a URL (no path/query/userinfo), used to
-/// scope credential records. Falls back to the raw URL when unparseable.
-#[must_use]
-pub fn origin_of_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{authority}")
-}
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
-fn now_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-fn state_to_str(state: JobState) -> &'static str {
-    match state {
-        JobState::Queued => "Queued",
-        JobState::Probing => "Probing",
-        JobState::Downloading => "Downloading",
-        JobState::Verifying => "Verifying",
-        JobState::Finalizing => "Finalizing",
-        JobState::Complete => "Complete",
-        JobState::Pausing => "Pausing",
-        JobState::Paused => "Paused",
-        JobState::RetryScheduled => "RetryScheduled",
-        JobState::WaitingForNetwork => "WaitingForNetwork",
-        JobState::WaitingForCredentials => "WaitingForCredentials",
-        JobState::WaitingForAndroidOs(_) => "WaitingForAndroidOs",
-        JobState::DestinationConflict => "DestinationConflict",
-        JobState::Failed => "Failed",
+fn check_generation(
+    tx: &Transaction<'_>,
+    download_id: DownloadId,
+    generation: Generation,
+) -> Result<(), StoreError> {
+    let db_gen: i64 = tx.query_row(
+        "SELECT generation FROM jobs WHERE id = ?1",
+        params![download_id.0 as i64],
+        |row| row.get(0),
+    )?;
+    let expected_gen = Generation(db_gen as u64);
+    if expected_gen != generation {
+        return Err(StoreError::StaleGeneration {
+            download_id,
+            expected: expected_gen,
+            actual: generation,
+        });
     }
-}
-
-fn str_to_state(s: &str) -> Result<JobState, StoreError> {
-    match s {
-        "Queued" => Ok(JobState::Queued),
-        "Probing" => Ok(JobState::Probing),
-        "Downloading" => Ok(JobState::Downloading),
-        "Verifying" => Ok(JobState::Verifying),
-        "Finalizing" => Ok(JobState::Finalizing),
-        "Complete" => Ok(JobState::Complete),
-        "Pausing" => Ok(JobState::Pausing),
-        "Paused" => Ok(JobState::Paused),
-        "RetryScheduled" => Ok(JobState::RetryScheduled),
-        "WaitingForNetwork" => Ok(JobState::WaitingForNetwork),
-        "WaitingForCredentials" => Ok(JobState::WaitingForCredentials),
-        "DestinationConflict" => Ok(JobState::DestinationConflict),
-        "Failed" => Ok(JobState::Failed),
-        other => Err(StoreError::InvalidState(other.to_owned())),
-    }
-}
-
-fn policy_to_str(policy: CollisionPolicy) -> &'static str {
-    match policy {
-        CollisionPolicy::Rename => "Rename",
-        CollisionPolicy::OverwriteAuthorized => "OverwriteAuthorized",
-        CollisionPolicy::Skip => "Skip",
-        CollisionPolicy::FailOnConflict => "FailOnConflict",
-    }
-}
-
-fn str_to_policy(s: &str) -> Result<CollisionPolicy, StoreError> {
-    match s {
-        "Rename" => Ok(CollisionPolicy::Rename),
-        "OverwriteAuthorized" => Ok(CollisionPolicy::OverwriteAuthorized),
-        "Skip" => Ok(CollisionPolicy::Skip),
-        "FailOnConflict" => Ok(CollisionPolicy::FailOnConflict),
-        other => Err(StoreError::InvalidState(other.to_owned())),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JobSummary {
-    pub download_id: DownloadId,
-    pub state: JobState,
-    pub generation: Generation,
-    pub url: String,
-    pub total_len: Option<u64>,
-    pub staging_path: String,
-    pub destination_path: String,
-    pub bytes_committed: u64,
-    /// False after an explicit user pause: startup must not auto-resume.
-    pub auto_resume: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredJob {
-    pub download_id: DownloadId,
-    pub state: JobState,
-    pub generation: Generation,
-    pub url: String,
-    pub identity: RepresentationIdentity,
-    /// Optional `(kind, hex)` expected content hash verified after download.
-    pub expected_hash: Option<(String, String)>,
-    pub staging_path: String,
-    pub destination_path: String,
-    pub segments: Vec<SegmentLease>,
-}
-
-pub struct NewHttpJob<'a> {
-    pub download_id: DownloadId,
-    pub generation: Generation,
-    pub url: &'a str,
-    pub identity: &'a RepresentationIdentity,
-    pub expected_hash: Option<(&'a str, &'a str)>,
-    pub staging_path: &'a str,
-    pub destination_path: &'a str,
-    pub segments: &'a [SegmentLease],
+    Ok(())
 }
 
 impl Store {
@@ -218,7 +90,7 @@ impl Store {
              VALUES (?1, ?2, 0, 'native_http', ?3, ?4, ?4)",
             params![
                 job.download_id.0 as i64,
-                state_to_str(JobState::Downloading),
+                JobState::Downloading.as_str(),
                 job.generation.0 as i64,
                 now
             ],
@@ -243,7 +115,7 @@ impl Store {
                 job.download_id.0 as i64,
                 job.staging_path,
                 job.destination_path,
-                policy_to_str(CollisionPolicy::Rename)
+                CollisionPolicy::Rename.as_str()
             ],
         )?;
         for seg in job.segments {
@@ -309,9 +181,10 @@ impl Store {
                 bytes,
                 auto_resume,
             ) = item?;
+            let state: JobState = state_s.parse().map_err(StoreError::InvalidState)?;
             out.push(JobSummary {
                 download_id,
-                state: str_to_state(&state_s)?,
+                state,
                 generation,
                 url,
                 total_len: total.map(|v| v as u64),
@@ -366,9 +239,10 @@ impl Store {
         else {
             return Ok(None);
         };
+        let state: JobState = state_s.parse().map_err(StoreError::InvalidState)?;
         Ok(Some(StoredJob {
             download_id,
-            state: str_to_state(&state_s)?,
+            state,
             generation,
             url,
             identity: RepresentationIdentity {
@@ -423,7 +297,7 @@ impl Store {
             "UPDATE jobs SET generation = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
             params![
                 generation.0 as i64,
-                state_to_str(JobState::Downloading),
+                JobState::Downloading.as_str(),
                 now_epoch_secs(),
                 download_id.0 as i64,
             ],
@@ -484,19 +358,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let db_gen: i64 = tx.query_row(
-            "SELECT generation FROM jobs WHERE id = ?1",
-            params![download_id.0 as i64],
-            |row| row.get(0),
-        )?;
-        let expected_gen = Generation(db_gen as u64);
-        if expected_gen != generation {
-            return Err(StoreError::StaleGeneration {
-                download_id,
-                expected: expected_gen,
-                actual: generation,
-            });
-        }
+        check_generation(&tx, download_id, generation)?;
 
         for &(segment_id, new_cursor) in updates {
             let current: Option<(i64, i64)> = tx
@@ -547,9 +409,7 @@ impl Store {
 
     /// Dynamic segmentation: atomically shrink the donor lease to
     /// `donor_new_end` and insert the carved-off tail lease, in one
-    /// generation-fenced transaction. Crash-safe by construction: either
-    /// both changes land (resume sees the split) or neither does (resume
-    /// re-downloads the tail idempotently at absolute offsets).
+    /// generation-fenced transaction.
     pub fn split_segment_lease(
         &mut self,
         download_id: DownloadId,
@@ -561,19 +421,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let db_gen: i64 = tx.query_row(
-            "SELECT generation FROM jobs WHERE id = ?1",
-            params![download_id.0 as i64],
-            |row| row.get(0),
-        )?;
-        let expected_gen = Generation(db_gen as u64);
-        if expected_gen != generation {
-            return Err(StoreError::StaleGeneration {
-                download_id,
-                expected: expected_gen,
-                actual: generation,
-            });
-        }
+        check_generation(&tx, download_id, generation)?;
         let updated = tx.execute(
             "UPDATE segments SET end_exclusive = ?1
              WHERE download_id = ?2 AND segment_id = ?3 AND generation = ?4",
@@ -610,88 +458,6 @@ impl Store {
         Ok(())
     }
 
-    /// Seals and persists per-download request headers (replacing any
-    /// previous record). The job row must already exist (FK). Header
-    /// values never leave the sealed blob.
-    pub fn put_download_headers(
-        &mut self,
-        key: &[u8; 32],
-        key_id: KeyId,
-        download_id: DownloadId,
-        origin: &str,
-        headers: &[(String, String)],
-    ) -> Result<(), StoreError> {
-        let plaintext = serde_json::to_vec(headers)
-            .map_err(|e| StoreError::Secret(format!("header serialization failed: {e}")))?;
-        let sealed = seal_secret(key, key_id, download_id.0, HEADERS_FIELD_TYPE, &plaintext)
-            .map_err(|e| StoreError::Secret(e.to_string()))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM credentials WHERE download_id = ?1 AND field_type = ?2",
-            params![download_id.0 as i64, HEADERS_FIELD_TYPE],
-        )?;
-        tx.execute(
-            "INSERT INTO credentials (download_id, origin, field_type, payload, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                download_id.0 as i64,
-                origin,
-                HEADERS_FIELD_TYPE,
-                sealed,
-                now_epoch_secs(),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Opens sealed per-download headers. `Ok(None)` = no record.
-    /// Decryption/key mismatch is an error (fail-closed, ADR-0008).
-    pub fn load_download_headers(
-        &self,
-        key: &[u8; 32],
-        key_id: KeyId,
-        download_id: DownloadId,
-    ) -> Result<Option<Vec<(String, String)>>, StoreError> {
-        let payload: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT payload FROM credentials
-                 WHERE download_id = ?1 AND field_type = ?2 ORDER BY id DESC LIMIT 1",
-                params![download_id.0 as i64, HEADERS_FIELD_TYPE],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(None);
-        };
-        let plaintext = open_secret(key, key_id, download_id.0, HEADERS_FIELD_TYPE, &payload)
-            .map_err(|e| StoreError::Secret(e.to_string()))?;
-        let headers: Vec<(String, String)> = serde_json::from_slice(&plaintext)
-            .map_err(|e| StoreError::Secret(format!("sealed headers are corrupt: {e}")))?;
-        Ok(Some(headers))
-    }
-
-    pub fn has_download_headers(&self, download_id: DownloadId) -> Result<bool, StoreError> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM credentials WHERE download_id = ?1 AND field_type = ?2",
-            params![download_id.0 as i64, HEADERS_FIELD_TYPE],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
-    }
-
-    /// Purges sealed headers (on completion/removal, per ADR-0008 lifecycle).
-    pub fn delete_download_headers(&mut self, download_id: DownloadId) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM credentials WHERE download_id = ?1 AND field_type = ?2",
-            params![download_id.0 as i64, HEADERS_FIELD_TYPE],
-        )?;
-        Ok(())
-    }
-
     pub fn load_segments(&self, download_id: DownloadId) -> Result<Vec<SegmentLease>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT segment_id, generation, start_offset, end_exclusive, committed_cursor
@@ -710,40 +476,6 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn record_finalization_intent(
-        &mut self,
-        intent: &FinalizationIntent,
-    ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE jobs SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = ?4",
-            params![
-                state_to_str(JobState::Finalizing),
-                now_epoch_secs(),
-                intent.download_id.0 as i64,
-                intent.generation.0 as i64,
-            ],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO finalization_intents
-             (download_id, generation, staging_path, destination_path, expected_len, sha256_hex, collision_policy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                intent.download_id.0 as i64,
-                intent.generation.0 as i64,
-                intent.staging_path,
-                intent.destination_path,
-                intent.expected_len as i64,
-                intent.sha256_hex,
-                policy_to_str(intent.collision_policy),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn set_job_state(
         &mut self,
         download_id: DownloadId,
@@ -753,7 +485,7 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE jobs SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = ?4",
             params![
-                state_to_str(state),
+                state.as_str(),
                 now_epoch_secs(),
                 download_id.0 as i64,
                 generation.0 as i64,
@@ -813,70 +545,8 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        raw.as_deref().map(str_to_state).transpose()
-    }
-
-    pub fn pending_finalization_intents(&self) -> Result<Vec<FinalizationIntent>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT f.download_id, f.generation, f.staging_path, f.destination_path,
-                    f.expected_len, f.sha256_hex, f.collision_policy
-             FROM finalization_intents f
-             JOIN jobs j ON j.id = f.download_id
-             WHERE j.state = 'Finalizing'",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let policy_s: String = row.get(6)?;
-            Ok((
-                DownloadId(row.get::<_, i64>(0)? as u64),
-                Generation(row.get::<_, i64>(1)? as u64),
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)? as u64,
-                row.get::<_, Option<String>>(5)?,
-                policy_s,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (
-                download_id,
-                generation,
-                staging_path,
-                destination_path,
-                expected_len,
-                sha256_hex,
-                policy_s,
-            ) = item?;
-            out.push(FinalizationIntent {
-                download_id,
-                generation,
-                staging_path,
-                destination_path,
-                expected_len,
-                sha256_hex,
-                collision_policy: str_to_policy(&policy_s)?,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )?;
-        Ok(())
+        raw.map(|s| s.parse().map_err(StoreError::InvalidState))
+            .transpose()
     }
 }
 
@@ -921,74 +591,5 @@ mod tests {
             store.commit_segment_cursors(dl, Generation(2), &[(SegmentId(0), 300)]),
             Err(StoreError::StaleGeneration { .. })
         ));
-    }
-
-    #[test]
-    fn download_headers_seal_roundtrip_replace_and_purge() {
-        let mut store = Store::open_in_memory().unwrap();
-        let dl = DownloadId(7);
-        let generation = Generation(1);
-        let segs = partition_static(dl, generation, 100, 1);
-        let id = RepresentationIdentity {
-            etag: None,
-            last_modified: None,
-            total_len: Some(100),
-        };
-        store
-            .create_http_job(&NewHttpJob {
-                download_id: dl,
-                generation,
-                url: "http://example/file",
-                identity: &id,
-                expected_hash: None,
-                staging_path: "a.part",
-                destination_path: "a",
-                segments: &segs,
-            })
-            .unwrap();
-
-        let key = [9u8; 32];
-        let key_id = crate::crypto::KeyId::from([3u8; 8]);
-        let wrong_key = [8u8; 32];
-
-        assert!(!store.has_download_headers(dl).unwrap());
-        assert!(
-            store
-                .load_download_headers(&key, key_id, dl)
-                .unwrap()
-                .is_none()
-        );
-
-        let headers = vec![("Authorization".to_owned(), "Bearer secret".to_owned())];
-        store
-            .put_download_headers(&key, key_id, dl, "http://example", &headers)
-            .unwrap();
-        assert!(store.has_download_headers(dl).unwrap());
-        assert_eq!(
-            store.load_download_headers(&key, key_id, dl).unwrap(),
-            Some(headers)
-        );
-        // Wrong key fails closed.
-        assert!(matches!(
-            store.load_download_headers(&wrong_key, key_id, dl),
-            Err(StoreError::Secret(_))
-        ));
-
-        // Replace semantics: second put wins, single record.
-        let headers2 = vec![("Cookie".to_owned(), "sid=1".to_owned())];
-        store
-            .put_download_headers(&key, key_id, dl, "http://example", &headers2)
-            .unwrap();
-        assert_eq!(
-            store.load_download_headers(&key, key_id, dl).unwrap(),
-            Some(headers2)
-        );
-
-        store.delete_download_headers(dl).unwrap();
-        assert!(!store.has_download_headers(dl).unwrap());
-        assert_eq!(
-            origin_of_url("https://user:pw@ex.com:8443/a?b=1"),
-            "https://ex.com:8443"
-        );
     }
 }

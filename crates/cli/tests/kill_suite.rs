@@ -165,9 +165,8 @@ fn newest_job_id(data: &Path, after: u64) -> Option<u64> {
 }
 
 fn integrity_ok(data: &Path) -> bool {
-    let conn = match rusqlite::Connection::open(data.join("afflux.db")) {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Ok(conn) = rusqlite::Connection::open(data.join("afflux.db")) else {
+        return false;
     };
     conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
         .map(|v| v == "ok")

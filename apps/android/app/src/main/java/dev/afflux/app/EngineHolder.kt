@@ -15,8 +15,7 @@ object EngineHolder {
     @Synchronized
     fun get(context: Context): AndroidEngine {
         engine?.let { return it }
-        val db = context.filesDir.resolve("afflux.db")
-        val created = AndroidEngine(db.absolutePath)
+        val created = AndroidEngine(context.filesDir.absolutePath)
         try {
             val downloadDir = context.getExternalFilesDir(null)?.resolve("Download")
                 ?: context.filesDir.resolve("downloads")

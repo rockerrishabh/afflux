@@ -1,8 +1,9 @@
 //! Download-task runner: executes one job (fresh or resume) with the
 //! retry policy, checkpointing cursor commits through the actor sink.
 
+use crate::actor::{Actor, PendingWork};
 use crate::channels::ProgressSink;
-use crate::{DEFAULT_SEGMENTS, PendingWork, ReconcileReport, Reply, RetryPolicy, ServiceError};
+use crate::policy::{DEFAULT_SEGMENTS, ReconcileReport, Reply, RetryPolicy, ServiceError};
 use afflux_core::{
     CursorSink, DownloadOptions, DownloadOutcome, EngineError, SegmentedDownloadRequest,
     TokenBucket, build_http1_client_with, download_segmented, resume_segmented,
@@ -387,7 +388,7 @@ pub fn load_or_init_master_key(
     }
 }
 
-impl crate::Actor {
+impl Actor {
     /// Lazily loads (once) and caches the credential vault master key.
     pub(crate) fn master_key(&mut self) -> Option<([u8; 32], afflux_store::KeyId)> {
         if self.vault.is_none() {
@@ -431,10 +432,10 @@ pub fn reconcile(store: &mut Store) -> Result<ReconcileReport, ServiceError> {
 }
 
 #[must_use]
-pub(crate) fn view_from_summary(s: &JobSummary) -> IpcJobView {
+pub fn view_from_summary(s: &JobSummary) -> IpcJobView {
     IpcJobView {
         id: s.download_id.0,
-        state: format!("{:?}", s.state),
+        state: s.state.as_str().to_owned(),
         generation: s.generation.0,
         url: s.url.clone(),
         total_len: s.total_len,
@@ -513,7 +514,7 @@ mod tests {
     }
 }
 
-impl crate::Actor {
+impl Actor {
     /// Creates a durable placeholder job for a browser capture and queues its
     /// download. Replies only after the job row is persisted, so a browser may
     /// safely cancel its own download once acknowledged.

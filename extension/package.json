@@ -2,6 +2,25 @@
   "name": "afflux-extension",
   "version": "0.1.0",
   "private": true,
+  "description": "Manifest V3 browser extension bridging Firefox and Chromium downloads to Afflux",
+  "keywords": [
+    "afflux",
+    "chromium",
+    "download-manager",
+    "firefox",
+    "webextension"
+  ],
+  "homepage": "https://github.com/rockerrishabh/afflux",
+  "bugs": {
+    "url": "https://github.com/rockerrishabh/afflux/issues"
+  },
+  "license": "GPL-3.0-only",
+  "author": "Rishabh Kumar <admin@rockerrishabh.me>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rockerrishabh/afflux.git",
+    "directory": "extension"
+  },
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit && node --experimental-strip-types --test src/handoff.test.ts",

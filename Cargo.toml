@@ -1,22 +1,35 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/domain",
-    "crates/store",
-    "crates/core",
-    "testserver",
-    "crates/ipc",
-    "crates/native-host",
-    "crates/media",
-    "crates/updater",
-    "crates/android-ffi",
-    "crates/cli",
-    "crates/service",
+  "crates/domain",
+  "crates/store",
+  "crates/core",
+  "testserver",
+  "crates/ipc",
+  "crates/native-host",
+  "crates/media",
+  "crates/updater",
+  "crates/android-ffi",
+  "crates/cli",
+  "crates/service",
+  "apps/desktop/src-tauri",
+  "xtask",
 ]
-
-# The Tauri desktop host is its own workspace (WebKit/WebView2 system deps
-# must not leak into the headless CI workspace builds).
-exclude = ["apps/desktop/src-tauri"]
+# Keep bare `cargo check/test` headless (Tauri WebKit system deps stay opt-in
+# via `-p afflux-desktop`, and dev tooling lives in `xtask`).
+default-members = [
+  "crates/domain",
+  "crates/store",
+  "crates/core",
+  "testserver",
+  "crates/ipc",
+  "crates/native-host",
+  "crates/media",
+  "crates/updater",
+  "crates/android-ffi",
+  "crates/cli",
+  "crates/service",
+]
 
 [profile.release]
 opt-level = "z"
@@ -29,27 +42,64 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.89"
+authors = ["Rishabh Kumar <admin@rockerrishabh.me>"]
+repository = "https://github.com/rockerrishabh/afflux"
+readme = "README.md"
+keywords = ["download-manager", "http", "cli", "tauri"]
+categories = ["network-programming", "command-line-utilities"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
 
 [workspace.dependencies]
+afflux-core = { path = "crates/core" }
 afflux-domain = { path = "crates/domain" }
+afflux-ipc = { path = "crates/ipc" }
+afflux-native-host = { path = "crates/native-host" }
+afflux-service = { path = "crates/service" }
+afflux-store = { path = "crates/store" }
+afflux-testserver = { path = "testserver" }
 
 argon2 = "0.6.0"
+base64 = "0.23.1"
+blake3 = "1.8.9"
 bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "http1", "server"] }
+keyring = { version = "4.2.0", features = [
+  "windows-native-keyring-store",
+  "apple-native-keyring-store",
+  "zbus-secret-service-keyring-store",
+] }
+libc = "0.2.191"
+md5 = "0.8.1"
 proptest = "1.12.0"
 rand = "0.10.5"
-reqwest = { version = "0.13.5", default-features = false, features = [
-    "rustls",
-    "stream",
-] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "stream"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha1 = "0.11.0"
 sha2 = "0.11.3"
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-build = "2.8.1"
+tauri-plugin-single-instance = "2.5.5"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["full"] }
-tracing = "0.1.45"
+tokio = { version = "1.54.2", default-features = false }
+uniffi = "0.33.0"
 url = "2.5.9"
+windows-sys = "0.101.0"

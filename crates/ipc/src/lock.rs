@@ -50,7 +50,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn gate4_exclusive_data_dir_lock_blocks_second_owner_until_exit() {
+    fn exclusive_data_dir_lock_blocks_second_owner_until_exit() {
         let dir = tempdir().unwrap();
         let owner1 = DataDirLock::try_acquire(dir.path()).unwrap();
         assert!(matches!(

@@ -20,7 +20,7 @@ fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn gate1_n_segments_open_n_tcp_connections_and_match_payload() {
+async fn n_segments_open_n_tcp_connections_and_match_payload() {
     let payload = deterministic_bytes(128 * 1024, 17);
     let server = start_test_server(payload.clone(), payload.clone())
         .await
@@ -63,7 +63,7 @@ async fn gate1_n_segments_open_n_tcp_connections_and_match_payload() {
 }
 
 #[tokio::test]
-async fn gate1_rejects_same_size_changed_etag_and_bad_range_responses() {
+async fn rejects_same_size_changed_etag_and_bad_range_responses() {
     let v1 = deterministic_bytes(64 * 1024, 1);
     let v2 = deterministic_bytes(64 * 1024, 99);
     let server = start_test_server(v1.clone(), v2.clone()).await.unwrap();
@@ -144,7 +144,7 @@ async fn gate1_rejects_same_size_changed_etag_and_bad_range_responses() {
 }
 
 #[test]
-fn gate2_fenced_writer_rejects_stale_and_fenced_writes() {
+fn fenced_writer_rejects_stale_and_fenced_writes() {
     let dl = DownloadId(1);
     let gen1 = Generation(1);
     let leases = partition_static(dl, gen1, 1000, 1);
@@ -179,7 +179,7 @@ fn gate2_fenced_writer_rejects_stale_and_fenced_writes() {
 }
 
 #[test]
-fn gate3_power_cut_simulation_and_finalization_reconciliation() {
+fn power_cut_simulation_and_finalization_reconciliation() {
     let dl = DownloadId(7);
     let gen1 = Generation(1);
     let leases = partition_static(dl, gen1, 8192, 1);

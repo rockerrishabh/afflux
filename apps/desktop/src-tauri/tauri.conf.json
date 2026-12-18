@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.afflux.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -27,12 +27,35 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Rishabh Kumar",
+    "homepage": "https://github.com/rockerrishabh/afflux",
+    "copyright": "Copyright (C) 2026 Rishabh Kumar",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../../../LICENSE",
+    "category": "Utility",
+    "shortDescription": "Crash-safe segmented download manager",
+    "longDescription": "Afflux is an open-source, crash-safe segmented download manager built on a Rust engine with SQLite WAL checkpointing, dynamic tail-splitting, and browser integration.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installMode": "currentUser",
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": "en-US",
+        "bannerPath": "icons/wix-banner.bmp",
+        "dialogImagePath": "icons/wix-dialog.bmp"
+      }
+    }
   }
 }

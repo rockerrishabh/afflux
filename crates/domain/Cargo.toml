@@ -1,13 +1,23 @@
 [package]
 name = "afflux-domain"
+description = "Shared domain types, states, error codes, and collision policies for Afflux"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-serde = { workspace = true }
-thiserror = { workspace = true }
+serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-proptest = { workspace = true }
+proptest.workspace = true

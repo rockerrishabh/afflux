@@ -1,27 +1,33 @@
 [package]
 name = "afflux-android-ffi"
+description = "UniFFI bindings exposing afflux-service to the Afflux Android app"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 publish = false
+
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-afflux-core = { version = "0.1.0", path = "../core" }
-afflux-domain = { version = "0.1.0", path = "../domain" }
-afflux-ipc = { version = "0.1.0", path = "../ipc" }
-afflux-service = { version = "0.1.0", path = "../service" }
-afflux-store = { version = "0.1.0", path = "../store" }
+afflux-ipc.workspace = true
+afflux-service.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 # The `cli` feature (clap/askama bindgen) is only needed by the host-side
 # uniffi-bindgen binary; keep it out of the Android cdylib dependency graph.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-uniffi = { version = "0.33.0", features = ["cli"] }
+uniffi = { workspace = true, features = ["cli"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-uniffi = { version = "0.33.0" }
+uniffi.workspace = true

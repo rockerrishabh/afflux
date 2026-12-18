@@ -25,14 +25,17 @@ impl ProcessTreeChild {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
 
+            // SAFETY: null security attributes and null name create an unnamed job object.
             let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if job.is_null() {
                 return Err(io::Error::last_os_error());
             }
 
+            // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct where all-zero is valid.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
+            // SAFETY: `job` is valid and `info` matches `JobObjectExtendedLimitInformation` size.
             let ok = unsafe {
                 SetInformationJobObject(
                     job,
@@ -43,6 +46,7 @@ impl ProcessTreeChild {
             };
             if ok == 0 {
                 let err = io::Error::last_os_error();
+                // SAFETY: `job` is a valid open handle not yet closed.
                 unsafe { CloseHandle(job) };
                 return Err(err);
             }
@@ -50,16 +54,19 @@ impl ProcessTreeChild {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    // SAFETY: `job` is a valid open handle; spawn failed so clean it up.
                     unsafe { CloseHandle(job) };
                     return Err(e);
                 }
             };
 
+            // SAFETY: `job` and `child`'s process handle are both valid open handles.
             let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
             if assigned == 0 {
                 let err = io::Error::last_os_error();
                 let _ = child.kill();
                 let _ = child.wait();
+                // SAFETY: `job` is a valid open handle; assignment failed so clean it up.
                 unsafe { CloseHandle(job) };
                 return Err(err);
             }
@@ -87,6 +94,7 @@ impl ProcessTreeChild {
         {
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
             if !self.job.is_null() {
+                // SAFETY: `self.job` is non-null and owned by `self` until `Drop`.
                 let ok = unsafe { TerminateJobObject(self.job, 1) };
                 if ok == 0 {
                     return Err(io::Error::last_os_error());
@@ -99,6 +107,7 @@ impl ProcessTreeChild {
         #[cfg(unix)]
         {
             let pgid = self.child.id() as libc::pid_t;
+            // SAFETY: negative `pgid` targets the process group spawned via `process_group(0)`.
             let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
             if rc != 0 {
                 let err = io::Error::last_os_error();
@@ -117,6 +126,7 @@ impl Drop for ProcessTreeChild {
         let _ = self.kill_tree();
         #[cfg(windows)]
         if !self.job.is_null() {
+            // SAFETY: `self.job` is non-null and only closed once here in `Drop`.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
             self.job = std::ptr::null_mut();
         }
@@ -137,24 +147,28 @@ mod tests {
             use windows_sys::Win32::System::Threading::{
                 GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
+            // SAFETY: querying process exit status by PID; null handle is checked below.
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if handle.is_null() {
                 return false;
             }
             let mut code: u32 = 0;
+            // SAFETY: `handle` is non-null and `&raw mut code` points to valid stack storage.
             let ok = unsafe { GetExitCodeProcess(handle, &raw mut code) };
+            // SAFETY: `handle` is a valid process handle owned by this function.
             unsafe { CloseHandle(handle) };
             ok != 0 && code == STILL_ACTIVE as u32
         }
 
         #[cfg(unix)]
         {
+            // SAFETY: signal 0 probes existence without delivering a signal.
             unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
         }
     }
 
     #[test]
-    fn gate8_kill_tree_terminates_grandchild_processes_and_cleans_cookie_file() {
+    fn kill_tree_terminates_grandchild_processes_and_cleans_cookie_file() {
         let dir = tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let cookie = TempCookieFile::create(dir.path(), "tree-test", b"cookie=1").unwrap();

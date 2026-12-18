@@ -36,8 +36,9 @@ interface ExtApi {
   };
 }
 
-const ext = ((globalThis as unknown as { browser?: ExtApi; chrome?: ExtApi }).browser ??
-  (globalThis as unknown as { chrome: ExtApi }).chrome);
+const ext =
+  (globalThis as unknown as { browser?: ExtApi; chrome?: ExtApi }).browser ??
+  (globalThis as unknown as { chrome: ExtApi }).chrome;
 
 async function loadIntents(): Promise<Record<string, HandoffRecord>> {
   const data = await ext.storage.local.get(HANDOFF_STORAGE_KEY);
@@ -122,7 +123,9 @@ const adapter: BrowserDownloadAdapter = {
           user_agent: navigator.userAgent,
         }),
         new Promise<never>((_, reject) => {
-          controller.signal.addEventListener("abort", () => reject(new Error("native-host timeout")));
+          controller.signal.addEventListener("abort", () =>
+            reject(new Error("native-host timeout")),
+          );
         }),
       ])) as { type?: string; reason?: string };
 

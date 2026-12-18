@@ -11,5 +11,5 @@ pub use protocol::{
 };
 pub use transport::{
     IpcEndpoint, ServiceHandler, TransportError, client_roundtrip, client_roundtrip_with_version,
-    handle_ipc_stream, handle_service_stream, serve_ipc_endpoint,
+    handle_service_stream, serve_ipc_endpoint,
 };

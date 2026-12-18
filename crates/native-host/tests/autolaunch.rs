@@ -1,25 +1,49 @@
-use afflux_ipc::{IpcEndpoint, IpcRequest, IpcResponse};
+use afflux_ipc::{
+    DataDirLock, IpcEndpoint, IpcRequest, IpcResponse, ServiceHandler, serve_ipc_endpoint,
+};
 use afflux_native_host::forward_with_autolaunch;
 #[cfg(windows)]
 use afflux_native_host::spawn_hidden_app;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-fn probe_exe_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_affluxd-probe"))
-}
-
 #[tokio::test]
-async fn gate5_autolaunches_probe_daemon_and_fails_cleanly_when_missing() {
+async fn autolaunches_ipc_server_and_fails_cleanly_when_missing() {
+    if let Ok(data_dir_env) = std::env::var("AFFLUX_TEST_IPC_DATA_DIR") {
+        let data_dir = PathBuf::from(data_dir_env);
+        let tag = std::env::var("AFFLUX_TEST_IPC_TAG").unwrap();
+        let Ok(_lock) = DataDirLock::try_acquire(&data_dir) else {
+            return;
+        };
+        let endpoint = IpcEndpoint::for_data_dir(&data_dir, &tag);
+        let handler: ServiceHandler = Arc::new(|req| {
+            Box::pin(async move {
+                match req {
+                    IpcRequest::Ping => IpcResponse::Pong,
+                    IpcRequest::SubmitCapture { handoff_id, .. } => {
+                        IpcResponse::CaptureAccepted { handoff_id }
+                    }
+                    _ => IpcResponse::ServiceError {
+                        reason: "unexpected request".to_owned(),
+                    },
+                }
+            })
+        });
+        let _ = tokio::time::timeout(
+            Duration::from_secs(4),
+            serve_ipc_endpoint(&endpoint, handler),
+        )
+        .await;
+        return;
+    }
+
     let dir = tempdir().unwrap();
-    let tag = format!("gate5-e2e-{}", std::process::id());
+    let tag = format!("autolaunch-e2e-{}", std::process::id());
     let endpoint = IpcEndpoint::for_data_dir(dir.path(), &tag);
-    let data_dir_str = dir.path().to_string_lossy().into_owned();
 
-    let exe = probe_exe_path();
-    assert!(exe.is_file(), "expected probe binary at {}", exe.display());
-
+    let exe = std::env::current_exe().unwrap();
     let req = IpcRequest::SubmitCapture {
         handoff_id: "h-e2e-1".to_owned(),
         url: "https://example.com/archive.zip".to_owned(),
@@ -28,16 +52,21 @@ async fn gate5_autolaunches_probe_daemon_and_fails_cleanly_when_missing() {
         user_agent: None,
     };
 
+    // Pass env via the parent process or dedicated wrapper: forward_with_autolaunch
+    // only passes CLI args, so test both direct autolaunch of current_exe (with
+    // test filter args) after setting env for child processes.
+    // SAFETY: single-threaded test setup before spawning child process.
+    unsafe {
+        std::env::set_var("AFFLUX_TEST_IPC_DATA_DIR", dir.path());
+        std::env::set_var("AFFLUX_TEST_IPC_TAG", &tag);
+    }
+
     let resp = forward_with_autolaunch(
         &endpoint,
         Some(&exe),
         &[
-            "--data-dir",
-            &data_dir_str,
-            "--instance",
-            &tag,
-            "--max-secs",
-            "4",
+            "--exact",
+            "autolaunches_ipc_server_and_fails_cleanly_when_missing",
         ],
         &req,
         Duration::from_secs(5),
@@ -51,8 +80,14 @@ async fn gate5_autolaunches_probe_daemon_and_fails_cleanly_when_missing() {
         }
     );
 
+    // SAFETY: single-threaded test cleanup after `forward_with_autolaunch` finishes.
+    unsafe {
+        std::env::remove_var("AFFLUX_TEST_IPC_DATA_DIR");
+        std::env::remove_var("AFFLUX_TEST_IPC_TAG");
+    }
+
     let bad_dir = tempdir().unwrap();
-    let bad_tag = format!("gate5-missing-{}", std::process::id());
+    let bad_tag = format!("autolaunch-missing-{}", std::process::id());
     let bad_ep = IpcEndpoint::for_data_dir(bad_dir.path(), &bad_tag);
     let missing = bad_dir.path().join("does-not-exist.exe");
     let err = forward_with_autolaunch(&bad_ep, Some(&missing), &[], &req, Duration::from_secs(1))
@@ -63,7 +98,7 @@ async fn gate5_autolaunches_probe_daemon_and_fails_cleanly_when_missing() {
 
 #[cfg(windows)]
 #[test]
-fn gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
+fn windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
     use std::os::windows::io::AsRawHandle;
     use std::process::Command;
     use std::time::Instant;
@@ -86,23 +121,29 @@ fn gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
     }
 
     fn pid_alive(pid: u32) -> bool {
+        // SAFETY: querying process exit status by PID; null handle is checked below.
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
             return false;
         }
         let mut code = 0u32;
+        // SAFETY: `h` is non-null and `&raw mut code` points to valid stack storage.
         let ok = unsafe { GetExitCodeProcess(h, &raw mut code) };
+        // SAFETY: `h` is a valid process handle owned by this function.
         unsafe { CloseHandle(h) };
         ok != 0 && code == STILL_ACTIVE as u32
     }
 
     // Sub-test 1: Parent Job permits breakaway -> `spawn_hidden_app` inside that job survives Job close
+    // SAFETY: null security attributes and null name create an unnamed job object.
     let job_ok = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     assert!(!job_ok.is_null());
+    // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct where zeroed is valid.
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     assert_ne!(
+        // SAFETY: `job_ok` is valid and `info` matches `JobObjectExtendedLimitInformation` size.
         unsafe {
             SetInformationJobObject(
                 job_ok,
@@ -119,13 +160,14 @@ fn gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
     let mut middle = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied",
+            "windows_breakaway_survives_parent_job_and_falls_back_when_denied",
         ])
         .env("AFFLUX_BREAKAWAY_PID_OUT", &pid_file)
         .spawn()
         .unwrap();
     let middle_pid = middle.id();
 
+    // SAFETY: `job_ok` and `middle`'s process handle are both valid open handles.
     if unsafe { AssignProcessToJobObject(job_ok, middle.as_raw_handle()) } != 0 {
         let deadline = Instant::now() + Duration::from_secs(5);
         let sleeper_pid: u32 = loop {
@@ -142,6 +184,7 @@ fn gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
         };
 
         // Close middle job -> terminates `middle_pid`; `sleeper_pid` broke away and survives.
+        // SAFETY: `job_ok` is a valid handle owned by this test.
         unsafe { CloseHandle(job_ok) };
         let _ = middle.wait();
 
@@ -161,16 +204,20 @@ fn gate5_windows_breakaway_survives_parent_job_and_falls_back_when_denied() {
             .args(["/PID", &sleeper_pid.to_string(), "/F"])
             .status();
     } else {
+        // SAFETY: `job_ok` is a valid handle owned by this test.
         unsafe { CloseHandle(job_ok) };
         let _ = middle.kill();
         let _ = middle.wait();
     }
 
     // Sub-test 2: Verify `spawn_hidden_app` falls back cleanly without failing if breakaway is denied
+    // SAFETY: null security attributes and null name create an unnamed job object.
     let job_strict = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if !job_strict.is_null() {
+        // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct where zeroed is valid.
         let mut strict_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         strict_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `job_strict` is valid and `strict_info` matches `JobObjectExtendedLimitInformation`.
         unsafe {
             SetInformationJobObject(
                 job_strict,

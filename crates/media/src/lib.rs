@@ -211,7 +211,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn gate8_rejects_header_injection_and_relative_helper_paths() {
+    fn rejects_header_injection_and_relative_helper_paths() {
         let mut cfg = YtDlpStdinConfig::default();
         assert!(cfg.add_header("X-Test", "ok").is_ok());
         assert!(matches!(
@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn gate8_cookie_file_cleanup_and_update_downgrade_protection() {
+    fn cookie_file_cleanup_and_update_downgrade_protection() {
         let dir = tempdir().unwrap();
         let path = {
             let cookie = TempCookieFile::create(dir.path(), "job1", b"# Netscape\n").unwrap();

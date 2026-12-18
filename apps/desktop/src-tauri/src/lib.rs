@@ -34,7 +34,7 @@ impl AppState {
 
 /// Wire DTO for `ServiceHandle::subscribe()` events. `JobProgress` is lossy
 /// by design; `Resync` tells the UI to re-list after a broadcast lag.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EventDto {
     JobUpdated {
@@ -77,6 +77,14 @@ async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<IpcJobView>, S
 /// Queues a download and returns immediately; the waiter in `service.add`
 /// resolves only at completion, so the actual call runs detached and the UI
 /// learns about the job through the event stream (+ a timed re-list).
+fn parse_header_pair(header: Option<&Vec<String>>) -> Result<Vec<(String, String)>, String> {
+    match header {
+        None => Ok(Vec::new()),
+        Some(pair) if pair.len() == 2 => Ok(vec![(pair[0].clone(), pair[1].clone())]),
+        Some(_) => Err("header must be a [name, value] pair".to_owned()),
+    }
+}
+
 #[tauri::command]
 async fn add_download(
     state: State<'_, AppState>,
@@ -88,11 +96,7 @@ async fn add_download(
     header: Option<Vec<String>>,
 ) -> Result<(), String> {
     let handle = state.handle()?;
-    let request_headers = match &header {
-        None => Vec::new(),
-        Some(pair) if pair.len() == 2 => vec![(pair[0].clone(), pair[1].clone())],
-        Some(_) => return Err("header must be a [name, value] pair".to_owned()),
-    };
+    let request_headers = parse_header_pair(header.as_ref())?;
     let spec = AddSpec {
         url,
         dir: None,
@@ -146,8 +150,8 @@ async fn start_service() -> Result<ServiceHandle, String> {
         lock,
         afflux_service::RetryPolicy::from_env(),
     )
-        .await
-        .map_err(|e| e.to_string())
+    .await
+    .map_err(|e| e.to_string())
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -187,10 +191,8 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
                 let tray_slot = slot.clone();
                 let tray_handle = app_handle.clone();
-                let mut tray_builder = TrayIconBuilder::new();
-                if let Some(icon) = app.default_window_icon() {
-                    tray_builder = tray_builder.icon(icon.clone());
-                }
+                let tray_builder =
+                    TrayIconBuilder::new().icon(tauri::include_image!("icons/tray.png"));
                 let _tray = tray_builder
                     .menu(&menu)
                     // Left-click toggles the window (below); the menu opens
@@ -273,4 +275,46 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Afflux desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_header_pair_validates_shape() {
+        assert_eq!(parse_header_pair(None).unwrap(), Vec::new());
+        let ok = vec!["Authorization".to_owned(), "Bearer tok".to_owned()];
+        assert_eq!(
+            parse_header_pair(Some(&ok)).unwrap(),
+            vec![("Authorization".to_owned(), "Bearer tok".to_owned())]
+        );
+        assert!(parse_header_pair(Some(&vec!["only-one".to_owned()])).is_err());
+    }
+
+    #[test]
+    fn event_dto_serializes_tagged_service_events() {
+        let ev = ServiceEvent::JobProgress {
+            id: 42,
+            bytes_committed: 512,
+            total_len: Some(1024),
+        };
+        let dto = EventDto::from(&ev);
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["type"], "job_progress");
+        assert_eq!(json["id"], 42);
+        assert_eq!(json["bytes_committed"], 512);
+        assert_eq!(json["total_len"], 1024);
+
+        let resync = serde_json::to_value(EventDto::Resync).unwrap();
+        assert_eq!(resync["type"], "resync");
+    }
+
+    #[test]
+    fn app_state_reports_error_before_service_ready() {
+        let state = AppState {
+            service: Arc::new(Mutex::new(None)),
+        };
+        assert!(state.handle().is_err());
+    }
 }

@@ -1,12 +1,12 @@
 ---
 name: Bug report
-about: Report a defect in Afflux (engine, daemon, CLI, extension, Android)
+about: Report a defect in Afflux (engine, daemon, CLI, desktop, extension, Android)
 title: ""
 labels: bug
 ---
 
 **Component**
-Engine / daemon (`affluxd`) / CLI (`afflux`) / browser extension / Android — pick one.
+Engine / daemon (`affluxd`) / CLI (`afflux`) / desktop (`afflux-desktop`) / browser extension / Android — pick one.
 
 **Describe the bug**
 What happened, and what you expected instead.
@@ -18,8 +18,8 @@ What happened, and what you expected instead.
 
 **Environment**
 - OS + version:
-- Afflux version (`afflux --help` / release tag):
-- Install method (release binary, `cargo build`, extension store/unpacked):
+- Afflux version (`afflux --version` / release tag):
+- Install method (release binary, installer, `cargo build`, extension store/unpacked):
 
 **Logs / state**
 `afflux list --json` output, `affluxd.log` tail, and relevant `affluxd`/`afflux` stderr.

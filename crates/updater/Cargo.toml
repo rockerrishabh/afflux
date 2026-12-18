@@ -1,15 +1,24 @@
 [package]
 name = "afflux-updater"
+description = "Signed manifest verification and staged update primitives for Afflux"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-base64 = "0.23.1"
-ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+base64.workspace = true
+ed25519-dalek.workspace = true
 serde.workspace = true
-serde_json = "1.0.157"
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

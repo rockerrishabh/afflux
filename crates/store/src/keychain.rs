@@ -1,7 +1,7 @@
 use crate::crypto::KeyId;
 #[cfg(not(target_os = "android"))]
 use crate::repo::Store;
-use crate::repo::StoreError;
+use crate::types::StoreError;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -86,10 +86,10 @@ mod tests {
     use crate::crypto::{open_secret, seal_secret};
 
     #[test]
-    fn gate9_live_desktop_keyring_roundtrip_and_fail_closed() {
+    fn live_desktop_keyring_roundtrip_and_fail_closed() {
         let mut store = Store::open_in_memory().unwrap();
         let service = "dev.afflux.test";
-        let account = format!("phase0-gate9-{}", std::process::id());
+        let account = format!("afflux-keyring-test-{}", std::process::id());
 
         // Ensure clean initial state
         if let Ok(entry) = keyring::Entry::new(service, &account) {

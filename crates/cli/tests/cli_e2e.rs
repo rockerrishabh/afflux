@@ -539,3 +539,16 @@ async fn hash_flags_verify_and_reject() {
 
     stop_daemon(data.path(), downloads.path()).await;
 }
+
+#[tokio::test]
+async fn cli_version_and_help_succeed() {
+    let data = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let ver = run_afflux(data.path(), downloads.path(), &["--version"]).await;
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("afflux "));
+
+    let help = run_afflux(data.path(), downloads.path(), &["--help"]).await;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("native-host install"));
+}

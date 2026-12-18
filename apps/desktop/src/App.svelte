@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
+  import affluxMark from './assets/afflux-mark.svg'
 
   // Mirrors afflux_ipc::IpcJobView (serde field names are snake_case).
   interface JobView {
@@ -44,7 +45,7 @@
   function upsert(view: JobView) {
     const i = jobs.findIndex((j) => j.id === view.id)
     if (i >= 0) jobs[i] = view
-    else jobs = [...jobs, view].sort((a, b) => a.id - b.id)
+    else jobs = [...jobs, view].toSorted((a, b) => a.id - b.id)
   }
 
   async function relist() {
@@ -164,7 +165,10 @@
 
 <main>
   <header>
-    <h1>Afflux</h1>
+    <div class="brand">
+      <img class="brand-mark" src={affluxMark} alt="" width="24" height="24" />
+      <h1>Afflux</h1>
+    </div>
     <span class="count">{jobs.length} job{jobs.length === 1 ? '' : 's'}</span>
   </header>
 
@@ -251,12 +255,22 @@
   }
   header {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 0.75rem;
+    margin: 0.25rem 0 0.75rem;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .brand-mark {
+    display: block;
+    flex: none;
   }
   h1 {
     font-size: 1.25rem;
-    margin: 0.25rem 0 0.75rem;
+    margin: 0;
   }
   .count {
     color: #9aa3b2;

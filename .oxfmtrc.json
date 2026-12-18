@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "ignorePatterns": [
+    "**/dist/**",
+    "**/target/**",
+    "**/node_modules/**",
+    "apps/android/**",
+    "apps/desktop/src-tauri/**",
+    "crates/**",
+    "xtask/**",
+    "testserver/**",
+    "docs/**",
+    "*.md",
+    "**/*.md",
+    "Cargo.lock",
+    "pnpm-lock.yaml"
+  ]
+}

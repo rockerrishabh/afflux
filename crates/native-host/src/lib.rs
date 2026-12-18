@@ -1,3 +1,5 @@
+pub mod install;
+
 use afflux_ipc::{IpcEndpoint, IpcRequest, IpcResponse, client_roundtrip};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -189,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gate5_native_framing_and_schema_validation() {
+    fn native_framing_and_schema_validation() {
         let capture = BrowserMessage::Capture {
             handoff_id: "h-42".into(),
             url: "https://example.com/archive.tar.gz".into(),

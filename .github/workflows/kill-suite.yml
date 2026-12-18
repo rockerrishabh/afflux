@@ -1,13 +1,14 @@
 name: Kill Suite
 
-# The 100-kill qualification suite is a pre-release gate, not a per-push check:
-# it runs only when engine/service/cli/testserver code changes, weekly, or on
-# manual dispatch. Normal push CI (ci.yml) skips it (env-gated in the test).
+# Deep crash-recovery qualification suite:
+# - Push to master (touching engine/service/cli/ipc/store/testserver): sampled 20-scenario run
+# - Weekly schedule / manual dispatch: full 100-scenario suite (or custom count)
 
 on:
   push:
     branches: [master]
     paths:
+      - "crates/domain/**"
       - "crates/core/**"
       - "crates/service/**"
       - "crates/cli/**"
@@ -18,10 +19,20 @@ on:
   schedule:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of scenarios to run (1..=100)"
+        required: false
+        default: "100"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   kill-suite:
-    name: 100-Kill Suite (ubuntu)
+    name: Crash Kill Suite (ubuntu)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -32,7 +43,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: kill-suite
-      - name: Run 100-kill suite
+      - name: Run kill suite
         env:
           AFFLUX_KILL_SUITE: "1"
+          AFFLUX_KILL_COUNT: ${{ github.event_name == 'push' && '20' || inputs.count || '100' }}
         run: cargo test -p afflux-cli --test kill_suite -- --nocapture
