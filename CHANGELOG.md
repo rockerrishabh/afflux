@@ -6,6 +6,8 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
 ### Changed
 - Unified `apps/desktop/src-tauri` into the root Cargo workspace (single
   `Cargo.lock`, shared `fmt`/`cargo-deny`/guardrails coverage, excluded from
@@ -70,6 +72,8 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
   startup after `addDownload`/`resumeJob` commits, surfaced errors in the UI,
   added edge-to-edge `systemBarsPadding()`/`imePadding()`, and added an Android
   13+ `POST_NOTIFICATIONS` permission request.
+- Set Android `compileSdk` to 37.1 for Compose BOM 2026.12.00, and disabled
+  the Gradle configuration cache when Android lint runs.
 
 ## [0.1.0] - 2026-12-16
 

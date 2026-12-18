@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Afflux Download Manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Capture downloads into Afflux.",
   "homepage_url": "https://github.com/rockerrishabh/afflux",
   "icons": {
