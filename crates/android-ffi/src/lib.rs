@@ -67,13 +67,15 @@ fn transfer_err(reason: String) -> FfiError {
 /// sink in release app processes, so `eprintln!` alone loses diagnostics.
 fn log_error(tag: &str, msg: &str) {
     #[cfg(target_os = "android")]
-    unsafe {
+    {
         // `__android_log_write` from <android/log.h> (liblog), not bound in
         // the `libc` crate. Priority 6 is ANDROID_LOG_ERROR.
         unsafe extern "C" {
             fn __android_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32;
         }
         if let (Ok(tag_c), Ok(msg_c)) = (std::ffi::CString::new(tag), std::ffi::CString::new(msg)) {
+            // SAFETY: tag_c/msg_c are NUL-terminated C strings owned by this
+            // frame; their pointers stay valid for the synchronous call.
             unsafe { __android_log_write(6, tag_c.as_ptr().cast(), msg_c.as_ptr().cast()) };
         }
     }
