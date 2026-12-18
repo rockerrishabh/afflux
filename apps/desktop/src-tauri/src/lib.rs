@@ -3,11 +3,11 @@
 //!
 //! The desktop app is the single owner of the data directory while running
 //! (exclusive `DataDirLock`, same as `affluxd`). If the lock is held — e.g.
-//! a daemon is already running — startup reports the conflict and commands
-//! fail until the owner exits; attaching to a running daemon over IPC is a
-//! later milestone.
+//! a daemon is already running — startup reports the conflict and retries
+//! until the owner exits, then starts automatically; attaching to a running
+//! daemon over IPC is a later milestone.
 
-use afflux_ipc::{DataDirLock, IpcJobView, data_dir, download_dir};
+use afflux_ipc::{DataDirLock, IpcJobView, LockError, data_dir, download_dir};
 use afflux_service::{AddSpec, ServiceEvent, ServiceHandle};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -18,17 +18,28 @@ use tauri::{Emitter, Manager, State};
 struct AppState {
     // Arc so the startup task can own a clone outside the setup closure.
     service: Arc<Mutex<Option<ServiceHandle>>>,
+    // Last startup failure, kept so commands report the real cause (e.g. the
+    // data dir is owned by a running `affluxd`) instead of a generic message,
+    // even when the `service-error` event raced ahead of the UI listener.
+    startup_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
     fn handle(&self) -> Result<ServiceHandle, String> {
-        self.service
+        let service = self
+            .service
             .lock()
             .map_err(|_| "desktop state poisoned".to_owned())?
-            .clone()
-            .ok_or_else(|| {
-                "service not ready (another Afflux process may own the data dir)".to_owned()
-            })
+            .clone();
+        if let Some(service) = service {
+            return Ok(service);
+        }
+        if let Ok(guard) = self.startup_error.lock()
+            && let Some(error) = guard.as_ref()
+        {
+            return Err(error.clone());
+        }
+        Err("service not ready (another Afflux process may own the data dir)".to_owned())
     }
 }
 
@@ -137,11 +148,23 @@ async fn remove_download(state: State<'_, AppState>, id: u64) -> Result<IpcJobVi
     state.handle()?.remove(id).await
 }
 
-async fn start_service() -> Result<ServiceHandle, String> {
+/// Startup failure split by whether retrying can help: `Locked` means a
+/// running `affluxd` (or another desktop instance that slipped past the
+/// single-instance plugin) owns the data dir and may exit at any moment,
+/// while `Fatal` errors (unwritable dir, corrupt store) will not heal.
+enum StartError {
+    Locked(String),
+    Fatal(String),
+}
+
+async fn start_service() -> Result<ServiceHandle, StartError> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot create data dir {}: {e}", dir.display()))?;
-    let lock = DataDirLock::try_acquire(&dir).map_err(|e| e.to_string())?;
+        .map_err(|e| StartError::Fatal(format!("cannot create data dir {}: {e}", dir.display())))?;
+    let lock = DataDirLock::try_acquire(&dir).map_err(|e| match e {
+        LockError::AlreadyOwned(_) => StartError::Locked(e.to_string()),
+        other => StartError::Fatal(other.to_string()),
+    })?;
     // Same env-driven policy as the daemon (proxy/headers/limits opt-in
     // via AFFLUX_PROXY_URL / AFFLUX_REQUEST_HEADERS in the launch env).
     ServiceHandle::start_with_policy(
@@ -151,7 +174,7 @@ async fn start_service() -> Result<ServiceHandle, String> {
         afflux_service::RetryPolicy::from_env(),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| StartError::Fatal(e.to_string()))
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -181,6 +204,7 @@ pub fn run() {
         })
         .manage(AppState {
             service: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(None)),
         })
         .setup(|app| {
             let slot = app.state::<AppState>().service.clone();
@@ -235,32 +259,57 @@ pub fn run() {
                     .build(app)?;
                 let _ = tray_handle;
             }
+            let error_slot = app.state::<AppState>().startup_error.clone();
             tauri::async_runtime::spawn(async move {
-                match start_service().await {
-                    Ok(service) => {
-                        let mut rx = service.subscribe();
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(service.clone());
-                        }
-                        // Bridge the service event stream into the window.
-                        // A lagged receiver resyncs from `list_downloads`.
-                        loop {
-                            match rx.recv().await {
-                                Ok(event) => {
-                                    let _ =
-                                        app_handle.emit("service-event", EventDto::from(&event));
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    let _ = app_handle.emit("service-event", EventDto::Resync);
-                                }
-                                Err(_) => break,
+                // Retry while another Afflux process owns the data dir so the
+                // app recovers on its own once that process exits, instead of
+                // staying broken until the user quits and relaunches it.
+                loop {
+                    match start_service().await {
+                        Ok(service) => {
+                            if let Ok(mut guard) = error_slot.lock() {
+                                *guard = None;
                             }
+                            let mut rx = service.subscribe();
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(service.clone());
+                            }
+                            // Re-list so the UI clears any stale startup error.
+                            let _ = app_handle.emit("service-event", EventDto::Resync);
+                            // Bridge the service event stream into the window.
+                            // A lagged receiver resyncs from `list_downloads`.
+                            loop {
+                                match rx.recv().await {
+                                    Ok(event) => {
+                                        let _ = app_handle
+                                            .emit("service-event", EventDto::from(&event));
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        let _ = app_handle.emit("service-event", EventDto::Resync);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            break;
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("afflux-desktop: service failed to start: {e}");
-                        let _ =
-                            app_handle.emit("service-error", serde_json::json!({ "message": e }));
+                        Err(StartError::Locked(message)) => {
+                            eprintln!("afflux-desktop: service start blocked, retrying: {message}");
+                            if let Ok(mut guard) = error_slot.lock() {
+                                *guard = Some(message.clone());
+                            }
+                            let _ = app_handle
+                                .emit("service-error", serde_json::json!({ "message": message }));
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                        Err(StartError::Fatal(message)) => {
+                            eprintln!("afflux-desktop: service failed to start: {message}");
+                            if let Ok(mut guard) = error_slot.lock() {
+                                *guard = Some(message.clone());
+                            }
+                            let _ = app_handle
+                                .emit("service-error", serde_json::json!({ "message": message }));
+                            break;
+                        }
                     }
                 }
             });
@@ -314,7 +363,23 @@ mod tests {
     fn app_state_reports_error_before_service_ready() {
         let state = AppState {
             service: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(None)),
         };
         assert!(state.handle().is_err());
+    }
+
+    #[test]
+    fn app_state_surfaces_startup_error() {
+        let state = AppState {
+            service: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(Some(
+                "data directory C:\\afflux is already owned by another active Afflux process"
+                    .to_owned(),
+            ))),
+        };
+        assert_eq!(
+            state.handle().map(|_| ()).unwrap_err(),
+            "data directory C:\\afflux is already owned by another active Afflux process"
+        );
     }
 }
