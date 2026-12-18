@@ -158,6 +158,30 @@ fn java_major(env: &BTreeMap<String, String>) -> Option<u32> {
     digits.parse().ok()
 }
 
+fn gradle_args_for_build<'a>(mode: &str, lint: bool, abis_prop: &'a str) -> Vec<&'a str> {
+    let mut gradle_args = Vec::new();
+    if lint {
+        gradle_args.push(if mode == "debug" {
+            "lintDebug"
+        } else {
+            "lintRelease"
+        });
+        if mode == "debug" {
+            gradle_args.push("testDebugUnitTest");
+        }
+        // AGP LintModelWriterTask can fail configuration-cache serialization on newer Compose artifacts.
+        gradle_args.push("--no-configuration-cache");
+    }
+    gradle_args.push(if mode == "debug" {
+        "assembleDebug"
+    } else {
+        "assembleRelease"
+    });
+    gradle_args.push(abis_prop);
+    gradle_args.push("--no-daemon");
+    gradle_args
+}
+
 pub fn cmd_build(args: &[String]) -> Result<(), String> {
     let parsed = parse_build_args(args)?;
     let root = repo_root();
@@ -271,24 +295,7 @@ pub fn cmd_build(args: &[String]) -> Result<(), String> {
     }
 
     let abis_prop = format!("-PaffluxAbis={}", parsed.abis.join(","));
-    let mut gradle_args: Vec<&str> = Vec::new();
-    if parsed.lint {
-        gradle_args.push(if parsed.mode == "debug" {
-            "lintDebug"
-        } else {
-            "lintRelease"
-        });
-        if parsed.mode == "debug" {
-            gradle_args.push("testDebugUnitTest");
-        }
-    }
-    gradle_args.push(if parsed.mode == "debug" {
-        "assembleDebug"
-    } else {
-        "assembleRelease"
-    });
-    gradle_args.push(&abis_prop);
-    gradle_args.push("--no-daemon");
+    let gradle_args = gradle_args_for_build(&parsed.mode, parsed.lint, &abis_prop);
 
     if java_major(&env).is_some_and(|m| m >= 22) {
         let opts = env.get("GRADLE_OPTS").cloned().unwrap_or_default();
@@ -548,5 +555,16 @@ mod tests {
         ])
         .expect("explicit abi args");
         assert_eq!(explicit.abis, vec!["arm64-v8a", "x86_64"]);
+    }
+
+    #[test]
+    fn gradle_args_disable_config_cache_only_when_lint_enabled() {
+        let lint_args = gradle_args_for_build("debug", true, "-PaffluxAbis=arm64-v8a,x86_64");
+        assert!(lint_args.contains(&"--no-configuration-cache"));
+        assert!(lint_args.contains(&"lintDebug"));
+
+        let release_args = gradle_args_for_build("release", false, "-PaffluxAbis=arm64-v8a");
+        assert!(!release_args.contains(&"--no-configuration-cache"));
+        assert!(release_args.contains(&"assembleRelease"));
     }
 }
