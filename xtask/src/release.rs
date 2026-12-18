@@ -622,9 +622,10 @@ fn cmd_package_binaries(args: &[String]) -> Result<(), String> {
             let _ = fs::remove_file(&archive);
         }
         let mut cmd = Command::new("tar");
-        cmd.current_dir(&stage)
-            .args(["-a", "-c", "-f"])
+        cmd.args(["-a", "-c", "-f"])
             .arg(&archive)
+            .arg("-C")
+            .arg(&stage)
             .args(["afflux.exe", "affluxd.exe", "afflux-native-host.exe"]);
         run_cmd(&mut cmd)?;
 
