@@ -164,6 +164,7 @@ jobs:
       - name: Build afflux, affluxd, afflux-native-host
         run: cargo build --release -p afflux-cli -p afflux-native-host --bins
       - name: Package and verify archive contents
+        if: runner.os != 'Windows'
         env:
           BIN_VERSION: ${{ needs.validate.outputs.base_version }}
         run: |
@@ -171,6 +172,12 @@ jobs:
             --version "$BIN_VERSION" \
             --runner-os "$RUNNER_OS" \
             --out-dir dist/release-out
+      - name: Package and verify archive contents (Windows)
+        if: runner.os == 'Windows'
+        env:
+          BIN_VERSION: ${{ needs.validate.outputs.base_version }}
+        shell: pwsh
+        run: cargo xtask release package-binaries --version $env:BIN_VERSION --runner-os $env:RUNNER_OS --out-dir dist/release-out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-${{ matrix.os }}
