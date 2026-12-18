@@ -54,6 +54,9 @@ pub struct AndroidEngine {
     runtime: tokio::runtime::Runtime,
     data_dir: PathBuf,
     service: Mutex<Option<ServiceHandle>>,
+    /// Download dir from the last successful `start_service`, retained so a
+    /// stopped actor can be restarted transparently by later calls.
+    download_dir: Mutex<Option<String>>,
 }
 
 fn transfer_err(reason: String) -> FfiError {
@@ -72,39 +75,17 @@ impl AndroidEngine {
             runtime,
             data_dir: PathBuf::from(data_dir),
             service: Mutex::new(None),
+            download_dir: Mutex::new(None),
         })
     }
 
     /// Starts the embedded `afflux-service` actor (ADR-0011 hosting model),
-    /// acquiring the exclusive data-dir lock. Idempotent: later calls are
-    /// no-ops. `download_dir` is the default destination for new jobs.
-    /// Must be called from a non-runtime thread (it block_on's startup).
+    /// acquiring the exclusive data-dir lock. Idempotent while the actor is
+    /// alive; if it has stopped (shutdown, panic, runtime teardown) it is
+    /// restarted from the retained `download_dir`. Must be called from a
+    /// non-runtime thread (it block_on's startup).
     pub fn start_service(&self, download_dir: String) -> Result<(), FfiError> {
-        {
-            let guard = self
-                .service
-                .lock()
-                .map_err(|e| transfer_err(e.to_string()))?;
-            if guard.is_some() {
-                return Ok(());
-            }
-        }
-        let lock =
-            DataDirLock::try_acquire(&self.data_dir).map_err(|e| transfer_err(e.to_string()))?;
-        let handle = self
-            .runtime
-            .block_on(ServiceHandle::start_with_policy(
-                self.data_dir.clone(),
-                PathBuf::from(download_dir),
-                lock,
-                RetryPolicy::default(),
-            ))
-            .map_err(|e| transfer_err(e.to_string()))?;
-        let mut guard = self
-            .service
-            .lock()
-            .map_err(|e| transfer_err(e.to_string()))?;
-        *guard = Some(handle);
+        self.ensure_service(&download_dir)?;
         Ok(())
     }
 
@@ -169,14 +150,71 @@ impl AndroidEngine {
     }
 }
 
+/// A cached handle only counts as usable while its actor is alive: the
+/// shutdown watch reads `true` after an explicit shutdown, and its sender
+/// disappearing (`has_changed` error) means the actor task ended early
+/// (panic or teardown) without setting it.
+fn handle_is_alive(handle: &ServiceHandle) -> bool {
+    let watch = handle.shutdown_watch();
+    match watch.has_changed() {
+        Ok(_) => !*watch.borrow(),
+        Err(_) => false,
+    }
+}
+
 // Non-exported helper (must stay out of the #[uniffi::export] impl block).
 impl AndroidEngine {
+    /// Returns the live service handle, (re)starting the actor with
+    /// `download_dir` when it is not running yet or has stopped. The lock
+    /// from a stopped actor is released as its task ends, so a restart that
+    /// races that teardown can briefly fail with `AlreadyOwned`; callers
+    /// (the UI polls every second) simply retry.
+    fn ensure_service(&self, download_dir: &str) -> Result<ServiceHandle, FfiError> {
+        let mut guard = self
+            .service
+            .lock()
+            .map_err(|e| transfer_err(e.to_string()))?;
+        if let Some(handle) = guard.as_ref().filter(|h| handle_is_alive(h)) {
+            return Ok(handle.clone());
+        }
+        *guard = None;
+        let lock =
+            DataDirLock::try_acquire(&self.data_dir).map_err(|e| transfer_err(e.to_string()))?;
+        let handle = self
+            .runtime
+            .block_on(ServiceHandle::start_with_policy(
+                self.data_dir.clone(),
+                PathBuf::from(download_dir),
+                lock,
+                RetryPolicy::default(),
+            ))
+            .map_err(|e| transfer_err(e.to_string()))?;
+        *guard = Some(handle.clone());
+        if let Ok(mut slot) = self.download_dir.lock() {
+            *slot = Some(download_dir.to_owned());
+        }
+        Ok(handle)
+    }
+
     fn service_handle(&self) -> Result<ServiceHandle, FfiError> {
-        self.service
+        {
+            let guard = self
+                .service
+                .lock()
+                .map_err(|e| transfer_err(e.to_string()))?;
+            if let Some(handle) = guard.as_ref().filter(|h| handle_is_alive(h)) {
+                return Ok(handle.clone());
+            }
+        }
+        let download_dir = self
+            .download_dir
             .lock()
             .map_err(|e| transfer_err(e.to_string()))?
             .clone()
-            .ok_or_else(|| transfer_err("service not started; call startService first".to_owned()))
+            .ok_or_else(|| {
+                transfer_err("service not started; call startService first".to_owned())
+            })?;
+        self.ensure_service(&download_dir)
     }
 }
 
@@ -252,6 +290,51 @@ mod tests {
         // Unknown job errors surface, not panics.
         assert!(engine.pause_job(999).is_err());
         assert!(engine.remove_job(999).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_restarts_after_actor_stops() {
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("afflux-ffi-svc-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let engine = AndroidEngine::new(dir.to_string_lossy().into_owned()).unwrap();
+        engine
+            .start_service(dir.join("downloads").to_string_lossy().into_owned())
+            .unwrap();
+        assert_eq!(engine.list_jobs().unwrap(), Vec::<JobViewRecord>::new());
+
+        // Stop the actor the way a service shutdown would; the cached handle
+        // is now dead and must not be handed out again.
+        let handle = engine.service.lock().unwrap().clone().unwrap();
+        engine.runtime.block_on(handle.shutdown());
+
+        // Listing restarts the actor transparently. The stopped actor
+        // releases the data-dir lock as its task ends, so allow a brief
+        // retry window (the Android UI polls every second).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match engine.list_jobs() {
+                Ok(jobs) => {
+                    assert_eq!(jobs, Vec::<JobViewRecord>::new());
+                    break;
+                }
+                Err(e) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "service did not restart after actor stopped: {e}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        // Still fully functional after the restart.
+        assert!(engine.pause_job(999).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

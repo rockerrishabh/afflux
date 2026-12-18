@@ -14,6 +14,10 @@ project roadmap milestones (see [docs/Roadmap.md](docs/Roadmap.md)).
 - Desktop service startup retries while another Afflux process owns the
   data dir and surfaces the real startup error in the UI.
 
+### Fixed
+- Android engine transparently restarts its embedded service actor after
+  it stops, instead of failing every call with `service actor stopped`.
+
 ## [0.1.1] - 2026-12-18
 
 ### Changed
