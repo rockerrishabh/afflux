@@ -308,7 +308,11 @@ async fn handle_client(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "IPC event subscriber lagged; client should refresh list");
+                            tracing::warn!(skipped, "IPC event subscriber lagged; sending resync_required");
+                            let env = Envelope::event(DownloadEvent::ResyncRequired { skipped });
+                            if write_json(&mut writer, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                break;
+                            }
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
