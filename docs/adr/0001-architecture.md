@@ -18,7 +18,7 @@ afflux-android     ──> afflux-core               (apps/android/rust, in-proc
 
 - `crates/ipc` never depends on `crates/core`.
 - `crates/core` never depends on Android, UniFFI, or Slint.
-- `apps/android/rust` is excluded from `default-members`, but still compiled by `cargo --workspace` on desktop runners; keep Android-only deps behind `cfg(target_os = "android")`.
+- `apps/android/rust` is excluded from `default-members`, but still compiled by `cargo --workspace` on desktop runners; keep Android-only deps behind `cfg(target_os = "android")`. Scoped `#[allow(unsafe_code)]` may be needed where UniFFI/JNI integration requires it.
 
 ## Key Decisions
 
@@ -27,7 +27,7 @@ afflux-android     ──> afflux-core               (apps/android/rust, in-proc
    - Linux Unix socket (`0700` dir, `0600` socket) + `SO_PEERCRED` UID verification.
    - Windows `afflux-nmh` spawns `affluxd` with `CREATE_BREAKAWAY_FROM_JOB` + `DETACHED_PROCESS` and null stdio (returning a clear error if breakaway is refused).
 2. **Persistence & Auth:** `rusqlite` (`bundled`, WAL, single thread, `PRAGMA user_version`, exclusive `afflux.lock`). Call `flush` + `sync_data` **before** committing batched checkpoints; `fsync` parent dir after rename on Linux. Store sanitized URLs (no query/userinfo) in the ordinary column; encrypt full URL/cookies/headers in `auth_blob` using an OS-keyring key (session-only in RAM if no Secret Service exists on Linux).
-3. **HTTP Correctness:** `reqwest` with `socks` feature and explicit `.http1_only()`, `Accept-Encoding: identity`, exact RFC 9110 §13.1.5 `If-Range`, validate every segment response, no-validator restart from 0 **only** after pause/crash (in-session retries and `Refresh Expired Link` verify a byte overlap; successful link refresh updates stored validators and takes precedence over no-validator restart). Auto-resume `queued`/`probing`/`downloading` on daemon startup.
+3. **HTTP Correctness & Errors:** `reqwest` with `socks` feature and explicit `.http1_only()`, `Accept-Encoding: identity`, exact RFC 9110 §13.1.5 `If-Range`, validate every segment response, no-validator restart from 0 **only** after pause/crash (in-session retries and `Refresh Expired Link` verify a byte overlap; successful link refresh updates stored validators and takes precedence over no-validator restart). Auto-resume `queued`/`probing`/`downloading` on daemon startup. Surface structured error codes (expired link 401/403, disk full, permission denied, TLS error, remote changed, network timeout).
 4. **Desktop UI:** Slint software renderer only (`backend-winit` + `renderer-software`); `afflux-tray` owns tray/clipboard/drop target with Wayland/GNOME fallbacks.
 5. **Android:** Kotlin + Jetpack Compose + proc-macro UniFFI; WebView behind `BrowserEngine` (6 mitigations); Android 14+ UIDT jobs + WorkManager for queues/reboot; `lite` & `full` APK flavors; keystore generated in Chapter 0 for Jan 2027 developer verification.
 6. **Media & Extensions:** Hybrid behind `Extractor` trait (`yt-dlp` + `yt-dlp-ejs` updated together + pinned recent QuickJS + trimmed `ffmpeg`). No store listings (unpacked Chromium w/ fixed manifest `key`, Mozilla-signed self-hosted Firefox XPI). YouTube arrives in v0.2, not v0.1.

@@ -1,5 +1,7 @@
 # Afflux
 
+> **Status: Pre-alpha workspace skeleton.** All crates are currently minimal placeholders while Chapters 1+ are implemented; the layout and features below reflect the planned architecture.
+
 Cross-platform, low-overhead download manager inspired by **IDM / 1DM / MDM (Mister Download Manager)** for **Windows, Linux, and Android**, licensed under **`GPL-3.0-only`**.
 
 > Afflux does **not** decrypt or circumvent DRM-protected streams.

@@ -18,8 +18,9 @@ This directory will hold the Kotlin + Jetpack Compose Gradle project (`settings.
 Generate the release keystore **before** claiming the Android package name (required for Google's January 2027 global developer verification, including sideloaded apps):
 
 ```powershell
-keytool -genkeypair -v -keystore afflux-release.jks -alias afflux -keyalg RSA -keysize 4096 -validity 10000
-keytool -list -v -keystore afflux-release.jks -alias afflux
+New-Item -ItemType Directory -Force "$HOME\afflux-keys" | Out-Null
+keytool -genkeypair -v -keystore "$HOME\afflux-keys\afflux-release.jks" -alias afflux -keyalg RSA -keysize 4096 -validity 10000
+keytool -list -v -keystore "$HOME\afflux-keys\afflux-release.jks" -alias afflux
 ```
 
-Back up `afflux-release.jks` securely **outside Git** (`*.jks` is gitignored).
+Store and back up `afflux-release.jks` strictly **outside this repository** (`*.jks` is also gitignored as a safety net).
