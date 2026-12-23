@@ -19,21 +19,16 @@ class AffluxBackgroundImpl {
   bypassHosts = new Set();
   downloads = new Map();
   subscribed = false;
+  settingsReady = null;
 
-  async init(api) {
+  // Registered synchronously during startup (no await before addListener):
+  // MV3 service workers must register event listeners synchronously or
+  // cold-start events are missed. Stored settings load separately and every
+  // handler awaits `settingsReady` before deciding to intercept.
+  init(api) {
     this.api = api;
     this.bridge = new AffluxNativeBridge(api);
-
-    const stored = await api.storage.local.get([
-      AFFLUX_STORAGE_ENABLED,
-      AFFLUX_STORAGE_BYPASS,
-    ]);
-    this.enabled = stored[AFFLUX_STORAGE_ENABLED] !== false;
-    this.bypassHosts = new Set(
-      Array.isArray(stored[AFFLUX_STORAGE_BYPASS])
-        ? stored[AFFLUX_STORAGE_BYPASS]
-        : [],
-    );
+    this.settingsReady = this.#loadSettings();
 
     api.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
@@ -46,16 +41,36 @@ class AffluxBackgroundImpl {
     });
 
     this.bridge.onEvent((event) => this.#onBrowserEvent(event));
+    this.bridge.onDisconnect(() => {
+      // The daemon subscription died with the port; the next connection must
+      // subscribe again and re-fetch the authoritative list.
+      this.subscribed = false;
+    });
 
     const downloads = api.downloads;
     if (downloads && downloads.onDeterminingFilename) {
-      // Chromium: suggestFilename is called from #viaDeterminingFilename.
       downloads.onDeterminingFilename.addListener((item, suggestFilename) => {
-        this.#viaDeterminingFilename(item, suggestFilename);
+        let suggested = false;
+        const suggestOnce = (suggestion) => {
+          if (suggested) return;
+          suggested = true;
+          try {
+            suggestFilename(suggestion);
+          } catch {
+            try {
+              suggestFilename({ conflictAction: "uniquify" });
+            } catch {
+              // Determination already completed without us; nothing to do.
+            }
+          }
+        };
+        void this.#handleDetermining(item, suggestOnce);
+        // Tell Chromium the suggestion will arrive asynchronously.
+        return true;
       });
     }
     if (downloads && downloads.onCreated) {
-      // Firefox (no determining-filename hook): cancel-then-restart fallback.
+      // Firefox (no determining-filename hook): cancel after handoff.
       downloads.onCreated.addListener((item) => {
         void this.#viaOnCreated(item);
       });
@@ -65,6 +80,23 @@ class AffluxBackgroundImpl {
       void this.#onRuntimeMessage(msg).then(sendResponse);
       return true;
     });
+  }
+
+  async #loadSettings() {
+    try {
+      const stored = await this.api.storage.local.get([
+        AFFLUX_STORAGE_ENABLED,
+        AFFLUX_STORAGE_BYPASS,
+      ]);
+      this.enabled = stored[AFFLUX_STORAGE_ENABLED] !== false;
+      this.bypassHosts = new Set(
+        Array.isArray(stored[AFFLUX_STORAGE_BYPASS])
+          ? stored[AFFLUX_STORAGE_BYPASS]
+          : [],
+      );
+    } catch {
+      // Storage unavailable: keep defaults (enabled, no bypasses).
+    }
   }
 
   // ---- interception -------------------------------------------------------
@@ -111,26 +143,32 @@ class AffluxBackgroundImpl {
     }
   }
 
-  async #viaDeterminingFilename(item, suggestFilename) {
+  async #handleDetermining(item, suggestOnce) {
+    await this.settingsReady;
     const target = this.#interceptTarget(item);
-    if (!target) return; // default browser behaviour
+    if (!target) {
+      suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
+      return;
+    }
     try {
       await this.#handToAfflux(item, target);
-      // Afflux has the download; cancel the browser's copy instead of
-      // letting it complete a second time.
-      suggestFilename({ cancel: true });
     } catch {
-      suggestFilename({
-        filename: item.filename,
-        conflictAction: "uniquify",
-      });
+      // Handoff failed: let the browser download proceed untouched.
+      suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
+      return;
     }
+    // Afflux has the download. Complete the suggestion contract, then cancel
+    // the browser copy via downloads.cancel (suggestFilename cannot cancel
+    // on Chromium) so it does not complete a second time.
+    suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
+    await this.#cancelBrowserCopy(item.id);
   }
 
   async #viaOnCreated(item) {
     // On platforms with onDeterminingFilename this path is not used; the
     // guard keeps Firefox from double-handling its own fallback restart.
     if (this.api.downloads.onDeterminingFilename) return;
+    await this.settingsReady;
     const target = this.#interceptTarget(item);
     if (!target) return;
     try {
@@ -138,8 +176,37 @@ class AffluxBackgroundImpl {
     } catch {
       return; // Handoff failed before any cancel: browser download proceeds.
     }
-    await this.api.downloads.cancel(item.id).catch(() => {});
-    await this.api.downloads.erase({ id: item.id }).catch(() => {});
+    await this.#cancelBrowserCopy(item.id);
+  }
+
+  // Cancels the browser-side copy after a confirmed Afflux handoff. If the
+  // cancel fails because the download already completed, remove the
+  // duplicated file where the platform supports it (Firefox `removeFile`)
+  // instead of erasing a still-running download's history entry.
+  async #cancelBrowserCopy(id) {
+    let cancelled = false;
+    try {
+      await this.api.downloads.cancel(id);
+      cancelled = true;
+    } catch {
+      cancelled = false;
+    }
+    if (cancelled) {
+      await this.api.downloads.erase({ id }).catch(() => {});
+      return;
+    }
+    try {
+      const found = await this.api.downloads.search({ id });
+      const entry = found && found[0];
+      if (entry && entry.state === "complete") {
+        if (this.api.downloads.removeFile) {
+          await this.api.downloads.removeFile(id).catch(() => {});
+        }
+        await this.api.downloads.erase({ id }).catch(() => {});
+      }
+    } catch {
+      // Leave the browser copy alone rather than hiding a live download.
+    }
   }
 
   // ---- daemon state cache -------------------------------------------------
@@ -185,7 +252,9 @@ class AffluxBackgroundImpl {
         const row = this.downloads.get(event.id);
         if (row) {
           row.state = event.state ?? row.state;
-          row.error_code = event.error_code ?? row.error_code;
+          // A null error_code is a real update (error cleared), not a missing
+          // field: assign it whenever the event carries the property.
+          row.error_code = "error_code" in event ? event.error_code : row.error_code;
           if (row.state !== "downloading") row.speed_bps = 0;
         }
         break;
@@ -236,6 +305,7 @@ class AffluxBackgroundImpl {
 
   async #onRuntimeMessage(msg) {
     if (!msg || typeof msg.type !== "string") return undefined;
+    await this.settingsReady;
     switch (msg.type) {
       case "afflux:getState": {
         let connected = false;

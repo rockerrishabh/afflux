@@ -20,11 +20,17 @@ class AffluxNativeBridge {
     this.nextId = 1;
     this.pending = new Map();
     this.eventListeners = new Set();
+    this.disconnectListeners = new Set();
   }
 
   onEvent(listener) {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  onDisconnect(listener) {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
   }
 
   get connected() {
@@ -35,9 +41,27 @@ class AffluxNativeBridge {
     if (this.port) return this.ready;
     const port = this.api.runtime.connectNative(AFFLUX_NMH_HOST);
     this.port = port;
-    port.onMessage.addListener((msg) => this.#onMessage(msg));
-    port.onDisconnect.addListener(() => this.#onDisconnect());
-    this.ready = this.#handshake();
+    port.onMessage.addListener((msg) => {
+      if (this.port === port) this.#onMessage(msg);
+    });
+    port.onDisconnect.addListener(() => {
+      // Guard against a stale port's disconnect clearing a newer connection.
+      if (this.port === port) this.#onDisconnect();
+    });
+    this.ready = this.#handshake().catch((err) => {
+      // A failed handshake must not poison later retries: tear this port
+      // down (identity-guarded) so the next connect() starts fresh.
+      if (this.port === port) {
+        this.port = null;
+        this.ready = null;
+        try {
+          port.disconnect();
+        } catch {
+          // Already gone.
+        }
+      }
+      throw err;
+    });
     return this.ready;
   }
 
@@ -82,6 +106,13 @@ class AffluxNativeBridge {
   #onDisconnect() {
     this.port = null;
     this.ready = null;
+    for (const listener of this.disconnectListeners) {
+      try {
+        listener();
+      } catch {
+        // A broken listener must not block cleanup.
+      }
+    }
     const err = new Error("Afflux native messaging port disconnected");
     err.code = "disconnected";
     for (const entry of this.pending.values()) {
