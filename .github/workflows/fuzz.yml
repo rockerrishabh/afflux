@@ -27,6 +27,11 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
+          # cargo-fuzz sanitizer builds need the std sources (E0463 without).
+          components: rust-src
+          # And the host target's std itself, which minimal-profile installs
+          # on this image have been missing ("can't find crate for core").
+          targets: x86_64-unknown-linux-gnu
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
@@ -35,4 +40,7 @@ jobs:
 
       - name: Run fuzz target (60s smoke)
         working-directory: fuzz
-        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time=60
+        # cargo-fuzz defaults to the musl target on Linux, whose std we do not
+        # install (and which is statically linked, incompatible with ASan).
+        # Pin the GNU target explicitly so the installed std is used.
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "${{ matrix.target }}" -- -max_total_time=60

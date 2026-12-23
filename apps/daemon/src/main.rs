@@ -48,7 +48,8 @@ struct Args {
     #[arg(long)]
     speed_limit: Option<u64>,
 
-    /// Optional proxy URL (http://, https://, or socks5://).
+    /// Optional proxy URL (http://, https://, or socks5://). Credentials in
+    /// this URL are kept in memory only and are never saved to settings.json.
     #[arg(long)]
     proxy: Option<String>,
 
@@ -160,7 +161,20 @@ fn validate_proxy_url(raw: &str) -> Result<(), String> {
     if url.host_str().is_none() {
         return Err("proxy URL must include a host".to_string());
     }
+    // settings.json is plaintext: credentialed proxy URLs must never be
+    // persisted there. A --proxy CLI flag still works (kept in memory only).
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "proxy URL must not contain credentials when saved to settings; \
+             pass credentials via the --proxy startup flag instead"
+                .to_string(),
+        );
+    }
     Ok(())
+}
+
+fn proxy_has_credentials(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
 fn validate_settings(settings: &DaemonSettings) -> Result<(), String> {
@@ -178,8 +192,9 @@ fn validate_settings(settings: &DaemonSettings) -> Result<(), String> {
 struct SettingsState {
     path: PathBuf,
     settings: Arc<Mutex<DaemonSettings>>,
-    // Effective (proxy, max_concurrent) the engine was started with, including
-    // any CLI overrides applied after load.
+    // (proxy, max_concurrent) as loaded from settings.json (or defaults) --
+    // the baseline restart_required() compares saved changes against. CLI
+    // overrides are intentionally NOT seeded here (see main).
     initial: Arc<Mutex<(Option<String>, u32)>>,
 }
 
@@ -187,10 +202,22 @@ impl SettingsState {
     fn load(data_dir: &Path, fallback: DaemonSettings) -> Self {
         let path = data_dir.join("settings.json");
         // A hand-edited settings.json that no longer validates must not brick
-        // startup: fall back to the CLI/default settings instead.
+        // startup: fall back to the CLI/default settings instead. Credentialed
+        // proxy URLs (written by older builds) are the one soft case: drop
+        // only the proxy, keep every other saved setting.
         let loaded = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<DaemonSettings>(&raw).ok())
+            .map(|mut s| {
+                if s.proxy_url.as_deref().is_some_and(proxy_has_credentials) {
+                    tracing::warn!(
+                        "settings.json proxy URL contains credentials; dropping it \
+                         (pass credentials via --proxy at startup instead)"
+                    );
+                    s.proxy_url = None;
+                }
+                s
+            })
             .filter(|s| validate_settings(s).is_ok())
             .unwrap_or(fallback);
         Self {
@@ -245,12 +272,6 @@ impl SettingsState {
         Ok(normalized)
     }
 
-    fn set_initial(&self, proxy_url: Option<String>, max_concurrent: u32) {
-        if let Ok(mut g) = self.initial.lock() {
-            *g = (proxy_url, max_concurrent);
-        }
-    }
-
     fn restart_required(&self) -> bool {
         let cur = self.snapshot();
         let (initial_proxy, initial_max_concurrent) = self
@@ -284,7 +305,10 @@ async fn main() {
         DaemonSettings {
             default_download_dir: download_dir.to_string_lossy().into_owned(),
             global_speed_limit_bps: args.speed_limit.unwrap_or(0),
-            proxy_url: args.proxy.clone(),
+            // The CLI proxy (possibly credentialed) stays in EngineConfig /
+            // `initial` only: seeding it into persisted settings would make
+            // every later desktop save reject (plain-text credential rule).
+            proxy_url: None,
             max_concurrent: args.max_concurrent.unwrap_or(3).max(1) as u32,
             default_connections: 4,
         },
@@ -308,7 +332,11 @@ async fn main() {
         .speed_limit
         .unwrap_or(active_settings.global_speed_limit_bps);
     config.proxy_url = args.proxy.clone().or(active_settings.proxy_url.clone());
-    settings_state.set_initial(config.proxy_url.clone(), config.max_concurrent as u32);
+    // NOTE: `initial` deliberately stays at the loaded settings snapshot.
+    // restart_required() compares saved-settings changes against that
+    // baseline; seeding it with CLI overrides would make the desktop show a
+    // false "restart required" banner whenever --proxy/--max-concurrent
+    // differ from settings.json.
     config.durability = if args.full_sync {
         DbDurability::Full
     } else {

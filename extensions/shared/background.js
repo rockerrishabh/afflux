@@ -126,21 +126,112 @@ class AffluxBackgroundImpl {
     } catch {
       cookies = null;
     }
-    await this.bridge.addDownload({
+    const added = await this.bridge.addDownload({
       url: target.url,
       filename: filenameHint,
       cookies,
       referer: item.referrer || item.referrerUrl || null,
       userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
     });
-    // Subscription is best-effort here: the addDownload ack above is the
-    // success criterion. A failed subscribe must not fall through to the
-    // browser copy and duplicate the download.
+    // Subscription is best-effort here: events are a UI convenience, not part
+    // of the handoff outcome.
     try {
       await this.#ensureSubscribed();
     } catch {
       this.subscribed = false;
     }
+    // The add ack only means the daemon saved the request -- it has not
+    // contacted the server yet. Cancelling the browser copy now would lose
+    // the download entirely if the probe then fails (expired one-time link,
+    // rejected request, ...). Only report success once the daemon's probe
+    // has demonstrably worked (download left queued/probing).
+    const affluxId = typeof added.id === "number" ? added.id : null;
+    const probed =
+      affluxId !== null ? await this.#waitForProbe(affluxId) : false;
+    return { probed, affluxId };
+  }
+
+  // Polls GetDownload until the download leaves queued/probing (probed),
+  // reaches a terminal failure, or the deadline passes. Returns the last
+  // decisive state, or null on timeout.
+  async #pollProbe(id, timeoutMs, intervalMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        // Bound each in-flight request by the remaining deadline so a slow
+        // status response cannot hold the caller's deadline open past it.
+        const view = await this.bridge.getDownload(
+          id,
+          Math.max(1, deadline - Date.now()),
+        );
+        if (
+          view.state === "downloading" ||
+          view.state === "completed" ||
+          view.state === "failed" ||
+          view.state === "canceled" ||
+          view.state === "remote_changed"
+        ) {
+          return view.state;
+        }
+      } catch {
+        // Transient NMH/daemon hiccup: keep polling until the deadline.
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(intervalMs, remaining)),
+      );
+    }
+    return null;
+  }
+
+  async #waitForProbe(id) {
+    const state = await this.#pollProbe(id, 10000, 250);
+    return state === "downloading" || state === "completed";
+  }
+
+  // After a probe timeout the browser copy proceeds, but Afflux may still
+  // start the same download later (queued behind other work). Keep watching:
+  // if the Afflux download ever starts, retire the browser copy then, so the
+  // file is not fetched twice. Best-effort: an MV3 service worker may be
+  // terminated while this polls, in which case the browser copy wins.
+  async #watchAndCancelBrowserCopy(browserDownloadId, affluxId) {
+    const state = await this.#pollProbe(affluxId, 5 * 60 * 1000, 1000);
+    if (state === "downloading" || state === "completed") {
+      await this.#retireBrowserCopy(browserDownloadId, affluxId);
+    }
+  }
+
+  // Cancels the browser copy once Afflux is known to have the download,
+  // without ever deleting a COMPLETED browser file that Afflux might still
+  // fail on: if the browser already finished, its file is kept until the
+  // Afflux download itself completes (then the duplicate is removed); an
+  // Afflux failure leaves the finished browser file intact.
+  async #retireBrowserCopy(browserDownloadId, affluxId) {
+    let affluxState = null;
+    try {
+      const view = await this.bridge.getDownload(affluxId);
+      affluxState = view.state;
+    } catch {
+      affluxState = null;
+    }
+    if (affluxState !== "completed") {
+      let browserComplete = false;
+      try {
+        const found = await this.api.downloads.search({ id: browserDownloadId });
+        browserComplete = !!(found && found[0] && found[0].state === "complete");
+      } catch {
+        browserComplete = false;
+      }
+      if (browserComplete) {
+        const final = await this.#pollProbe(affluxId, 5 * 60 * 1000, 1000);
+        if (final === "completed") {
+          await this.#cancelBrowserCopy(browserDownloadId);
+        }
+        return;
+      }
+    }
+    await this.#cancelBrowserCopy(browserDownloadId);
   }
 
   async #handleDetermining(item, suggestOnce) {
@@ -150,18 +241,26 @@ class AffluxBackgroundImpl {
       suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
       return;
     }
+    let handoff = { probed: false, affluxId: null };
     try {
-      await this.#handToAfflux(item, target);
+      handoff = await this.#handToAfflux(item, target);
     } catch {
-      // Handoff failed: let the browser download proceed untouched.
+      handoff = { probed: false, affluxId: null };
+    }
+    if (!handoff.probed) {
+      // Probe failed or timed out: let the browser download proceed, but if
+      // Afflux later starts its copy, cancel the browser one at that point.
       suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
+      if (handoff.affluxId !== null) {
+        void this.#watchAndCancelBrowserCopy(item.id, handoff.affluxId);
+      }
       return;
     }
     // Afflux has the download. Complete the suggestion contract, then cancel
     // the browser copy via downloads.cancel (suggestFilename cannot cancel
     // on Chromium) so it does not complete a second time.
     suggestOnce({ filename: item.filename, conflictAction: "uniquify" });
-    await this.#cancelBrowserCopy(item.id);
+    await this.#retireBrowserCopy(item.id, handoff.affluxId);
   }
 
   async #viaOnCreated(item) {
@@ -171,12 +270,21 @@ class AffluxBackgroundImpl {
     await this.settingsReady;
     const target = this.#interceptTarget(item);
     if (!target) return;
+    let handoff = { probed: false, affluxId: null };
     try {
-      await this.#handToAfflux(item, target);
+      handoff = await this.#handToAfflux(item, target);
     } catch {
-      return; // Handoff failed before any cancel: browser download proceeds.
+      handoff = { probed: false, affluxId: null };
     }
-    await this.#cancelBrowserCopy(item.id);
+    if (!handoff.probed) {
+      // Probe failed or timed out: browser download proceeds; if Afflux
+      // later starts its copy, cancel the browser one at that point.
+      if (handoff.affluxId !== null) {
+        void this.#watchAndCancelBrowserCopy(item.id, handoff.affluxId);
+      }
+      return;
+    }
+    await this.#retireBrowserCopy(item.id, handoff.affluxId);
   }
 
   // Cancels the browser-side copy after a confirmed Afflux handoff. If the

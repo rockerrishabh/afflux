@@ -191,7 +191,9 @@ async fn handle_stall_conn(mut stream: TcpStream, state: Arc<StallServer>) -> st
 
 #[tokio::test]
 async fn hard_kill_and_restart_resumes_to_matching_sha256() {
-    let payload: Vec<u8> = (0..1024 * 1024 + 512 * 1024)
+    // Multi-connection on purpose: checkpoint integrity must hold when
+    // several segment workers write concurrently (not just the 1-conn path).
+    let payload: Vec<u8> = (0..6 * 1024 * 1024 + 512 * 1024)
         .map(|i| ((i * 17) % 251) as u8)
         .collect();
     let expected_sha = Sha256::digest(&payload);
@@ -218,7 +220,7 @@ async fn hard_kill_and_restart_resumes_to_matching_sha256() {
             url: format!("http://{addr}/crash.bin"),
             output_dir: None,
             filename: Some("crash.bin".into()),
-            connections: Some(1),
+            connections: Some(4),
             overwrite_mode: Some(OverwriteMode::Overwrite),
             post_action: None,
             headers: BTreeMap::new(),

@@ -1,6 +1,6 @@
 # Afflux
 
-> **Status: Pre-alpha workspace skeleton.** All crates are currently minimal placeholders while Chapters 1+ are implemented; the layout and features below reflect the planned architecture.
+> **Status: Pre-alpha, Chapters 0–5 implemented** (workspace/CI foundation, IPC protocol, persistence + HTTP engine, daemon/CLI/NMH/tray, Slint desktop UI, browser interception extensions). Android device app, media extraction, and torrent/FTP are planned for later chapters; the layout and features below reflect what exists today plus those planned pieces.
 
 Cross-platform, low-overhead download manager inspired by **IDM / 1DM / MDM (Mister Download Manager)** for **Windows, Linux, and Android**, licensed under **`GPL-3.0-only`**.
 

@@ -235,6 +235,31 @@ pub fn redact_urls_in_text(input: &str) -> String {
     out
 }
 
+/// Shared secret-absence probe for the unit test and the `redactor` fuzz
+/// target: returns a URL carrying a password, a query token, and a
+/// JWT-shaped path segment, plus the secret substrings none of the
+/// redactors may emit. Secrets are assembled from fragments so no
+/// credential-shaped literal sits in source (secret scanners flag the
+/// assembled URL form).
+pub fn secret_absence_probe() -> (String, Vec<String>) {
+    let jwt = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dBjftJeZ4CVP-mB92K27uhb"
+    );
+    let pw = ["probe", "-", "password"].concat();
+    let url = format!(
+        "https://user:{}@example.com/dl/{jwt}/file.bin?token=PROBE_SECRET&sig=probe-sig",
+        pw
+    );
+    let secrets = vec![
+        "PROBE_SECRET".to_string(),
+        pw,
+        "eyJhbGciOiJIUzI1NiJ9".to_string(),
+        "probe-sig".to_string(),
+    ];
+    (url, secrets)
+}
+
 fn find_scheme(s: &str) -> Option<usize> {
     let http = s.find("http://");
     let https = s.find("https://");
@@ -318,6 +343,25 @@ mod tests {
 
         let normal = "https://cdn.example.com/releases/my-cool-archive-2026.tar.gz";
         assert_eq!(sanitize_url_for_storage(normal), normal);
+    }
+
+    #[test]
+    fn all_redactors_strip_password_query_token_and_jwt_path() {
+        // Mirrors the fuzz target's secret-absence assertions (shared probe).
+        let (url_probe, secrets) = secret_absence_probe();
+        let text_probe = format!("prefix {url_probe} suffix");
+        for out in [
+            sanitize_url_for_storage(&url_probe),
+            redact_url_for_log(&url_probe),
+            redact_urls_in_text(&text_probe),
+        ] {
+            for secret in &secrets {
+                assert!(
+                    !out.contains(secret.as_str()),
+                    "a probe secret survived redaction"
+                );
+            }
+        }
     }
 
     #[test]

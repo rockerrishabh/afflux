@@ -180,6 +180,11 @@ export component MainWindow inherits Window {
     in-out property <string> refresh-user-agent: "";
     in-out property <string> refresh-error: "";
 
+    // Cancel confirmation modal
+    in-out property <bool> show-cancel-dialog: false;
+    in property <string> cancel-target-label: "";
+    in property <string> cancel-target-id: "";
+
     // Settings modal
     in-out property <bool> show-settings-dialog: false;
     in-out property <string> settings-download-dir: "";
@@ -199,7 +204,8 @@ export component MainWindow inherits Window {
     callback add-download(string, string);
     callback pause-selected();
     callback resume-selected();
-    callback cancel-selected();
+    callback open-cancel-dialog();
+    callback confirm-cancel();
     callback pause-all();
     callback resume-all();
     callback open-refresh-dialog();
@@ -219,22 +225,27 @@ export component MainWindow inherits Window {
             if (event.text == Key.Escape) {
                 root.show-refresh-dialog = false;
                 root.show-settings-dialog = false;
+                root.show-cancel-dialog = false;
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "n" || event.text == "N") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+            if (root.show-cancel-dialog && event.text == Key.Return) {
+                root.confirm-cancel();
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "n" || event.text == "N") && !root.show-refresh-dialog && !root.show-settings-dialog && !root.show-cancel-dialog) {
                 url-input.focus();
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "p" || event.text == "P") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+            if (event.modifiers.control && (event.text == "p" || event.text == "P") && !root.show-refresh-dialog && !root.show-settings-dialog && !root.show-cancel-dialog) {
                 if (root.has-selection) { root.pause-selected(); }
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "r" || event.text == "R") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+            if (event.modifiers.control && (event.text == "r" || event.text == "R") && !root.show-refresh-dialog && !root.show-settings-dialog && !root.show-cancel-dialog) {
                 if (root.has-selection) { root.resume-selected(); }
                 return accept;
             }
-            if (event.text == Key.Delete && !root.show-refresh-dialog && !root.show-settings-dialog) {
-                if (root.has-selection) { root.cancel-selected(); }
+            if (event.text == Key.Delete && root.connected && !root.show-refresh-dialog && !root.show-settings-dialog && !root.show-cancel-dialog) {
+                if (root.has-selection) { root.open-cancel-dialog(); }
                 return accept;
             }
             return reject;
@@ -285,7 +296,7 @@ export component MainWindow inherits Window {
                         dark: root.dark-mode;
                         danger: true;
                         enabled: root.connected && root.has-selection;
-                        clicked => { root.cancel-selected(); }
+                        clicked => { root.open-cancel-dialog(); }
                     }
 
                     Rectangle { width: 1px; height: 20px; background: root.border; }
@@ -700,6 +711,61 @@ export component MainWindow inherits Window {
                                     root.refresh-user-agent,
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cancel Confirmation Modal
+        if root.show-cancel-dialog : Rectangle {
+            background: #00000099;
+            TouchArea {}
+            Rectangle {
+                width: 420px;
+                height: 170px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.border;
+                background: root.surface;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Text {
+                        text: "Cancel download?";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+                    Text {
+                        text: root.cancel-target-label;
+                        font-size: 12px;
+                        color: root.fg;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "The partial file will be removed. This cannot be undone. Press Enter to confirm, Esc to keep.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        ActionButton {
+                            label: "Keep download";
+                            dark: root.dark-mode;
+                            clicked => { root.show-cancel-dialog = false; }
+                        }
+                        ActionButton {
+                            label: "Cancel download";
+                            danger: true;
+                            dark: root.dark-mode;
+                            clicked => { root.confirm-cancel(); }
                         }
                     }
                 }
