@@ -1,15 +1,24 @@
-//! Length-prefixed JSON IPC protocol and local transport for Afflux.
+//! Shared IPC wire protocol, security boundary helpers, and local transport for Afflux.
+//!
+//! Wire format: 4-byte little-endian length-prefixed JSON matching Chrome/Edge/Firefox
+//! Native Messaging framing.
 //!
 //! Deliberately has zero dependency on `afflux-core`.
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub mod codec;
+pub mod protocol;
+pub mod transport;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn protocol_version_is_positive() {
-        assert_eq!(PROTOCOL_VERSION, 1);
-    }
-}
+pub use codec::{
+    CodecError, DEFAULT_MAX_FRAME_SIZE, NMH_MAX_RESPONSE_SIZE, read_frame, read_json, write_frame,
+    write_json,
+};
+pub use protocol::{
+    AddDownloadRequest, BrowserDownloadView, BrowserErrorPayload, BrowserEvent,
+    BrowserResponsePayload, ClientKind, Command, DEFAULT_LIST_LIMIT, DownloadEvent, DownloadInfo,
+    DownloadState, Envelope, ErrorCode, ErrorPayload, HandshakeRequest, HandshakeResponse,
+    ListDownloadsRequest, MAX_LIST_LIMIT, OverwriteMode, PROTOCOL_VERSION,
+    RefreshDownloadUrlRequest, ResponsePayload, SegmentInfo, is_allowed_for_nmh,
+    sanitize_browser_add_request,
+};
+pub use transport::{IpcListener, IpcStream, default_endpoint};
