@@ -4,6 +4,7 @@
 /fuzz/artifacts
 .gradle/
 build/
+/extensions/dist/
 local.properties
 *.jks
 /ROADMAP.md
