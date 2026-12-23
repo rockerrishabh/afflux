@@ -8,14 +8,14 @@ use afflux_ipc::{
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[allow(clippy::todo)]
@@ -206,9 +206,12 @@ fn main() {
 
     // Retry connect
     {
+        let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_retry_connect(move || {
-            let _ = tx.try_send(UiCmd::Reconnect);
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::Reconnect, Some(&win));
+            }
         });
     }
 
@@ -258,7 +261,7 @@ fn main() {
         let st = view_state.clone();
         window.on_select_row(move |id| {
             if let Ok(mut g) = st.lock() {
-                g.selected_id = (id >= 0).then_some(id as u64);
+                g.selected_id = id.trim().parse::<u64>().ok();
             }
             if let Some(win) = w.upgrade() {
                 win.set_selected_id(id);
@@ -280,13 +283,19 @@ fn main() {
                 let t = filename.trim();
                 (!t.is_empty()).then(|| t.to_string())
             };
-            let _ = tx.try_send(UiCmd::AddDownload {
-                url: u,
-                filename: f,
-            });
             if let Some(win) = w.upgrade() {
-                win.set_add_url(SharedString::default());
-                win.set_add_filename(SharedString::default());
+                // Only clear the input when the command was actually queued.
+                if enqueue(
+                    &tx,
+                    UiCmd::AddDownload {
+                        url: u,
+                        filename: f,
+                    },
+                    Some(&win),
+                ) {
+                    win.set_add_url(SharedString::default());
+                    win.set_add_filename(SharedString::default());
+                }
             }
         });
     }
@@ -296,11 +305,10 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_pause_selected(move || {
-            if let Some(win) = w.upgrade() {
-                let id = win.get_selected_id();
-                if id >= 0 {
-                    let _ = tx.try_send(UiCmd::Pause(id as u64));
-                }
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+            {
+                enqueue(&tx, UiCmd::Pause(id), Some(&win));
             }
         });
     }
@@ -308,11 +316,10 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_resume_selected(move || {
-            if let Some(win) = w.upgrade() {
-                let id = win.get_selected_id();
-                if id >= 0 {
-                    let _ = tx.try_send(UiCmd::Resume(id as u64));
-                }
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+            {
+                enqueue(&tx, UiCmd::Resume(id), Some(&win));
             }
         });
     }
@@ -320,24 +327,29 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_cancel_selected(move || {
-            if let Some(win) = w.upgrade() {
-                let id = win.get_selected_id();
-                if id >= 0 {
-                    let _ = tx.try_send(UiCmd::Cancel(id as u64));
-                }
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+            {
+                enqueue(&tx, UiCmd::Cancel(id), Some(&win));
             }
         });
     }
     {
+        let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_pause_all(move || {
-            let _ = tx.try_send(UiCmd::PauseAll);
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::PauseAll, Some(&win));
+            }
         });
     }
     {
+        let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_resume_all(move || {
-            let _ = tx.try_send(UiCmd::ResumeAll);
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::ResumeAll, Some(&win));
+            }
         });
     }
 
@@ -346,7 +358,7 @@ fn main() {
         let w = window.as_weak();
         window.on_open_refresh_dialog(move || {
             if let Some(win) = w.upgrade()
-                && win.get_selected_id() >= 0
+                && parse_selected_id(&win).is_some()
             {
                 win.set_refresh_url(SharedString::default());
                 win.set_refresh_cookie(SharedString::default());
@@ -361,17 +373,20 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_submit_refresh(move |url, cookie, referer, ua| {
-            if let Some(win) = w.upgrade() {
-                let id = win.get_selected_id();
-                if id >= 0 {
-                    let _ = tx.try_send(UiCmd::RefreshLink {
-                        id: id as u64,
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+            {
+                enqueue(
+                    &tx,
+                    UiCmd::RefreshLink {
+                        id,
                         url: url.trim().to_string(),
                         cookies: non_empty(cookie.as_str()),
                         referer: non_empty(referer.as_str()),
                         user_agent: non_empty(ua.as_str()),
-                    });
-                }
+                    },
+                    Some(&win),
+                );
             }
         });
     }
@@ -384,27 +399,55 @@ fn main() {
             if let Some(win) = w.upgrade() {
                 win.set_settings_note(SharedString::default());
                 win.set_show_settings_dialog(true);
-                let _ = tx.try_send(UiCmd::FetchSettings);
+                enqueue(&tx, UiCmd::FetchSettings, Some(&win));
             }
         });
     }
     {
+        let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns| {
             let kbps = speed_kbps.trim().parse::<u64>().unwrap_or(0);
-            let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).clamp(1, 16);
+            let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).max(1);
             let default_connections = conns.trim().parse::<u8>().unwrap_or(4).clamp(1, 16);
-            let _ = tx.try_send(UiCmd::SaveSettings(DaemonSettings {
-                default_download_dir: dir.trim().to_string(),
-                global_speed_limit_bps: kbps.saturating_mul(1024),
-                proxy_url: non_empty(proxy.as_str()),
-                max_concurrent,
-                default_connections,
-            }));
+            if let Some(win) = w.upgrade() {
+                win.set_settings_note("Saving…".into());
+                if !enqueue(
+                    &tx,
+                    UiCmd::SaveSettings(DaemonSettings {
+                        default_download_dir: dir.trim().to_string(),
+                        global_speed_limit_bps: kbps.saturating_mul(1024),
+                        proxy_url: non_empty(proxy.as_str()),
+                        max_concurrent,
+                        default_connections,
+                    }),
+                    Some(&win),
+                ) {
+                    win.set_settings_note("Save failed: command queue full.".into());
+                }
+            }
         });
     }
 
     window.run().expect("run Slint event loop");
+}
+
+/// Enqueues a worker command, reporting a dropped action instead of silently
+/// losing it when the bounded command channel is full or closed.
+fn enqueue(tx: &mpsc::Sender<UiCmd>, cmd: UiCmd, win: Option<&MainWindow>) -> bool {
+    match tx.try_send(cmd) {
+        Ok(()) => true,
+        Err(_) => {
+            if let Some(win) = win {
+                win.set_status_banner("Command queue full — action not sent, please retry.".into());
+            }
+            false
+        }
+    }
+}
+
+fn parse_selected_id(win: &MainWindow) -> Option<u64> {
+    win.get_selected_id().trim().parse::<u64>().ok()
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -531,7 +574,7 @@ async fn ipc_worker(
         // 2. SubscribeEvents BEFORE paginated ListDownloads (prevents missing updates!).
         let sub_id = next_id;
         next_id += 1;
-        let _ = write_json(
+        if write_json(
             &mut writer,
             &Envelope::Request {
                 v: PROTOCOL_VERSION,
@@ -540,10 +583,20 @@ async fn ipc_worker(
             },
             DEFAULT_MAX_FRAME_SIZE,
         )
-        .await;
+        .await
+        .is_err()
+        {
+            reader_task.abort();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
 
-        // 3. Initial paginated ListDownloads + status + settings.
+        // 3. Initial paginated ListDownloads + status + settings. Any failed
+        // initial send means this connection is unusable: do not report
+        // "Connected" for a half-initialized session.
         let mut refresh_req_id: Option<u64> = None;
+        let mut settings_save_pending = false;
+        let mut banner_deadline: Option<Instant> = None;
         let mut staging_list = BTreeMap::<u64, DownloadInfo>::new();
         let mut list_req_id = send_req(
             &mut writer,
@@ -555,8 +608,13 @@ async fn ipc_worker(
             }),
         )
         .await;
-        let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
-        let _ = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
+        let status_sent = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
+        let settings_sent = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
+        if list_req_id.is_none() || status_sent.is_none() || settings_sent.is_none() {
+            reader_task.abort();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
 
         update_ui(&weak, |win| {
             win.set_connected(true);
@@ -571,6 +629,14 @@ async fn ipc_worker(
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    if banner_deadline.is_some_and(|d| Instant::now() >= d) {
+                        banner_deadline = None;
+                        update_ui(&weak, |win| {
+                            if win.get_connected() {
+                                win.set_status_banner(SharedString::default());
+                            }
+                        });
+                    }
                     let agg_speed = if let Ok(mut g) = state.lock() {
                         let sum: u64 = g
                             .downloads
@@ -660,13 +726,21 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::Settings(cfg) => {
+                                    let was_save = settings_save_pending;
+                                    settings_save_pending = false;
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());
                                         win.set_settings_speed_kbps((cfg.global_speed_limit_bps / 1024).to_string().into());
                                         win.set_settings_proxy(cfg.proxy_url.unwrap_or_default().into());
                                         win.set_settings_max_concurrent(cfg.max_concurrent.to_string().into());
                                         win.set_settings_connections(cfg.default_connections.to_string().into());
+                                        if was_save {
+                                            win.set_settings_note("Settings saved.".into());
+                                        }
                                     });
+                                    if was_save {
+                                        let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
+                                    }
                                 }
                                 ResponsePayload::Ok => {
                                     if refresh_req_id == Some(id) {
@@ -678,14 +752,23 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::Error(err) => {
-                                    if refresh_req_id == Some(id) {
+                                    let msg = err.message;
+                                    if settings_save_pending {
+                                        settings_save_pending = false;
+                                        update_ui(&weak, move |win| {
+                                            win.set_settings_note(format!("Save failed: {msg}").into());
+                                        });
+                                    } else if refresh_req_id == Some(id) {
                                         refresh_req_id = None;
-                                        let msg = err.message;
                                         update_ui(&weak, move |win| {
                                             win.set_refresh_error(msg.into());
                                         });
                                     } else {
-                                        let msg = err.message;
+                                        // Routine per-request error: the connection is
+                                        // still alive, so show a transient banner (no
+                                        // Retry affordance - see main.slint) that the
+                                        // tick handler clears after a few seconds.
+                                        banner_deadline = Some(Instant::now() + Duration::from_secs(5));
                                         update_ui(&weak, move |win| {
                                             win.set_status_banner(msg.into());
                                         });
@@ -697,7 +780,15 @@ async fn ipc_worker(
                         Envelope::Event { event, .. } => match event {
                             DownloadEvent::Added { download } => {
                                 if let Ok(mut g) = state.lock() {
-                                    g.downloads.insert(download.id, download);
+                                    // While a paginated list is in flight, events must
+                                    // land in the staging snapshot; the final page
+                                    // replaces the live map with it wholesale.
+                                    let map = if list_req_id.is_some() {
+                                        &mut staging_list
+                                    } else {
+                                        &mut g.downloads
+                                    };
+                                    map.insert(download.id, download);
                                 }
                                 dirty = true;
                             }
@@ -708,14 +799,19 @@ async fn ipc_worker(
                                 total_bytes,
                                 speed_bps,
                             } => {
-                                if let Ok(mut g) = state.lock()
-                                    && let Some(row) = g.downloads.get_mut(&id)
-                                {
-                                    row.state = st_val;
-                                    row.downloaded_bytes = downloaded_bytes;
-                                    row.total_bytes = total_bytes;
-                                    row.speed_bps = speed_bps;
-                                    dirty = true;
+                                if let Ok(mut g) = state.lock() {
+                                    let map = if list_req_id.is_some() {
+                                        &mut staging_list
+                                    } else {
+                                        &mut g.downloads
+                                    };
+                                    if let Some(row) = map.get_mut(&id) {
+                                        row.state = st_val;
+                                        row.downloaded_bytes = downloaded_bytes;
+                                        row.total_bytes = total_bytes;
+                                        row.speed_bps = speed_bps;
+                                        dirty = true;
+                                    }
                                 }
                             }
                             DownloadEvent::StateChanged {
@@ -724,27 +820,37 @@ async fn ipc_worker(
                                 error_code,
                                 error,
                             } => {
-                                if let Ok(mut g) = state.lock()
-                                    && let Some(row) = g.downloads.get_mut(&id)
-                                {
-                                    row.state = st_val;
-                                    row.error_code = error_code;
-                                    row.error = error;
-                                    if st_val != DownloadState::Downloading {
-                                        row.speed_bps = 0;
+                                if let Ok(mut g) = state.lock() {
+                                    let map = if list_req_id.is_some() {
+                                        &mut staging_list
+                                    } else {
+                                        &mut g.downloads
+                                    };
+                                    if let Some(row) = map.get_mut(&id) {
+                                        row.state = st_val;
+                                        row.error_code = error_code;
+                                        row.error = error;
+                                        if st_val != DownloadState::Downloading {
+                                            row.speed_bps = 0;
+                                        }
+                                        dirty = true;
                                     }
-                                    dirty = true;
                                 }
                             }
                             DownloadEvent::Completed { id, total_bytes } => {
-                                if let Ok(mut g) = state.lock()
-                                    && let Some(row) = g.downloads.get_mut(&id)
-                                {
-                                    row.state = DownloadState::Completed;
-                                    row.total_bytes = Some(total_bytes);
-                                    row.downloaded_bytes = total_bytes;
-                                    row.speed_bps = 0;
-                                    dirty = true;
+                                if let Ok(mut g) = state.lock() {
+                                    let map = if list_req_id.is_some() {
+                                        &mut staging_list
+                                    } else {
+                                        &mut g.downloads
+                                    };
+                                    if let Some(row) = map.get_mut(&id) {
+                                        row.state = DownloadState::Completed;
+                                        row.total_bytes = Some(total_bytes);
+                                        row.downloaded_bytes = total_bytes;
+                                        row.speed_bps = 0;
+                                        dirty = true;
+                                    }
                                 }
                             }
                             DownloadEvent::ResyncRequired { .. } => {
@@ -814,9 +920,15 @@ async fn ipc_worker(
                             let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
                         }
                         UiCmd::SaveSettings(cfg) => {
-                            let _ = send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await;
-                            let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
-                            update_ui(&weak, |win| win.set_settings_note("Settings saved.".into()));
+                            // "Saved" is only reported once the daemon's Settings
+                            // response (or its error) comes back.
+                            settings_save_pending = send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await.is_some();
+                            if !settings_save_pending {
+                                banner_deadline = Some(Instant::now() + Duration::from_secs(5));
+                                update_ui(&weak, |win| {
+                                    win.set_settings_note("Save failed: daemon unreachable.".into());
+                                });
+                            }
                         }
                     }
                 }
@@ -899,7 +1011,7 @@ fn matches_filter(info: &DownloadInfo, filter: &str) -> bool {
 }
 
 fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
-    let Ok(guard) = state.lock() else {
+    let Ok(mut guard) = state.lock() else {
         return;
     };
 
@@ -936,6 +1048,18 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         }
     });
 
+    // A selection hidden by the active filter must not stay actionable:
+    // toolbar shortcuts would otherwise target an invisible download. The
+    // guard itself is cleared after the rows are built (filtered borrows it).
+    let selected_hidden = guard
+        .selected_id
+        .is_some_and(|sel| !filtered.iter().any(|d| d.id == sel));
+    let effective_selected = if selected_hidden {
+        None
+    } else {
+        guard.selected_id
+    };
+
     let rows: Vec<DownloadRow> = filtered
         .into_iter()
         .map(|info| {
@@ -946,7 +1070,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 None => format_bytes(info.downloaded_bytes),
             };
             DownloadRow {
-                id: info.id as i32,
+                id: info.id.to_string().into(),
                 filename: info.filename.clone().into(),
                 host: info.host.clone().into(),
                 status_label: state_label(info.state).into(),
@@ -964,12 +1088,35 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                     "—".into()
                 },
                 error_text: info.error.clone().unwrap_or_default().into(),
-                selected: guard.selected_id == Some(info.id),
+                selected: effective_selected == Some(info.id),
             }
         })
         .collect();
 
-    win.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    if selected_hidden {
+        guard.selected_id = None;
+        win.set_selected_id(SharedString::default());
+    }
+
+    // Incremental path: when the row identity/order is unchanged (the common
+    // periodic-refresh case), update only changed rows in place instead of
+    // rebuilding and rematerializing the whole model every tick.
+    let existing = win.get_rows();
+    let model = existing.as_any().downcast_ref::<VecModel<DownloadRow>>();
+    let same_shape = model.is_some_and(|m| {
+        m.row_count() == rows.len()
+            && (0..rows.len()).all(|i| m.row_data(i).map(|r| r.id == rows[i].id).unwrap_or(false))
+    });
+    match (model, same_shape) {
+        (Some(model), true) => {
+            for (i, row) in rows.into_iter().enumerate() {
+                if model.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+        }
+        _ => win.set_rows(ModelRc::from(Rc::new(VecModel::from(rows)))),
+    }
 
     let active_count = guard
         .downloads

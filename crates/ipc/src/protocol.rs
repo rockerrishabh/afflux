@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped to 2 when `GetDaemonStatus`/`GetSettings`/`UpdateSettings` were
+/// added (Chapter 4): a v1 daemon must reject the handshake with
+/// `VersionMismatch` instead of accepting it and then failing to decode
+/// request variants it does not know.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;

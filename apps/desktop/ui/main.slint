@@ -1,7 +1,9 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct DownloadRow {
-    id: int,
+    // Download IDs are u64; carrying them as string avoids Slint `int` (i32)
+    // truncation for very large IDs.
+    id: string,
     filename: string,
     host: string,
     status_label: string,
@@ -166,8 +168,8 @@ export component MainWindow inherits Window {
     in-out property <string> add-filename: "";
 
     // Selection & table data
-    in-out property <int> selected-id: -1;
-    in property <bool> has-selection: root.selected-id >= 0;
+    in-out property <string> selected-id: "";
+    in property <bool> has-selection: root.selected-id != "";
     in property <[DownloadRow]> rows: [];
 
     // Refresh Expired Link modal
@@ -193,7 +195,7 @@ export component MainWindow inherits Window {
     callback retry-connect();
     callback filter-changed(string);
     callback sort-changed(string);
-    callback select-row(int);
+    callback select-row(string);
     callback add-download(string, string);
     callback pause-selected();
     callback resume-selected();
@@ -219,15 +221,15 @@ export component MainWindow inherits Window {
                 root.show-settings-dialog = false;
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "n" || event.text == "N")) {
+            if (event.modifiers.control && (event.text == "n" || event.text == "N") && !root.show-refresh-dialog && !root.show-settings-dialog) {
                 url-input.focus();
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "p" || event.text == "P")) {
+            if (event.modifiers.control && (event.text == "p" || event.text == "P") && !root.show-refresh-dialog && !root.show-settings-dialog) {
                 if (root.has-selection) { root.pause-selected(); }
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "r" || event.text == "R")) {
+            if (event.modifiers.control && (event.text == "r" || event.text == "R") && !root.show-refresh-dialog && !root.show-settings-dialog) {
                 if (root.has-selection) { root.resume-selected(); }
                 return accept;
             }
@@ -333,7 +335,7 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    if !root.version-mismatch : ActionButton {
+                    if !root.connected : ActionButton {
                         label: "Retry";
                         dark: root.dark-mode;
                         clicked => { root.retry-connect(); }
