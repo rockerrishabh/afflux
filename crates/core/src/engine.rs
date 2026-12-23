@@ -1,0 +1,1663 @@
+use crate::auth::{AuthBlob, AuthStore};
+use crate::checksum::{ExpectedChecksum, verify_file_checksum};
+use crate::db::{
+    Database, DbDurability, DownloadRecord, DownloadState, NewDownloadRow, ProbeMetadataUpdate,
+    RefreshValidatorsUpdate,
+};
+use crate::error::{CoreError, ErrorCode};
+use crate::http_parse::{
+    ConflictMode, ContentRange, category_for_filename, filename_from_url,
+    parse_content_disposition, parse_content_range, parse_retry_after, resolve_safe_output_path,
+    sanitize_filename, select_if_range,
+};
+use crate::limiter::SpeedLimiter;
+use crate::redact::{is_sensitive_header, redact_url_for_log, sanitize_url_for_storage};
+use crate::segments::{
+    DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
+    all_segments_complete, overlap_range, plan_initial_segments, steal_work, total_downloaded,
+};
+use futures_util::StreamExt;
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, HeaderMap,
+    HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
+};
+use reqwest::{Client, Proxy, Response, StatusCode};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
+use url::{Origin, Url};
+
+const MAX_REDIRECTS: usize = 10;
+const MAX_RETRIES: u32 = 4;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const CHECKPOINT_BYTES: u64 = 1024 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub data_dir: PathBuf,
+    pub default_output_dir: PathBuf,
+    pub max_concurrent: usize,
+    pub default_connections: u8,
+    pub min_segment_size: u64,
+    pub global_speed_limit_bps: u64,
+    pub proxy_url: Option<String>,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub durability: DbDurability,
+    pub default_user_agent: String,
+}
+
+impl EngineConfig {
+    pub fn new(data_dir: PathBuf, default_output_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            default_output_dir,
+            max_concurrent: 3,
+            default_connections: 4,
+            min_segment_size: DEFAULT_MIN_SEGMENT_SIZE,
+            global_speed_limit_bps: 0,
+            proxy_url: None,
+            connect_timeout: Duration::from_secs(20),
+            read_timeout: Duration::from_secs(30),
+            durability: DbDurability::Normal,
+            default_user_agent: "Afflux/0.1".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddDownloadOptions {
+    pub url: String,
+    pub output_dir: Option<PathBuf>,
+    pub filename: Option<String>,
+    pub connections: Option<u8>,
+    pub conflict_mode: ConflictMode,
+    pub priority: i32,
+    pub expected_checksum: Option<ExpectedChecksum>,
+    pub speed_limit_bps: u64,
+    pub headers: BTreeMap<String, String>,
+    pub cookies: Option<String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl AddDownloadOptions {
+    pub fn simple(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            output_dir: None,
+            filename: None,
+            connections: None,
+            conflict_mode: ConflictMode::AutoRename,
+            priority: 0,
+            expected_checksum: None,
+            speed_limit_bps: 0,
+            headers: BTreeMap::new(),
+            cookies: None,
+            referer: None,
+            user_agent: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RefreshLinkRequest {
+    pub id: u64,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub cookies: Option<String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Added {
+        id: u64,
+        host: String,
+        filename: String,
+    },
+    Progress {
+        id: u64,
+        state: DownloadState,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    },
+    StateChanged {
+        id: u64,
+        state: DownloadState,
+        error_code: Option<ErrorCode>,
+        error: Option<String>,
+    },
+    Warning {
+        id: u64,
+        message: String,
+    },
+    Completed {
+        id: u64,
+        total_bytes: u64,
+        final_path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ProbeInfo {
+    effective_url: Url,
+    total_bytes: Option<u64>,
+    supports_range: bool,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    server_date: Option<String>,
+    suggested_filename: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+#[derive(Clone)]
+pub struct DownloadEngine {
+    inner: Arc<EngineInner>,
+}
+
+struct EngineInner {
+    config: EngineConfig,
+    db: Database,
+    auth: AuthStore,
+    client: Client,
+    global_limiter: SpeedLimiter,
+    concurrency: Arc<Semaphore>,
+    events: broadcast::Sender<EngineEvent>,
+    active: Mutex<HashMap<u64, watch::Sender<ControlSignal>>>,
+    /// Tracks downloads whose `Refresh Expired Link` overlap check passed, so resuming
+    /// them takes precedence over the no-validator restart-from-0 rule.
+    overlap_verified: StdMutex<HashSet<u64>>,
+}
+
+impl DownloadEngine {
+    pub fn open(config: EngineConfig) -> Result<Self, CoreError> {
+        Self::open_with_auth(config, AuthStore::from_os_keyring())
+    }
+
+    pub fn open_with_auth(config: EngineConfig, auth: AuthStore) -> Result<Self, CoreError> {
+        let db = Database::open(&config.data_dir, config.durability)?;
+        let client = build_http_client(&config)?;
+        let global_limiter = SpeedLimiter::new(config.global_speed_limit_bps);
+        let concurrency = Arc::new(Semaphore::new(config.max_concurrent.max(1)));
+        let (events, _) = broadcast::channel(512);
+
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                config,
+                db,
+                auth,
+                client,
+                global_limiter,
+                concurrency,
+                events,
+                active: Mutex::new(HashMap::new()),
+                overlap_verified: StdMutex::new(HashSet::new()),
+            }),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn is_session_only_auth(&self) -> bool {
+        self.inner.auth.is_session_only()
+    }
+
+    pub fn session_only_notice(&self) -> Option<&str> {
+        self.inner.auth.session_only_notice()
+    }
+
+    pub fn set_global_speed_limit(&self, bytes_per_sec: u64) {
+        self.inner.global_limiter.set_limit(bytes_per_sec);
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.inner.db
+    }
+
+    pub async fn get(&self, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
+        self.inner.db.get_download(id).await
+    }
+
+    pub async fn list(
+        &self,
+        cursor: Option<u64>,
+        limit: u32,
+        filter: Option<DownloadState>,
+    ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
+        self.inner.db.list_downloads(cursor, limit, filter).await
+    }
+
+    /// Adds a new download and immediately schedules it on the engine runtime.
+    pub async fn add_download(&self, opts: AddDownloadOptions) -> Result<u64, CoreError> {
+        let parsed = Url::parse(opts.url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid download URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidRequest(
+                "only http:// and https:// URLs are supported by the HTTP engine".into(),
+            ));
+        }
+
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let clean_url = sanitize_url_for_storage(opts.url.trim());
+        let initial_filename = opts
+            .filename
+            .as_deref()
+            .and_then(sanitize_filename)
+            .or_else(|| filename_from_url(&parsed))
+            .unwrap_or_else(|| "download".into());
+        let output_dir = opts
+            .output_dir
+            .unwrap_or_else(|| self.inner.config.default_output_dir.clone());
+        let category = category_for_filename(&initial_filename).to_string();
+        let connections = opts
+            .connections
+            .unwrap_or(self.inner.config.default_connections)
+            .clamp(1, 16);
+
+        let id = self
+            .inner
+            .db
+            .insert_download(NewDownloadRow {
+                sanitized_url: clean_url,
+                host: host.clone(),
+                filename: initial_filename.clone(),
+                output_dir: output_dir.to_string_lossy().into_owned(),
+                category,
+                conflict_mode: opts.conflict_mode,
+                connections,
+                priority: opts.priority,
+                expected_checksum: opts.expected_checksum,
+                speed_limit_bps: opts.speed_limit_bps,
+            })
+            .await?;
+
+        let blob = AuthBlob {
+            url: parsed.to_string(),
+            headers: opts.headers,
+            cookies: opts.cookies,
+            referer: opts.referer,
+            user_agent: opts.user_agent,
+        };
+        let encrypted = self
+            .inner
+            .auth
+            .protect(id, &blob)
+            .map_err(CoreError::Internal)?;
+        self.inner.db.set_auth_blob(id, encrypted).await?;
+
+        let _ = self.inner.events.send(EngineEvent::Added {
+            id,
+            host,
+            filename: initial_filename,
+        });
+
+        self.spawn_download_task(id, false);
+        Ok(id)
+    }
+
+    /// Automatically resumes `queued`, `probing`, and `downloading` items at daemon startup.
+    pub async fn resume_pending_on_startup(&self) -> Result<usize, CoreError> {
+        let ids = self.inner.db.list_resumable_ids().await?;
+        let count = ids.len();
+        for id in ids {
+            self.spawn_download_task(id, true);
+        }
+        Ok(count)
+    }
+
+    pub async fn pause(&self, id: u64) -> Result<(), CoreError> {
+        let active = self.inner.active.lock().await;
+        if let Some(tx) = active.get(&id) {
+            let _ = tx.send(ControlSignal::Pause);
+            return Ok(());
+        }
+        drop(active);
+
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if matches!(
+            rec.state,
+            DownloadState::Queued | DownloadState::Probing | DownloadState::Downloading
+        ) {
+            self.inner
+                .db
+                .set_state(id, DownloadState::Paused, None, None)
+                .await?;
+            self.emit_state(id, DownloadState::Paused, None, None);
+        }
+        Ok(())
+    }
+
+    pub async fn resume(&self, id: u64) -> Result<(), CoreError> {
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if matches!(
+            rec.state,
+            DownloadState::Completed | DownloadState::Canceled
+        ) {
+            return Ok(());
+        }
+        self.inner
+            .db
+            .set_state(id, DownloadState::Queued, None, None)
+            .await?;
+        self.emit_state(id, DownloadState::Queued, None, None);
+        self.spawn_download_task(id, true);
+        Ok(())
+    }
+
+    pub async fn cancel(&self, id: u64) -> Result<(), CoreError> {
+        let active = self.inner.active.lock().await;
+        if let Some(tx) = active.get(&id) {
+            let _ = tx.send(ControlSignal::Cancel);
+            return Ok(());
+        }
+        drop(active);
+
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if let Some(part) = rec.part_path {
+            let _ = std::fs::remove_file(part);
+        }
+        self.inner.auth.evict(id);
+        self.inner
+            .db
+            .set_state(id, DownloadState::Canceled, None, None)
+            .await?;
+        self.emit_state(id, DownloadState::Canceled, None, None);
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) -> Result<(), CoreError> {
+        let ids: Vec<u64> = self.inner.active.lock().await.keys().copied().collect();
+        for id in ids {
+            let _ = self.pause(id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn resume_all(&self) -> Result<(), CoreError> {
+        let (rows, _) = self
+            .inner
+            .db
+            .list_downloads(None, 200, Some(DownloadState::Paused))
+            .await?;
+        for row in rows {
+            let _ = self.resume(row.id).await;
+        }
+        Ok(())
+    }
+
+    /// Replaces the URL/credentials of an expired paused or failed download.
+    ///
+    /// Verifies total size AND re-downloads up to `64 KiB` overlap of each segment tail
+    /// against bytes on disk. Only after all checks pass are the new URL, auth blob, and
+    /// **new validators** saved. A passed overlap check takes precedence over the
+    /// no-validator restart-from-0 rule when resuming.
+    pub async fn refresh_link(&self, req: RefreshLinkRequest) -> Result<(), CoreError> {
+        if self.inner.active.lock().await.contains_key(&req.id) {
+            return Err(CoreError::InvalidRequest(
+                "pause the download before refreshing its link".into(),
+            ));
+        }
+
+        let rec = self
+            .inner
+            .db
+            .get_download(req.id)
+            .await?
+            .ok_or(CoreError::NotFound(req.id))?;
+        if matches!(
+            rec.state,
+            DownloadState::Completed | DownloadState::Canceled
+        ) {
+            return Err(CoreError::InvalidRequest(
+                "cannot refresh a completed or canceled download".into(),
+            ));
+        }
+
+        let parsed = Url::parse(req.url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid refreshed URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidRequest(
+                "refreshed URL must use http:// or https://".into(),
+            ));
+        }
+
+        let new_blob = AuthBlob {
+            url: parsed.to_string(),
+            headers: req.headers,
+            cookies: req.cookies,
+            referer: req.referer,
+            user_agent: req.user_agent,
+        };
+
+        let probe = self.probe_url(&new_blob).await?;
+        if let (Some(old_total), Some(new_total)) = (rec.total_bytes, probe.total_bytes)
+            && old_total != new_total
+        {
+            return Err(CoreError::RemoteChanged(format!(
+                "refreshed link size mismatch (expected {old_total} bytes, got {new_total})"
+            )));
+        }
+
+        // Verify byte-for-byte overlap for every segment with existing bytes on disk.
+        if let Some(ref part_path_str) = rec.part_path {
+            let part_path = PathBuf::from(part_path_str);
+            if part_path.exists() {
+                for seg in &rec.segments {
+                    if let Some((ov_start, ov_len)) =
+                        overlap_range(seg.start, seg.downloaded, REFRESH_OVERLAP_BYTES)
+                    {
+                        self.verify_remote_overlap(
+                            &probe.effective_url,
+                            &new_blob,
+                            &part_path,
+                            ov_start,
+                            ov_len,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        // Size + overlap checks passed! Save new URL, auth_blob, AND new validators.
+        let encrypted = self
+            .inner
+            .auth
+            .protect(req.id, &new_blob)
+            .map_err(CoreError::Internal)?;
+        let clean_url = sanitize_url_for_storage(req.url.trim());
+        let host = probe.effective_url.host_str().unwrap_or("").to_string();
+
+        self.inner
+            .db
+            .update_refreshed_link(RefreshValidatorsUpdate {
+                id: req.id,
+                sanitized_url: clean_url,
+                host,
+                auth_blob: encrypted,
+                etag: probe.etag,
+                last_modified: probe.last_modified,
+                server_date: probe.server_date,
+            })
+            .await?;
+
+        // Overlap verification takes precedence over no-validator restart-from-0.
+        if let Ok(mut set) = self.inner.overlap_verified.lock() {
+            set.insert(req.id);
+        }
+
+        self.inner
+            .db
+            .set_state(req.id, DownloadState::Queued, None, None)
+            .await?;
+        self.emit_state(req.id, DownloadState::Queued, None, None);
+        self.spawn_download_task(req.id, true);
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.db.shutdown();
+    }
+
+    fn emit_state(
+        &self,
+        id: u64,
+        state: DownloadState,
+        error_code: Option<ErrorCode>,
+        error: Option<String>,
+    ) {
+        let _ = self.inner.events.send(EngineEvent::StateChanged {
+            id,
+            state,
+            error_code,
+            error,
+        });
+    }
+
+    fn spawn_download_task(&self, id: u64, is_resume: bool) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+            {
+                let mut active = engine.inner.active.lock().await;
+                if active.contains_key(&id) {
+                    return;
+                }
+                active.insert(id, ctrl_tx);
+            }
+
+            let result = engine.run_download_lifecycle(id, is_resume, ctrl_rx).await;
+
+            {
+                let mut active = engine.inner.active.lock().await;
+                active.remove(&id);
+            }
+
+            if let Err(err) = result {
+                let code = err.code();
+                let state = if code == ErrorCode::RemoteChanged {
+                    DownloadState::RemoteChanged
+                } else {
+                    DownloadState::Failed
+                };
+                let msg = err.to_string();
+                tracing::warn!(download_id = id, ?code, "Download failed: {msg}");
+                let _ = engine
+                    .inner
+                    .db
+                    .set_state(id, state, Some(code), Some(msg.clone()))
+                    .await;
+                engine.emit_state(id, state, Some(code), Some(msg));
+            }
+        });
+    }
+
+    async fn run_download_lifecycle(
+        &self,
+        id: u64,
+        is_resume: bool,
+        mut ctrl_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<(), CoreError> {
+        let _permit = self
+            .inner
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Internal("concurrency semaphore closed".into()))?;
+
+        if *ctrl_rx.borrow() == ControlSignal::Pause {
+            self.inner
+                .db
+                .set_state(id, DownloadState::Paused, None, None)
+                .await?;
+            self.emit_state(id, DownloadState::Paused, None, None);
+            return Ok(());
+        }
+        if *ctrl_rx.borrow() == ControlSignal::Cancel {
+            return self.handle_cancel(id).await;
+        }
+
+        let mut rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+
+        // Crash-between-rename-and-DB recovery: if .part is gone and final exists with matching size.
+        if let (Some(part_s), Some(final_s)) = (&rec.part_path, &rec.final_path) {
+            let part_p = Path::new(part_s);
+            let final_p = Path::new(final_s);
+            if !part_p.exists()
+                && final_p.exists()
+                && let Ok(meta) = std::fs::metadata(final_p)
+                && (rec.total_bytes == Some(meta.len()) || rec.total_bytes.is_none())
+            {
+                if let Some(ref expected) = rec.expected_checksum {
+                    verify_file_checksum(final_p, expected)?;
+                }
+                self.inner
+                    .db
+                    .mark_completed(id, final_s.clone(), meta.len())
+                    .await?;
+                let _ = self.inner.events.send(EngineEvent::Completed {
+                    id,
+                    total_bytes: meta.len(),
+                    final_path: final_s.clone(),
+                });
+                return Ok(());
+            }
+        }
+
+        let auth = self
+            .inner
+            .auth
+            .load(id, rec.auth_blob.as_deref())
+            .unwrap_or_else(|| AuthBlob {
+                url: rec.sanitized_url.clone(),
+                headers: BTreeMap::new(),
+                cookies: None,
+                referer: None,
+                user_agent: None,
+            });
+
+        let had_progress = rec.downloaded_bytes > 0
+            && rec
+                .part_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).exists());
+
+        let overlap_verified = self
+            .inner
+            .overlap_verified
+            .lock()
+            .map(|mut s| s.remove(&id))
+            .unwrap_or(false);
+
+        if !had_progress || rec.segments.is_empty() {
+            // Fresh probe.
+            self.inner
+                .db
+                .set_state(id, DownloadState::Probing, None, None)
+                .await?;
+            self.emit_state(id, DownloadState::Probing, None, None);
+
+            let probe = self.probe_url(&auth).await?;
+            let filename = probe
+                .suggested_filename
+                .clone()
+                .or_else(|| sanitize_filename(&rec.filename))
+                .unwrap_or_else(|| "download".into());
+            let out_dir = PathBuf::from(&rec.output_dir);
+            let final_path = match resolve_safe_output_path(&out_dir, &filename, rec.conflict_mode)?
+            {
+                Some(p) => p,
+                None => {
+                    // ConflictMode::Skip and file already exists.
+                    self.inner
+                        .db
+                        .set_state(
+                            id,
+                            DownloadState::Completed,
+                            None,
+                            Some("skipped existing file".into()),
+                        )
+                        .await?;
+                    self.emit_state(id, DownloadState::Completed, None, None);
+                    return Ok(());
+                }
+            };
+
+            // Zero-byte file fast path.
+            if probe.total_bytes == Some(0) {
+                let mut f = std::fs::File::create(&final_path)?;
+                f.flush()?;
+                f.sync_data()?;
+                sync_parent_dir(&final_path)?;
+                let final_s = final_path.to_string_lossy().into_owned();
+                let category = category_for_filename(&filename).into();
+                let segs = plan_initial_segments(0, 1, self.inner.config.min_segment_size);
+                self.inner
+                    .db
+                    .save_probe_and_segments(ProbeMetadataUpdate {
+                        id,
+                        filename,
+                        final_path: Some(final_s.clone()),
+                        part_path: None,
+                        category,
+                        total_bytes: Some(0),
+                        supports_range: probe.supports_range,
+                        etag: probe.etag,
+                        last_modified: probe.last_modified,
+                        server_date: probe.server_date,
+                        segments: segs,
+                    })
+                    .await?;
+                self.inner.db.mark_completed(id, final_s.clone(), 0).await?;
+                let _ = self.inner.events.send(EngineEvent::Completed {
+                    id,
+                    total_bytes: 0,
+                    final_path: final_s,
+                });
+                return Ok(());
+            }
+
+            let part_path = make_part_path(&final_path);
+            let segments = if probe.supports_range
+                && let Some(total) = probe.total_bytes
+            {
+                plan_initial_segments(total, rec.connections, self.inner.config.min_segment_size)
+            } else {
+                vec![SegmentRecord {
+                    index: 0,
+                    start: 0,
+                    end: probe.total_bytes.map(|t| t.saturating_sub(1)),
+                    downloaded: 0,
+                    completed: false,
+                }]
+            };
+
+            let category = category_for_filename(&filename).to_string();
+            let final_s = final_path.to_string_lossy().into_owned();
+            let part_s = part_path.to_string_lossy().into_owned();
+
+            // Pre-create empty .part file.
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)?;
+
+            self.inner
+                .db
+                .save_probe_and_segments(ProbeMetadataUpdate {
+                    id,
+                    filename: filename.clone(),
+                    final_path: Some(final_s.clone()),
+                    part_path: Some(part_s.clone()),
+                    category: category.clone(),
+                    total_bytes: probe.total_bytes,
+                    supports_range: probe.supports_range,
+                    etag: probe.etag.clone(),
+                    last_modified: probe.last_modified.clone(),
+                    server_date: probe.server_date.clone(),
+                    segments: segments.clone(),
+                })
+                .await?;
+
+            rec.filename = filename;
+            rec.final_path = Some(final_s);
+            rec.part_path = Some(part_s);
+            rec.category = category;
+            rec.total_bytes = probe.total_bytes;
+            rec.supports_range = probe.supports_range;
+            rec.etag = probe.etag;
+            rec.last_modified = probe.last_modified;
+            rec.server_date = probe.server_date;
+            rec.segments = segments;
+            rec.downloaded_bytes = 0;
+        } else if is_resume
+            && !overlap_verified
+            && rec.etag.is_none()
+            && rec.last_modified.is_none()
+        {
+            // No-validator resume after pause/crash (NOT a passed link-refresh overlap check!):
+            // restart cleanly from byte 0 rather than risking silent file corruption.
+            let msg = "No ETag or Last-Modified validator available; restarting from byte 0 after pause/crash to prevent corruption".to_string();
+            tracing::warn!(download_id = id, "{msg}");
+            let _ = self
+                .inner
+                .events
+                .send(EngineEvent::Warning { id, message: msg });
+
+            if let Some(ref part_s) = rec.part_path {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(part_s)?;
+            }
+            for seg in &mut rec.segments {
+                seg.downloaded = 0;
+                seg.completed = false;
+            }
+            rec.downloaded_bytes = 0;
+            self.inner
+                .db
+                .checkpoint_segments(id, 0, rec.segments.clone())
+                .await?;
+        }
+
+        self.inner
+            .db
+            .set_state(id, DownloadState::Downloading, None, None)
+            .await?;
+        self.emit_state(id, DownloadState::Downloading, None, None);
+
+        let part_path = PathBuf::from(
+            rec.part_path
+                .clone()
+                .ok_or_else(|| CoreError::Internal("missing part_path".into()))?,
+        );
+        let final_path = PathBuf::from(
+            rec.final_path
+                .clone()
+                .ok_or_else(|| CoreError::Internal("missing final_path".into()))?,
+        );
+
+        let shared_segs = Arc::new(Mutex::new(rec.segments.clone()));
+        let per_dl_limiter = SpeedLimiter::new(rec.speed_limit_bps);
+        let base_url = Url::parse(&auth.url)
+            .map_err(|_| CoreError::InvalidRequest("invalid stored URL".into()))?;
+        let checkpoint_gate = Arc::new(Mutex::new(CheckpointState {
+            last_flush: Instant::now(),
+            dirty_bytes: 0,
+        }));
+
+        let worker_count = if rec.supports_range {
+            rec.connections.clamp(1, 16) as usize
+        } else {
+            1
+        };
+
+        let next_seg_index = Arc::new(StdMutex::new(
+            rec.segments.iter().map(|s| s.index).max().unwrap_or(0) + 1,
+        ));
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let ctx = WorkerContext {
+                engine: self.clone(),
+                id,
+                base_url: base_url.clone(),
+                auth: auth.clone(),
+                part_path: part_path.clone(),
+                supports_range: rec.supports_range,
+                total_bytes: rec.total_bytes,
+                etag: rec.etag.clone(),
+                last_modified: rec.last_modified.clone(),
+                server_date: rec.server_date.clone(),
+                shared_segs: shared_segs.clone(),
+                in_flight: in_flight.clone(),
+                next_seg_index: next_seg_index.clone(),
+                per_dl_limiter: per_dl_limiter.clone(),
+                checkpoint_gate: checkpoint_gate.clone(),
+                ctrl_rx: ctrl_rx.clone(),
+                min_segment_size: self.inner.config.min_segment_size,
+            };
+            handles.push(tokio::spawn(run_worker(ctx)));
+        }
+
+        // Wait for all workers (also monitor progress).
+        let mut first_err: Option<CoreError> = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(CoreError::Internal(join_err.to_string()));
+                    }
+                }
+            }
+        }
+
+        // Always do a final durable checkpoint.
+        let final_segs = shared_segs.lock().await.clone();
+        let downloaded = total_downloaded(&final_segs);
+        self.inner
+            .db
+            .checkpoint_segments(id, downloaded, final_segs.clone())
+            .await?;
+
+        let sig = *ctrl_rx.borrow_and_update();
+        if sig == ControlSignal::Cancel {
+            return self.handle_cancel(id).await;
+        }
+        if sig == ControlSignal::Pause {
+            self.inner
+                .db
+                .set_state(id, DownloadState::Paused, None, None)
+                .await?;
+            self.emit_state(id, DownloadState::Paused, None, None);
+            return Ok(());
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        if !all_segments_complete(&final_segs, rec.total_bytes) {
+            return Err(CoreError::Internal(
+                "download finished with incomplete segments".into(),
+            ));
+        }
+
+        // Optional checksum verification before renaming .part -> final.
+        if let Some(ref expected) = rec.expected_checksum {
+            verify_file_checksum(&part_path, expected)?;
+        }
+
+        // Final fsync of .part, atomic rename, and Linux parent-dir fsync!
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&part_path)?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&part_path, &final_path)?;
+        sync_parent_dir(&final_path)?;
+
+        let final_s = final_path.to_string_lossy().into_owned();
+        let final_total = rec.total_bytes.unwrap_or(downloaded);
+        self.inner
+            .db
+            .mark_completed(id, final_s.clone(), final_total)
+            .await?;
+        let _ = self.inner.events.send(EngineEvent::Completed {
+            id,
+            total_bytes: final_total,
+            final_path: final_s,
+        });
+        Ok(())
+    }
+
+    async fn handle_cancel(&self, id: u64) -> Result<(), CoreError> {
+        if let Some(rec) = self.inner.db.get_download(id).await?
+            && let Some(part) = rec.part_path
+        {
+            let _ = std::fs::remove_file(part);
+        }
+        self.inner.auth.evict(id);
+        self.inner
+            .db
+            .set_state(id, DownloadState::Canceled, None, None)
+            .await?;
+        self.emit_state(id, DownloadState::Canceled, None, None);
+        Ok(())
+    }
+
+    async fn probe_url(&self, auth: &AuthBlob) -> Result<ProbeInfo, CoreError> {
+        let initial_url = Url::parse(auth.url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid URL".into()))?;
+        let mut extra = HeaderMap::new();
+        extra.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+        let (resp, effective_url) = self.send_with_redirects(&initial_url, auth, &extra).await?;
+        let status = resp.status();
+
+        if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+        ) {
+            return Err(CoreError::ExpiredLink {
+                status: status.as_u16(),
+                message: "server rejected probe request".into(),
+            });
+        }
+
+        let headers = resp.headers();
+        let etag = headers
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let last_modified = headers
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let server_date = headers
+            .get(DATE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let suggested_filename = headers
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_disposition)
+            .or_else(|| filename_from_url(&effective_url));
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            let cr_raw = headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| CoreError::Internal("206 response missing Content-Range".into()))?;
+            let cr = parse_content_range(cr_raw)
+                .ok_or_else(|| CoreError::Internal("invalid Content-Range header".into()))?;
+            return match cr {
+                ContentRange::Range {
+                    start: 0, total, ..
+                } => Ok(ProbeInfo {
+                    effective_url,
+                    total_bytes: total,
+                    supports_range: total.is_some(),
+                    etag,
+                    last_modified,
+                    server_date,
+                    suggested_filename,
+                }),
+                _ => Err(CoreError::Internal(
+                    "unexpected Content-Range in probe response".into(),
+                )),
+            };
+        }
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(cr_raw) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok())
+                && let Some(ContentRange::Unsatisfied { total: 0 }) = parse_content_range(cr_raw)
+            {
+                return Ok(ProbeInfo {
+                    effective_url,
+                    total_bytes: Some(0),
+                    supports_range: false,
+                    etag,
+                    last_modified,
+                    server_date,
+                    suggested_filename,
+                });
+            }
+            return Err(CoreError::Internal("server returned 416 on probe".into()));
+        }
+
+        if status.is_success() {
+            let total_bytes = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            return Ok(ProbeInfo {
+                effective_url,
+                total_bytes,
+                supports_range: false,
+                etag,
+                last_modified,
+                server_date,
+                suggested_filename,
+            });
+        }
+
+        Err(CoreError::Internal(format!(
+            "unexpected HTTP status {} probing {}",
+            status.as_u16(),
+            redact_url_for_log(effective_url.as_str())
+        )))
+    }
+
+    /// Re-downloads `[ov_start, ov_start + ov_len)` from the server and verifies every byte
+    /// matches what is already stored in `part_path`.
+    async fn verify_remote_overlap(
+        &self,
+        url: &Url,
+        auth: &AuthBlob,
+        part_path: &Path,
+        ov_start: u64,
+        ov_len: u64,
+    ) -> Result<(), CoreError> {
+        let ov_end = ov_start + ov_len - 1;
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            RANGE,
+            HeaderValue::from_str(&format!("bytes={ov_start}-{ov_end}"))
+                .map_err(|e| CoreError::Internal(e.to_string()))?,
+        );
+        let (resp, _) = self.send_with_redirects(url, auth, &extra).await?;
+        if resp.status() != StatusCode::PARTIAL_CONTENT {
+            return Err(CoreError::RemoteChanged(format!(
+                "expected 206 during overlap verification, got {}",
+                resp.status().as_u16()
+            )));
+        }
+        let cr_raw = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                CoreError::RemoteChanged("overlap response missing Content-Range".into())
+            })?;
+        match parse_content_range(cr_raw) {
+            Some(ContentRange::Range { start, end, .. }) if start == ov_start && end == ov_end => {}
+            _ => {
+                return Err(CoreError::RemoteChanged(
+                    "overlap response Content-Range mismatch".into(),
+                ));
+            }
+        }
+        let remote_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CoreError::from_reqwest(&e))?;
+        if remote_bytes.len() as u64 != ov_len {
+            return Err(CoreError::RemoteChanged(
+                "overlap response length mismatch".into(),
+            ));
+        }
+
+        let mut local = vec![0u8; ov_len as usize];
+        let mut file = std::fs::File::open(part_path)?;
+        file.seek(SeekFrom::Start(ov_start))?;
+        file.read_exact(&mut local)?;
+
+        if remote_bytes.as_ref() != local.as_slice() {
+            return Err(CoreError::RemoteChanged(
+                "overlap bytes do not match local .part file".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sends a GET request with manual redirect following so sensitive headers
+    /// (`Authorization`, `Cookie`, `Proxy-Authorization`) are **stripped on cross-origin redirects**.
+    async fn send_with_redirects(
+        &self,
+        initial_url: &Url,
+        auth: &AuthBlob,
+        extra_headers: &HeaderMap,
+    ) -> Result<(Response, Url), CoreError> {
+        let mut current = initial_url.clone();
+        let initial_origin: Origin = initial_url.origin();
+        let mut stripped_auth = false;
+
+        for _ in 0..=MAX_REDIRECTS {
+            let mut req = self.inner.client.get(current.clone());
+            req = req.header(ACCEPT_ENCODING, "identity");
+
+            let ua = auth
+                .user_agent
+                .as_deref()
+                .unwrap_or(&self.inner.config.default_user_agent);
+            if let Ok(v) = HeaderValue::from_str(ua) {
+                req = req.header(USER_AGENT, v);
+            }
+            if let Some(ref referer) = auth.referer
+                && let Ok(v) = HeaderValue::from_str(referer)
+            {
+                req = req.header(REFERER, v);
+            }
+            if !stripped_auth
+                && let Some(ref cookie) = auth.cookies
+                && let Ok(v) = HeaderValue::from_str(cookie)
+            {
+                req = req.header(reqwest::header::COOKIE, v);
+            }
+            for (k, v) in &auth.headers {
+                if stripped_auth && is_sensitive_header(k) {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    req = req.header(hn, hv);
+                }
+            }
+            for (hn, hv) in extra_headers {
+                req = req.header(hn, hv);
+            }
+
+            let resp = req.send().await.map_err(|e| CoreError::from_reqwest(&e))?;
+            if resp.status().is_redirection()
+                && let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                let next = current
+                    .join(loc)
+                    .map_err(|_| CoreError::InvalidRequest("invalid redirect location".into()))?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(CoreError::InvalidRequest(
+                        "redirect target uses unsupported scheme".into(),
+                    ));
+                }
+                if next.origin() != initial_origin {
+                    stripped_auth = true;
+                }
+                current = next;
+                continue;
+            }
+            return Ok((resp, current));
+        }
+
+        Err(CoreError::Internal("too many redirects".into()))
+    }
+}
+
+struct CheckpointState {
+    last_flush: Instant,
+    dirty_bytes: u64,
+}
+
+struct WorkerContext {
+    engine: DownloadEngine,
+    id: u64,
+    base_url: Url,
+    auth: AuthBlob,
+    part_path: PathBuf,
+    supports_range: bool,
+    total_bytes: Option<u64>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    server_date: Option<String>,
+    shared_segs: Arc<Mutex<Vec<SegmentRecord>>>,
+    in_flight: Arc<Mutex<HashSet<u32>>>,
+    next_seg_index: Arc<StdMutex<u32>>,
+    per_dl_limiter: SpeedLimiter,
+    checkpoint_gate: Arc<Mutex<CheckpointState>>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    min_segment_size: u64,
+}
+
+async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
+    loop {
+        if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
+            return Ok(());
+        }
+
+        let Some(mut seg) = claim_segment(&ctx).await else {
+            return Ok(());
+        };
+        let seg_idx = seg.index;
+
+        let mut attempt = 0u32;
+        let mut is_retry = false;
+        let res = loop {
+            if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
+                break Ok(());
+            }
+            match download_segment(&ctx, &mut seg, is_retry).await {
+                Ok(()) => break Ok(()),
+                Err(err) => {
+                    if !is_retryable(&err) || attempt >= MAX_RETRIES {
+                        break Err(err);
+                    }
+                    attempt += 1;
+                    is_retry = true;
+                    let backoff = retry_backoff(attempt, None);
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        };
+
+        ctx.in_flight.lock().await.remove(&seg_idx);
+        res?;
+    }
+}
+
+async fn claim_segment(ctx: &WorkerContext) -> Option<SegmentRecord> {
+    let mut segs = ctx.shared_segs.lock().await;
+    let mut in_flight = ctx.in_flight.lock().await;
+    if let Some(seg) = segs
+        .iter()
+        .find(|s| !s.is_done() && !in_flight.contains(&s.index))
+        .cloned()
+    {
+        in_flight.insert(seg.index);
+        return Some(seg);
+    }
+    let next_idx = {
+        let mut g = ctx.next_seg_index.lock().ok()?;
+        let v = *g;
+        *g += 1;
+        v
+    };
+    let stolen = steal_work(&mut segs, next_idx, ctx.min_segment_size)?;
+    in_flight.insert(stolen.index);
+    segs.push(stolen.clone());
+    Some(stolen)
+}
+
+async fn download_segment(
+    ctx: &WorkerContext,
+    seg: &mut SegmentRecord,
+    is_in_session_retry: bool,
+) -> Result<(), CoreError> {
+    // Re-read current segment end in case another worker stole from it.
+    let current_end = {
+        let segs = ctx.shared_segs.lock().await;
+        segs.iter()
+            .find(|s| s.index == seg.index)
+            .and_then(|s| s.end)
+    };
+    seg.end = current_end;
+    if seg.is_done() {
+        return Ok(());
+    }
+
+    let has_validators = ctx.etag.is_some() || ctx.last_modified.is_some();
+    let mut overlap_to_verify: u64 = 0;
+    let req_start = if is_in_session_retry && !has_validators && ctx.supports_range {
+        if let Some((ov_start, ov_len)) =
+            overlap_range(seg.start, seg.downloaded, IN_SESSION_OVERLAP_BYTES)
+        {
+            overlap_to_verify = ov_len;
+            ov_start
+        } else {
+            seg.current_offset()
+        }
+    } else {
+        seg.current_offset()
+    };
+
+    let mut extra = HeaderMap::new();
+    let requesting_range = ctx.supports_range && (req_start > 0 || seg.end.is_some());
+    if requesting_range {
+        let range_val = match seg.end {
+            Some(e) => format!("bytes={req_start}-{e}"),
+            None => format!("bytes={req_start}-"),
+        };
+        extra.insert(
+            RANGE,
+            HeaderValue::from_str(&range_val).map_err(|e| CoreError::Internal(e.to_string()))?,
+        );
+        // Strict RFC 9110 §13.1.5 If-Range.
+        if let Some(if_range) = select_if_range(
+            ctx.etag.as_deref(),
+            ctx.last_modified.as_deref(),
+            ctx.server_date.as_deref(),
+        ) && let Ok(hv) = HeaderValue::from_str(&if_range)
+        {
+            extra.insert(IF_RANGE, hv);
+        }
+    }
+
+    let (resp, _) = ctx
+        .engine
+        .send_with_redirects(&ctx.base_url, &ctx.auth, &extra)
+        .await?;
+    let status = resp.status();
+
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let wait = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after(s, Duration::from_secs(60)));
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+        return Err(CoreError::NetworkTimeout("HTTP 429 rate limited".into()));
+    }
+    if matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+    ) {
+        return Err(CoreError::ExpiredLink {
+            status: status.as_u16(),
+            message: "link expired during download".into(),
+        });
+    }
+    if !status.is_success() {
+        return Err(CoreError::Internal(format!(
+            "unexpected HTTP status {}",
+            status.as_u16()
+        )));
+    }
+
+    // Validate validator consistency on EVERY segment response (not just probe!).
+    if let (Some(expected_etag), Some(resp_etag)) = (
+        ctx.etag.as_deref(),
+        resp.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+    ) && expected_etag.trim() != resp_etag.trim()
+    {
+        return Err(CoreError::RemoteChanged(
+            "ETag changed during segment download".into(),
+        ));
+    }
+    if ctx.etag.is_none()
+        && let (Some(expected_lm), Some(resp_lm)) = (
+            ctx.last_modified.as_deref(),
+            resp.headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok()),
+        )
+        && expected_lm.trim() != resp_lm.trim()
+    {
+        return Err(CoreError::RemoteChanged(
+            "Last-Modified changed during segment download".into(),
+        ));
+    }
+
+    // Validate Content-Range on every 206 response.
+    if requesting_range {
+        if status == StatusCode::PARTIAL_CONTENT {
+            let cr_raw = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoreError::RemoteChanged("206 response missing Content-Range".into())
+                })?;
+            match parse_content_range(cr_raw) {
+                Some(ContentRange::Range { start, total, .. }) => {
+                    if start != req_start {
+                        return Err(CoreError::RemoteChanged(format!(
+                            "Content-Range start mismatch (expected {req_start}, got {start})"
+                        )));
+                    }
+                    if let (Some(exp), Some(got)) = (ctx.total_bytes, total)
+                        && exp != got
+                    {
+                        return Err(CoreError::RemoteChanged(format!(
+                            "Content-Range total mismatch (expected {exp}, got {got})"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(CoreError::RemoteChanged(
+                        "invalid Content-Range in segment response".into(),
+                    ));
+                }
+            }
+        } else if status == StatusCode::OK && req_start > 0 {
+            return Err(CoreError::RemoteChanged(
+                "server ignored Range header on resumed segment".into(),
+            ));
+        }
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ctx.part_path)?;
+    file.seek(SeekFrom::Start(req_start))?;
+
+    let mut expected_overlap = if overlap_to_verify > 0 {
+        let mut buf = vec![0u8; overlap_to_verify as usize];
+        file.read_exact(&mut buf)?;
+        // Seek back to where new bytes begin after the verified overlap.
+        file.seek(SeekFrom::Start(req_start + overlap_to_verify))?;
+        buf
+    } else {
+        Vec::new()
+    };
+    let mut overlap_pos = 0usize;
+
+    let mut stream = resp.bytes_stream();
+    let mut progress_clock = Instant::now();
+    let mut bytes_since_progress = 0u64;
+
+    while let Some(chunk_res) = stream.next().await {
+        if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
+            file.flush()?;
+            file.sync_data()?;
+            flush_checkpoint(ctx, true).await?;
+            return Ok(());
+        }
+
+        let chunk = chunk_res.map_err(|e| CoreError::from_reqwest(&e))?;
+        if chunk.is_empty() {
+            continue;
+        }
+
+        let mut slice: &[u8] = &chunk;
+        if overlap_pos < expected_overlap.len() {
+            let need = (expected_overlap.len() - overlap_pos).min(slice.len());
+            if slice[..need] != expected_overlap[overlap_pos..overlap_pos + need] {
+                return Err(CoreError::RemoteChanged(
+                    "in-session retry overlap bytes mismatched local .part file".into(),
+                ));
+            }
+            overlap_pos += need;
+            slice = &slice[need..];
+            if overlap_pos == expected_overlap.len() {
+                expected_overlap.clear();
+            }
+            if slice.is_empty() {
+                continue;
+            }
+        }
+
+        // Enforce dynamic segment end (in case work-stealing shrunk this segment's end!).
+        let max_write = {
+            let segs = ctx.shared_segs.lock().await;
+            if let Some(live) = segs.iter().find(|s| s.index == seg.index) {
+                seg.end = live.end;
+                live.end
+                    .map(|e| (e + 1).saturating_sub(seg.current_offset()))
+            } else {
+                Some(0)
+            }
+        };
+
+        let to_write = match max_write {
+            Some(0) => {
+                seg.completed = true;
+                break;
+            }
+            Some(rem) => slice.len().min(rem as usize),
+            None => slice.len(),
+        };
+
+        ctx.engine.inner.global_limiter.acquire(to_write).await;
+        ctx.per_dl_limiter.acquire(to_write).await;
+
+        file.write_all(&slice[..to_write])?;
+        seg.downloaded += to_write as u64;
+        bytes_since_progress += to_write as u64;
+
+        let seg_done = {
+            let mut segs = ctx.shared_segs.lock().await;
+            if let Some(live) = segs.iter_mut().find(|s| s.index == seg.index) {
+                live.downloaded = seg.downloaded;
+                let done = live.is_done();
+                if done {
+                    live.completed = true;
+                }
+                done
+            } else {
+                true
+            }
+        };
+
+        let should_checkpoint = {
+            let mut gate = ctx.checkpoint_gate.lock().await;
+            gate.dirty_bytes += to_write as u64;
+            gate.dirty_bytes >= CHECKPOINT_BYTES || gate.last_flush.elapsed() >= CHECKPOINT_INTERVAL
+        };
+        if should_checkpoint {
+            // Durability invariant: flush() + sync_data() BEFORE SQLite checkpoint!
+            file.flush()?;
+            file.sync_data()?;
+            flush_checkpoint(ctx, false).await?;
+        }
+
+        if progress_clock.elapsed() >= PROGRESS_INTERVAL {
+            let secs = progress_clock.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = (bytes_since_progress as f64 / secs) as u64;
+            let total_dl = {
+                let segs = ctx.shared_segs.lock().await;
+                total_downloaded(&segs)
+            };
+            let _ = ctx.engine.inner.events.send(EngineEvent::Progress {
+                id: ctx.id,
+                state: DownloadState::Downloading,
+                downloaded_bytes: total_dl,
+                total_bytes: ctx.total_bytes,
+                speed_bps,
+            });
+            progress_clock = Instant::now();
+            bytes_since_progress = 0;
+        }
+
+        if seg_done {
+            seg.completed = true;
+            break;
+        }
+    }
+
+    // Check unknown-length stream finished cleanly.
+    if seg.end.is_none() {
+        seg.completed = true;
+        let mut segs = ctx.shared_segs.lock().await;
+        if let Some(live) = segs.iter_mut().find(|s| s.index == seg.index) {
+            live.completed = true;
+        }
+    }
+
+    file.flush()?;
+    file.sync_data()?;
+    flush_checkpoint(ctx, true).await?;
+    Ok(())
+}
+
+async fn flush_checkpoint(ctx: &WorkerContext, force: bool) -> Result<(), CoreError> {
+    {
+        let mut gate = ctx.checkpoint_gate.lock().await;
+        if !force
+            && gate.dirty_bytes < CHECKPOINT_BYTES
+            && gate.last_flush.elapsed() < CHECKPOINT_INTERVAL
+        {
+            return Ok(());
+        }
+        gate.dirty_bytes = 0;
+        gate.last_flush = Instant::now();
+    }
+    let snapshot = ctx.shared_segs.lock().await.clone();
+    let dl = total_downloaded(&snapshot);
+    ctx.engine
+        .inner
+        .db
+        .checkpoint_segments(ctx.id, dl, snapshot)
+        .await
+}
+
+fn is_retryable(err: &CoreError) -> bool {
+    matches!(err, CoreError::NetworkTimeout(_) | CoreError::Internal(_))
+}
+
+fn retry_backoff(attempt: u32, _hint: Option<Duration>) -> Duration {
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(6));
+    let mut rnd = [0u8; 2];
+    let _ = getrandom::fill(&mut rnd);
+    let jitter_ms = u64::from(u16::from_le_bytes(rnd)) % 250;
+    Duration::from_millis((base_ms + jitter_ms).min(15_000))
+}
+
+fn make_part_path(final_path: &Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+fn build_http_client(config: &EngineConfig) -> Result<Client, CoreError> {
+    let mut builder = Client::builder()
+        // Explicit .http1_only() prevents Cargo feature unification from turning HTTP/2 back on!
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(config.connect_timeout)
+        .read_timeout(config.read_timeout);
+
+    if let Some(ref proxy_url) = config.proxy_url {
+        let proxy = Proxy::all(proxy_url).map_err(|e| CoreError::InvalidRequest(e.to_string()))?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
+}

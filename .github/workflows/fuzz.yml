@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ipc_envelope, browser_view]
+        target: [ipc_envelope, browser_view, content_range, content_disposition, sanitize_filename, redactor]
 
     steps:
       - name: Checkout repository

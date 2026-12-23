@@ -1,6 +1,41 @@
 //! Core download engine, SQLite persistence, and protocol traits for Afflux.
 
+pub mod auth;
+pub mod checksum;
+pub mod db;
+pub mod engine;
+pub mod error;
+pub mod http_parse;
+pub mod limiter;
+pub mod redact;
+pub mod segments;
+
 pub const ENGINE_NAME: &str = "afflux-core";
+
+pub use auth::{
+    AuthBlob, AuthStore, KeyError, KeyProvider, MemoryKeyProvider, OsKeyringProvider,
+    UnavailableKeyProvider,
+};
+pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
+pub use db::{CURRENT_SCHEMA_VERSION, Database, DbDurability, DownloadRecord, DownloadState};
+pub use engine::{
+    AddDownloadOptions, DownloadEngine, EngineConfig, EngineEvent, RefreshLinkRequest,
+};
+pub use error::{CoreError, ErrorCode};
+pub use http_parse::{
+    ConflictMode, ContentRange, ParsedEtag, category_for_filename, parse_content_disposition,
+    parse_content_range, parse_etag, parse_retry_after, resolve_safe_output_path,
+    sanitize_filename, select_if_range,
+};
+pub use limiter::SpeedLimiter;
+pub use redact::{
+    is_sensitive_header, redact_header_value, redact_url_for_log, redact_urls_in_text,
+    sanitize_url_for_storage,
+};
+pub use segments::{
+    DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
+    all_segments_complete, overlap_range, plan_initial_segments, steal_work, total_downloaded,
+};
 
 #[cfg(test)]
 mod tests {
