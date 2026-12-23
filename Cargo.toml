@@ -68,6 +68,10 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 tray-icon = { version = "0.29.0", default-features = false }
 zeroize = "1.9.2"
 
+# Desktop UI dependencies (software renderer only for low RAM & fast cold start)
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint-build = "1.19.1"
+
 # Test dependencies
 proptest = "1.12.0"
 tempfile = "3.27.0"

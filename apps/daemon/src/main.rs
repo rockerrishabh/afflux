@@ -4,10 +4,10 @@ use afflux_core::{
     RefreshLinkRequest, redact_urls_in_text,
 };
 use afflux_ipc::{
-    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadEvent, DownloadInfo, DownloadState,
-    Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream, PROTOCOL_VERSION,
-    ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh, read_json,
-    sanitize_browser_add_request, write_json,
+    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus, DownloadEvent,
+    DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream,
+    PROTOCOL_VERSION, ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh,
+    read_json, sanitize_browser_add_request, write_json,
 };
 use clap::Parser;
 use directories::{ProjectDirs, UserDirs};
@@ -149,6 +149,67 @@ fn default_download_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("afflux-downloads"))
 }
 
+#[derive(Clone)]
+struct SettingsState {
+    path: PathBuf,
+    settings: Arc<Mutex<DaemonSettings>>,
+    initial_proxy: Option<String>,
+    initial_max_concurrent: u32,
+}
+
+impl SettingsState {
+    fn load(data_dir: &Path, fallback: DaemonSettings) -> Self {
+        let path = data_dir.join("settings.json");
+        let loaded = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DaemonSettings>(&raw).ok())
+            .unwrap_or(fallback);
+        Self {
+            path,
+            initial_proxy: loaded.proxy_url.clone(),
+            initial_max_concurrent: loaded.max_concurrent,
+            settings: Arc::new(Mutex::new(loaded)),
+        }
+    }
+
+    fn snapshot(&self) -> DaemonSettings {
+        self.settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn save(&self, next: DaemonSettings) -> std::io::Result<DaemonSettings> {
+        let normalized = DaemonSettings {
+            default_download_dir: next.default_download_dir.trim().to_string(),
+            global_speed_limit_bps: next.global_speed_limit_bps,
+            proxy_url: next
+                .proxy_url
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty()),
+            max_concurrent: next.max_concurrent.clamp(1, 16),
+            default_connections: next.default_connections.clamp(1, 16),
+        };
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&normalized)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &self.path)?;
+        if let Ok(mut g) = self.settings.lock() {
+            *g = normalized.clone();
+        }
+        Ok(normalized)
+    }
+
+    fn restart_required(&self) -> bool {
+        let cur = self.snapshot();
+        cur.proxy_url != self.initial_proxy || cur.max_concurrent != self.initial_max_concurrent
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args = Args::parse();
@@ -163,10 +224,30 @@ async fn main() {
             .try_init();
     }
 
-    let mut config = EngineConfig::new(data_dir, download_dir);
-    config.max_concurrent = args.max_concurrent.max(1);
-    config.global_speed_limit_bps = args.speed_limit;
-    config.proxy_url = args.proxy;
+    let settings_state = SettingsState::load(
+        &data_dir,
+        DaemonSettings {
+            default_download_dir: download_dir.to_string_lossy().into_owned(),
+            global_speed_limit_bps: args.speed_limit,
+            proxy_url: args.proxy.clone(),
+            max_concurrent: args.max_concurrent.clamp(1, 16) as u32,
+            default_connections: 4,
+        },
+    );
+    let active_settings = settings_state.snapshot();
+
+    let mut config = EngineConfig::new(
+        data_dir,
+        PathBuf::from(&active_settings.default_download_dir),
+    );
+    config.max_concurrent = active_settings.max_concurrent.clamp(1, 16) as usize;
+    config.default_connections = active_settings.default_connections.clamp(1, 16);
+    config.global_speed_limit_bps = if args.speed_limit > 0 {
+        args.speed_limit
+    } else {
+        active_settings.global_speed_limit_bps
+    };
+    config.proxy_url = args.proxy.or(active_settings.proxy_url);
     config.durability = if args.full_sync {
         DbDurability::Full
     } else {
@@ -234,7 +315,8 @@ async fn main() {
                     Ok(stream) => {
                         let eng = engine.clone();
                         let stx = shutdown_tx.clone();
-                        tokio::spawn(handle_client(stream, eng, stx));
+                        let sst = settings_state.clone();
+                        tokio::spawn(handle_client(stream, eng, sst, stx));
                     }
                     Err(err) => {
                         tracing::warn!("IPC accept error: {err}");
@@ -275,6 +357,7 @@ async fn wait_for_shutdown_signal() {
 async fn handle_client(
     stream: IpcStream,
     engine: DownloadEngine,
+    settings: SettingsState,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -326,6 +409,7 @@ async fn handle_client(
                                 &mut client_kind,
                                 &mut event_rx,
                                 &engine,
+                                &settings,
                                 &shutdown_tx,
                             ).await else {
                                 continue;
@@ -346,6 +430,7 @@ async fn handle_client(
                         &mut client_kind,
                         &mut event_rx,
                         &engine,
+                        &settings,
                         &shutdown_tx,
                     )
                     .await
@@ -369,6 +454,7 @@ async fn process_envelope(
     client_kind: &mut Option<ClientKind>,
     event_rx: &mut Option<broadcast::Receiver<EngineEvent>>,
     engine: &DownloadEngine,
+    settings: &SettingsState,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
     let Envelope::Request { v, id, command } = env else {
@@ -430,11 +516,15 @@ async fn process_envelope(
             } else {
                 raw_req
             };
+            let cur_settings = settings.snapshot();
             let opts = AddDownloadOptions {
                 url: req.url,
-                output_dir: req.output_dir.map(PathBuf::from),
+                output_dir: req
+                    .output_dir
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from(cur_settings.default_download_dir))),
                 filename: req.filename,
-                connections: req.connections,
+                connections: req.connections.or(Some(cur_settings.default_connections)),
                 conflict_mode: map_conflict_mode(req.overwrite_mode),
                 priority: 0,
                 expected_checksum: None,
@@ -520,6 +610,32 @@ async fn process_envelope(
                 Err(err) => Some(map_core_err(id, err)),
             }
         }
+        Command::GetDaemonStatus => Some(Envelope::response_ok(
+            id,
+            ResponsePayload::DaemonStatus(DaemonStatus {
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+                session_only_auth: engine.is_session_only_auth(),
+                key_corrupt: engine.is_key_corrupt(),
+                session_only_notice: engine.session_only_notice().map(str::to_string),
+                proxy_restart_required: settings.restart_required(),
+            }),
+        )),
+        Command::GetSettings => Some(Envelope::response_ok(
+            id,
+            ResponsePayload::Settings(settings.snapshot()),
+        )),
+        Command::UpdateSettings(next) => match settings.save(next) {
+            Ok(saved) => {
+                engine.set_global_speed_limit(saved.global_speed_limit_bps);
+                Some(Envelope::response_ok(id, ResponsePayload::Settings(saved)))
+            }
+            Err(err) => Some(Envelope::response_err(
+                id,
+                ErrorCode::Internal,
+                format!("failed saving settings: {err}"),
+            )),
+        },
         Command::SubscribeEvents => {
             *event_rx = Some(engine.subscribe());
             Some(Envelope::response_ok(id, ResponsePayload::Ok))

@@ -221,6 +221,10 @@ impl DownloadEngine {
         self.inner.auth.is_session_only()
     }
 
+    pub fn is_key_corrupt(&self) -> bool {
+        self.inner.auth.is_key_corrupt()
+    }
+
     pub fn session_only_notice(&self) -> Option<&str> {
         self.inner.auth.session_only_notice()
     }

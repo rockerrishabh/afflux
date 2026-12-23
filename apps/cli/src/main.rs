@@ -435,6 +435,18 @@ async fn main() {
                 println!("next_cursor={next}");
             }
         }
+        ResponsePayload::DaemonStatus(st) => {
+            println!(
+                "affluxd {} (ipc=v{}, session_only_auth={}, key_corrupt={})",
+                st.daemon_version, st.protocol_version, st.session_only_auth, st.key_corrupt
+            );
+            if let Some(notice) = st.session_only_notice {
+                println!("notice: {notice}");
+            }
+        }
+        ResponsePayload::Settings(cfg) => {
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        }
         ResponsePayload::Error(err) => {
             eprintln!("error ({:?}): {}", err.code, err.message);
             std::process::exit(1);

@@ -30,6 +30,19 @@ allow = [
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
 
+# BSL-1.0 is OSI-approved and FSF-listed GPL-compatible. Scoped to the two
+# crates that bring it in via Slint's winit backend clipboard support
+# (arboard -> clipboard-win -> error-code); not a blanket allowance.
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+name = "clipboard-win"
+version = "*"
+
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+name = "error-code"
+version = "*"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
