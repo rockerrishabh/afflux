@@ -521,6 +521,7 @@ impl DownloadEngine {
         let clean_url = sanitize_url_for_storage(req.url.trim());
         let host = probe.effective_url.host_str().unwrap_or("").to_string();
 
+        let has_auth_data = new_blob.has_sensitive_data();
         self.inner
             .db
             .update_refreshed_link(RefreshValidatorsUpdate {
@@ -528,6 +529,7 @@ impl DownloadEngine {
                 sanitized_url: clean_url,
                 host,
                 auth_blob: encrypted,
+                has_auth_data,
                 etag: probe.etag,
                 last_modified: probe.last_modified,
                 server_date: probe.server_date,

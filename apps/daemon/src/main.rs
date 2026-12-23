@@ -111,10 +111,13 @@ impl Write for RedactingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
         let safe = redact_urls_in_text(&text);
-        if let Ok(mut file) = self.log.inner.lock() {
-            self.log.rotate_if_needed(&mut file);
-            let _ = file.write_all(safe.as_bytes());
-        }
+        let mut file = self
+            .log
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        self.log.rotate_if_needed(&mut file);
+        file.write_all(safe.as_bytes())?;
         Ok(buf.len())
     }
 
@@ -243,6 +246,7 @@ async fn main() {
     }
 
     tracing::info!("affluxd shutting down gracefully");
+    drop(listener);
     engine.shutdown().await;
 }
 
@@ -269,10 +273,24 @@ async fn wait_for_shutdown_signal() {
 }
 
 async fn handle_client(
-    mut stream: IpcStream,
+    stream: IpcStream,
     engine: DownloadEngine,
     shutdown_tx: watch::Sender<bool>,
 ) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Envelope>(32);
+
+    // Dedicated reader task ensures `read_json` is NEVER dropped mid-frame inside `tokio::select!`.
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(env)) =
+            read_json::<_, Envelope>(&mut reader, DEFAULT_MAX_FRAME_SIZE).await
+        {
+            if cmd_tx.send(env).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut client_kind: Option<ClientKind> = None;
     let mut event_rx: Option<broadcast::Receiver<EngineEvent>> = None;
 
@@ -284,18 +302,21 @@ async fn handle_client(
                         Ok(ev) => {
                             if let Some(ipc_ev) = map_event(&ev, &engine).await {
                                 let env = Envelope::event(ipc_ev);
-                                if write_json(&mut stream, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                if write_json(&mut writer, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
                                     break;
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "IPC event subscriber lagged; client should refresh list");
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                msg_res = read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE) => {
-                    match msg_res {
-                        Ok(Some(env)) => {
+                maybe_env = cmd_rx.recv() => {
+                    match maybe_env {
+                        Some(env) => {
                             let Some(reply) = process_envelope(
                                 env,
                                 &mut client_kind,
@@ -305,17 +326,17 @@ async fn handle_client(
                             ).await else {
                                 continue;
                             };
-                            if write_json(&mut stream, &reply, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                            if write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        None => break,
                     }
                 }
             }
         } else {
-            match read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE).await {
-                Ok(Some(env)) => {
+            match cmd_rx.recv().await {
+                Some(env) => {
                     if let Some(reply) = process_envelope(
                         env,
                         &mut client_kind,
@@ -324,17 +345,19 @@ async fn handle_client(
                         &shutdown_tx,
                     )
                     .await
-                        && write_json(&mut stream, &reply, DEFAULT_MAX_FRAME_SIZE)
+                        && write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE)
                             .await
                             .is_err()
                     {
                         break;
                     }
                 }
-                Ok(None) | Err(_) => break,
+                None => break,
             }
         }
     }
+
+    reader_task.abort();
 }
 
 async fn process_envelope(

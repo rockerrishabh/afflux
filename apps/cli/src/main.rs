@@ -255,11 +255,39 @@ fn write_nmh_manifest_targets(browser: &str, json: &str) -> Result<(), String> {
         let path = dir.join(format!("{NMH_HOST_NAME}.json"));
         std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
         println!("Wrote NMH manifest: {}", path.display());
+        #[cfg(windows)]
+        register_windows_registry_keys(browser, &path)?;
     }
-    #[cfg(windows)]
-    println!(
-        "Note: register the manifest path under HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{NMH_HOST_NAME} (or Edge/Mozilla equivalent)."
-    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_windows_registry_keys(
+    browser: &str,
+    manifest_path: &std::path::Path,
+) -> Result<(), String> {
+    let abs = std::fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    let abs_str = abs.to_string_lossy();
+    let keys: &[&str] = match browser {
+        "firefox" => &[r"HKCU\Software\Mozilla\NativeMessagingHosts"],
+        _ => &[
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
+            r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts",
+        ],
+    };
+    for root in keys {
+        let full_key = format!(r"{root}\{NMH_HOST_NAME}");
+        let status = std::process::Command::new("reg")
+            .args([
+                "add", &full_key, "/ve", "/t", "REG_SZ", "/d", &abs_str, "/f",
+            ])
+            .status()
+            .map_err(|e| format!("failed to run reg.exe for {full_key}: {e}"))?;
+        if !status.success() {
+            return Err(format!("reg add failed for {full_key} (status {status})"));
+        }
+        println!("Registered HKCU key: {full_key}");
+    }
     Ok(())
 }
 
@@ -361,6 +389,9 @@ async fn main() {
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
+        if matches!(payload, ResponsePayload::Error(_)) {
+            std::process::exit(1);
+        }
         return;
     }
 

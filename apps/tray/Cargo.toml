@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 afflux-ipc.workspace = true
 clap.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon.workspace = true

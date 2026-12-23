@@ -65,6 +65,9 @@ async fn daemon_launched_by_nmh_survives_port_close() {
         .arg(format!("--daemon-arg=--data-dir={}", data_dir.display()))
         .arg(format!("--daemon-arg=--download-dir={}", dl_dir.display()))
         .arg("--daemon-arg=--session-only-auth")
+        // Verify Chrome/Edge browser-passed positional origin and --parent-window flags are accepted.
+        .arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+        .arg("--parent-window=12345")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

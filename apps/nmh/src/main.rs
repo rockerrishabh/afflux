@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{stdin, stdout};
+use tokio::io::{WriteHalf, stdin, stdout};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +33,11 @@ struct Args {
     /// Optional extra args forwarded when auto-starting affluxd (used by tests).
     #[arg(long = "daemon-arg", allow_hyphen_values = true)]
     daemon_args: Vec<String>,
+
+    /// Trailing args passed automatically by browsers (e.g. `chrome-extension://<id>/`,
+    /// `--parent-window=<hwnd>`, or Firefox manifest path + extension ID).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    _browser_args: Vec<String>,
 }
 
 /// Wire envelope emitted back to the browser extension (strictly browser-safe DTOs!).
@@ -56,6 +62,43 @@ impl BrowserEnvelope {
             id,
             payload: BrowserResponsePayload::Error(BrowserErrorPayload::from(code)),
         }
+    }
+}
+
+enum FrameOutcome {
+    Ok,
+    DaemonDisconnected,
+    BrowserClosed,
+}
+
+struct DaemonConn {
+    writer: WriteHalf<IpcStream>,
+    rx: mpsc::Receiver<Envelope>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DaemonConn {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+fn split_daemon_conn(stream: IpcStream) -> DaemonConn {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel::<Envelope>(64);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(env)) =
+            read_json::<_, Envelope>(&mut reader, DEFAULT_MAX_FRAME_SIZE).await
+        {
+            if tx.send(env).await.is_err() {
+                break;
+            }
+        }
+    });
+    DaemonConn {
+        writer,
+        rx,
+        reader_task,
     }
 }
 
@@ -130,7 +173,7 @@ fn spawn_daemon_detached(
         }
     }
 
-    cmd.spawn().map(|_| ()).map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         if cfg!(windows) && err.raw_os_error() == Some(5) {
             std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -142,7 +185,20 @@ fn spawn_daemon_detached(
                 format!("failed to start affluxd detached: {err}"),
             )
         }
-    })
+    })?;
+
+    // Reap exited daemon on Unix so it never becomes a zombie while afflux-nmh stays open.
+    #[cfg(unix)]
+    let _ = std::thread::Builder::new()
+        .name("afflux-nmh-reap".into())
+        .spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+    #[cfg(not(unix))]
+    drop(child);
+
+    Ok(())
 }
 
 async fn connect_or_autostart_daemon(
@@ -160,8 +216,7 @@ async fn connect_or_autostart_daemon(
     loop {
         match IpcStream::connect(endpoint).await {
             Ok(stream) => return Ok(stream),
-            Err(err) if tokio::time::Instant::now() < deadline => {
-                let _ = err;
+            Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => {
@@ -181,31 +236,48 @@ async fn main() {
     let daemon_bin = args.daemon_bin.unwrap_or_else(default_daemon_bin);
 
     let mut browser_in = stdin();
+    let (browser_tx, mut browser_rx) = mpsc::channel::<Envelope>(32);
+    // Dedicated stdin reader task ensures `read_json` is NEVER dropped mid-frame inside `select!`.
+    let stdin_task = tokio::spawn(async move {
+        while let Ok(Some(env)) =
+            read_json::<_, Envelope>(&mut browser_in, DEFAULT_MAX_FRAME_SIZE).await
+        {
+            if browser_tx.send(env).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut browser_out = stdout();
-    let mut daemon: Option<IpcStream> = None;
+    let mut daemon: Option<DaemonConn> = None;
     let mut handshake_sent = false;
 
     loop {
-        if let Some(ref mut d_stream) = daemon {
+        if let Some(ref mut d_conn) = daemon {
             tokio::select! {
-                incoming = read_json::<_, Envelope>(&mut browser_in, DEFAULT_MAX_FRAME_SIZE) => {
+                incoming = browser_rx.recv() => {
                     match incoming {
-                        Ok(Some(env)) => {
-                            if !handle_browser_frame(
+                        Some(env) => {
+                            match handle_browser_frame(
                                 env,
-                                d_stream,
+                                &mut d_conn.writer,
                                 &mut browser_out,
                                 &mut handshake_sent,
                             ).await {
-                                break;
+                                FrameOutcome::Ok => {}
+                                FrameOutcome::DaemonDisconnected => {
+                                    daemon = None;
+                                    handshake_sent = false;
+                                }
+                                FrameOutcome::BrowserClosed => break,
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        None => break,
                     }
                 }
-                from_daemon = read_json::<_, Envelope>(d_stream, DEFAULT_MAX_FRAME_SIZE) => {
+                from_daemon = d_conn.rx.recv() => {
                     match from_daemon {
-                        Ok(Some(env)) => {
+                        Some(env) => {
                             let Some(projected) = project_to_browser(env) else {
                                 continue;
                             };
@@ -216,7 +288,7 @@ async fn main() {
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => {
+                        None => {
                             daemon = None;
                             handshake_sent = false;
                         }
@@ -224,10 +296,8 @@ async fn main() {
                 }
             }
         } else {
-            let env = match read_json::<_, Envelope>(&mut browser_in, DEFAULT_MAX_FRAME_SIZE).await
-            {
-                Ok(Some(env)) => env,
-                Ok(None) | Err(_) => break,
+            let Some(env) = browser_rx.recv().await else {
+                break;
             };
 
             let req_id = match env {
@@ -296,12 +366,12 @@ async fn main() {
                     .await;
                     continue;
                 }
-                if read_json::<_, Envelope>(&mut d_stream, DEFAULT_MAX_FRAME_SIZE)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
+                let hs_resp = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_json::<_, Envelope>(&mut d_stream, DEFAULT_MAX_FRAME_SIZE),
+                )
+                .await;
+                if !matches!(hs_resp, Ok(Ok(Some(_)))) {
                     let _ = write_json(
                         &mut browser_out,
                         &BrowserEnvelope::error(req_id, ErrorCode::Internal),
@@ -313,44 +383,71 @@ async fn main() {
                 handshake_sent = true;
             }
 
-            if !handle_browser_frame(env, &mut d_stream, &mut browser_out, &mut handshake_sent)
-                .await
+            let mut d_conn = split_daemon_conn(d_stream);
+            match handle_browser_frame(
+                env,
+                &mut d_conn.writer,
+                &mut browser_out,
+                &mut handshake_sent,
+            )
+            .await
             {
-                break;
+                FrameOutcome::Ok => daemon = Some(d_conn),
+                FrameOutcome::DaemonDisconnected => {
+                    handshake_sent = false;
+                    let _ = write_json(
+                        &mut browser_out,
+                        &BrowserEnvelope::error(req_id, ErrorCode::Internal),
+                        NMH_MAX_RESPONSE_SIZE,
+                    )
+                    .await;
+                }
+                FrameOutcome::BrowserClosed => break,
             }
-            daemon = Some(d_stream);
         }
     }
+
+    stdin_task.abort();
 }
 
 async fn handle_browser_frame(
     env: Envelope,
-    daemon: &mut IpcStream,
+    daemon: &mut WriteHalf<IpcStream>,
     browser_out: &mut tokio::io::Stdout,
     handshake_sent: &mut bool,
-) -> bool {
+) -> FrameOutcome {
     let Envelope::Request { v, id, command } = env else {
-        return true;
+        return FrameOutcome::Ok;
     };
 
     if v != PROTOCOL_VERSION {
-        return write_json(
+        return if write_json(
             browser_out,
             &BrowserEnvelope::error(id, ErrorCode::VersionMismatch),
             NMH_MAX_RESPONSE_SIZE,
         )
         .await
-        .is_ok();
+        .is_ok()
+        {
+            FrameOutcome::Ok
+        } else {
+            FrameOutcome::BrowserClosed
+        };
     }
 
     if !is_allowed_for_nmh(&command) {
-        return write_json(
+        return if write_json(
             browser_out,
             &BrowserEnvelope::error(id, ErrorCode::Forbidden),
             NMH_MAX_RESPONSE_SIZE,
         )
         .await
-        .is_ok();
+        .is_ok()
+        {
+            FrameOutcome::Ok
+        } else {
+            FrameOutcome::BrowserClosed
+        };
     }
 
     let safe_cmd = match command {
@@ -364,13 +461,18 @@ async fn handle_browser_frame(
     };
 
     if !*handshake_sent {
-        return write_json(
+        return if write_json(
             browser_out,
             &BrowserEnvelope::error(id, ErrorCode::HandshakeRequired),
             NMH_MAX_RESPONSE_SIZE,
         )
         .await
-        .is_ok();
+        .is_ok()
+        {
+            FrameOutcome::Ok
+        } else {
+            FrameOutcome::BrowserClosed
+        };
     }
 
     let forwarded = Envelope::Request {
@@ -378,9 +480,14 @@ async fn handle_browser_frame(
         id,
         command: safe_cmd,
     };
-    write_json(daemon, &forwarded, DEFAULT_MAX_FRAME_SIZE)
+    if write_json(daemon, &forwarded, DEFAULT_MAX_FRAME_SIZE)
         .await
         .is_ok()
+    {
+        FrameOutcome::Ok
+    } else {
+        FrameOutcome::DaemonDisconnected
+    }
 }
 
 fn project_to_browser(env: Envelope) -> Option<BrowserEnvelope> {
