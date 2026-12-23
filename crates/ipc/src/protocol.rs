@@ -1,0 +1,582 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use url::Url;
+
+/// Current wire protocol version. Bump on breaking envelope/command changes.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Default page size for paginated `ListDownloads`.
+pub const DEFAULT_LIST_LIMIT: u32 = 50;
+
+/// Hard maximum page size for paginated `ListDownloads` so responses stay well below frame caps.
+pub const MAX_LIST_LIMIT: u32 = 200;
+
+/// Envelope carried in every IPC frame.
+///
+/// INVARIANT: Never apply `#[serde(flatten)]` to `Response::payload` — inner types
+/// like `DownloadInfo` also contain an `id` field, which would emit duplicate JSON keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Envelope {
+    Request {
+        v: u32,
+        id: u64,
+        command: Command,
+    },
+    Response {
+        v: u32,
+        id: u64,
+        payload: ResponsePayload,
+    },
+    Event {
+        v: u32,
+        event: DownloadEvent,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Cli,
+    Desktop,
+    Tray,
+    Nmh,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeRequest {
+    pub protocol_version: u32,
+    pub client: ClientKind,
+    #[serde(default)]
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeResponse {
+    pub protocol_version: u32,
+    pub daemon_version: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverwriteMode {
+    AutoRename,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddDownloadRequest {
+    pub url: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub connections: Option<u8>,
+    #[serde(default)]
+    pub overwrite_mode: Option<OverwriteMode>,
+    #[serde(default)]
+    pub post_action: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cookies: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+/// Replaces the URL/credentials of an expired paused or failed download.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshDownloadUrlRequest {
+    pub id: u64,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cookies: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+/// Paginated query for `ListDownloads` so responses stay bounded under frame size limits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListDownloadsRequest {
+    /// Exclusive download ID cursor from the previous page's `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    /// Requested page size (clamped to `1..=MAX_LIST_LIMIT`; defaults to `DEFAULT_LIST_LIMIT`).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub filter: Option<DownloadState>,
+}
+
+impl ListDownloadsRequest {
+    pub fn effective_limit(&self) -> u32 {
+        self.limit
+            .unwrap_or(DEFAULT_LIST_LIMIT)
+            .clamp(1, MAX_LIST_LIMIT)
+    }
+}
+
+/// Commands accepted by `affluxd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    Handshake(HandshakeRequest),
+    Ping,
+    AddDownload(AddDownloadRequest),
+    RefreshDownloadUrl(RefreshDownloadUrlRequest),
+    PauseDownload { id: u64 },
+    ResumeDownload { id: u64 },
+    CancelDownload { id: u64 },
+    GetDownload { id: u64 },
+    ListDownloads(ListDownloadsRequest),
+    SubscribeEvents,
+    Shutdown,
+}
+
+/// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
+/// Privileged commands (`Shutdown`, `RefreshDownloadUrl`, future settings/post-download
+/// actions) are rejected at the NMH boundary.
+pub fn is_allowed_for_nmh(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Handshake(_)
+            | Command::Ping
+            | Command::AddDownload(_)
+            | Command::GetDownload { .. }
+            | Command::ListDownloads(_)
+            | Command::SubscribeEvents
+    )
+}
+
+/// Strips privileged fields from a browser-originated `AddDownloadRequest`.
+///
+/// The browser extension must never dictate the output directory, overwrite mode,
+/// or post-download action, and filename hints are reduced to a single safe basename.
+pub fn sanitize_browser_add_request(mut req: AddDownloadRequest) -> AddDownloadRequest {
+    req.output_dir = None;
+    req.overwrite_mode = None;
+    req.post_action = None;
+    req.filename = req.filename.as_deref().and_then(sanitize_filename_hint);
+    req
+}
+
+fn sanitize_filename_hint(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next()?.trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    Queued,
+    Probing,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+    Canceled,
+    RemoteChanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentInfo {
+    pub index: u32,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub downloaded: u64,
+    pub completed: bool,
+}
+
+/// Trusted internal/desktop/CLI download view.
+///
+/// Deliberately holds only `host` and `filename` (no cookies, headers, query string,
+/// or embedded credentials).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadInfo {
+    pub id: u64,
+    pub host: String,
+    pub filename: String,
+    pub state: DownloadState,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    pub supports_range: bool,
+    pub connections: u8,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<ErrorCode>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub segments: Vec<SegmentInfo>,
+}
+
+/// Browser-safe DTO returned by `afflux-nmh` for `GetDownload`, `ListDownloads`, and events.
+///
+/// Exposes **only `host` and `filename`** (never full URL, query string, URL path,
+/// cookies, headers, validators, or filesystem paths) because signed tokens can live in
+/// URL paths as well as query strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserDownloadView {
+    pub id: u64,
+    pub host: String,
+    pub filename: String,
+    pub state: DownloadState,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    #[serde(default)]
+    pub error_code: Option<ErrorCode>,
+}
+
+impl From<&DownloadInfo> for BrowserDownloadView {
+    fn from(info: &DownloadInfo) -> Self {
+        Self {
+            id: info.id,
+            host: extract_host_only(&info.host),
+            filename: sanitize_filename_hint(&info.filename).unwrap_or_else(|| "download".into()),
+            state: info.state,
+            total_bytes: info.total_bytes,
+            downloaded_bytes: info.downloaded_bytes,
+            speed_bps: info.speed_bps,
+            error_code: info.error_code,
+        }
+    }
+}
+
+/// Extracts only the hostname from either a bare host string or a full URL,
+/// dropping scheme, userinfo, path, query string, and fragment.
+pub fn extract_host_only(input: &str) -> String {
+    if let Ok(parsed) = Url::parse(input)
+        && let Some(host) = parsed.host_str()
+    {
+        return host.to_string();
+    }
+    input
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DownloadEvent {
+    Added {
+        download: DownloadInfo,
+    },
+    Progress {
+        id: u64,
+        state: DownloadState,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    },
+    StateChanged {
+        id: u64,
+        state: DownloadState,
+        error_code: Option<ErrorCode>,
+        error: Option<String>,
+    },
+    Completed {
+        id: u64,
+        total_bytes: u64,
+    },
+}
+
+/// Browser-safe event pushed by `afflux-nmh` (omits filesystem paths and detailed error strings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrowserEvent {
+    Added {
+        download: BrowserDownloadView,
+    },
+    Progress {
+        id: u64,
+        state: DownloadState,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    },
+    StateChanged {
+        id: u64,
+        state: DownloadState,
+        error_code: Option<ErrorCode>,
+    },
+    Completed {
+        id: u64,
+        total_bytes: u64,
+    },
+}
+
+impl From<&DownloadEvent> for BrowserEvent {
+    fn from(event: &DownloadEvent) -> Self {
+        match event {
+            DownloadEvent::Added { download } => Self::Added {
+                download: BrowserDownloadView::from(download),
+            },
+            DownloadEvent::Progress {
+                id,
+                state,
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+            } => Self::Progress {
+                id: *id,
+                state: *state,
+                downloaded_bytes: *downloaded_bytes,
+                total_bytes: *total_bytes,
+                speed_bps: *speed_bps,
+            },
+            DownloadEvent::StateChanged {
+                id,
+                state,
+                error_code,
+                ..
+            } => Self::StateChanged {
+                id: *id,
+                state: *state,
+                error_code: *error_code,
+            },
+            DownloadEvent::Completed { id, total_bytes } => Self::Completed {
+                id: *id,
+                total_bytes: *total_bytes,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ResponsePayload {
+    Handshake(HandshakeResponse),
+    Pong,
+    Download(DownloadInfo),
+    DownloadList {
+        downloads: Vec<DownloadInfo>,
+        next_cursor: Option<u64>,
+    },
+    Ok,
+    Error(ErrorPayload),
+}
+
+/// Browser-safe response payload emitted by `afflux-nmh`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BrowserResponsePayload {
+    Handshake(HandshakeResponse),
+    Pong,
+    Download(BrowserDownloadView),
+    DownloadList {
+        downloads: Vec<BrowserDownloadView>,
+        next_cursor: Option<u64>,
+    },
+    Ok,
+    Error(ErrorPayload),
+}
+
+impl From<&ResponsePayload> for BrowserResponsePayload {
+    fn from(payload: &ResponsePayload) -> Self {
+        match payload {
+            ResponsePayload::Handshake(hs) => Self::Handshake(hs.clone()),
+            ResponsePayload::Pong => Self::Pong,
+            ResponsePayload::Download(info) => Self::Download(BrowserDownloadView::from(info)),
+            ResponsePayload::DownloadList {
+                downloads,
+                next_cursor,
+            } => Self::DownloadList {
+                downloads: downloads.iter().map(BrowserDownloadView::from).collect(),
+                next_cursor: *next_cursor,
+            },
+            ResponsePayload::Ok => Self::Ok,
+            ResponsePayload::Error(err) => Self::Error(err.clone()),
+        }
+    }
+}
+
+/// Structured error codes shared across engine, daemon, CLI, desktop, and browsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    VersionMismatch,
+    HandshakeRequired,
+    NotFound,
+    InvalidRequest,
+    Forbidden,
+    ExpiredLink,
+    DiskFull,
+    PermissionDenied,
+    TlsError,
+    RemoteChanged,
+    NetworkTimeout,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorPayload {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl Envelope {
+    pub fn response_ok(id: u64, payload: ResponsePayload) -> Self {
+        Self::Response {
+            v: PROTOCOL_VERSION,
+            id,
+            payload,
+        }
+    }
+
+    pub fn response_err(id: u64, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Response {
+            v: PROTOCOL_VERSION,
+            id,
+            payload: ResponsePayload::Error(ErrorPayload {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+
+    pub fn event(event: DownloadEvent) -> Self {
+        Self::Event {
+            v: PROTOCOL_VERSION,
+            event,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nmh_allowlist_blocks_privileged_commands() {
+        assert!(is_allowed_for_nmh(&Command::Ping));
+        assert!(is_allowed_for_nmh(&Command::GetDownload { id: 1 }));
+        assert!(is_allowed_for_nmh(&Command::ListDownloads(
+            ListDownloadsRequest::default()
+        )));
+        assert!(is_allowed_for_nmh(&Command::SubscribeEvents));
+
+        assert!(!is_allowed_for_nmh(&Command::Shutdown));
+        assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::CancelDownload { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::RefreshDownloadUrl(
+            RefreshDownloadUrlRequest {
+                id: 1,
+                url: "https://example.com/a".into(),
+                headers: BTreeMap::new(),
+                cookies: None,
+                referer: None,
+                user_agent: None,
+            }
+        )));
+    }
+
+    #[test]
+    fn sanitize_browser_add_strips_path_overwrite_and_post_action() {
+        let raw = AddDownloadRequest {
+            url: "https://cdn.example.com/secret-token/file.zip?sig=abc".into(),
+            output_dir: Some("C:\\Windows\\System32".into()),
+            filename: Some("../../evil/file:name?.zip".into()),
+            connections: Some(4),
+            overwrite_mode: Some(OverwriteMode::Overwrite),
+            post_action: Some("shutdown".into()),
+            headers: BTreeMap::new(),
+            cookies: Some("sid=secret".into()),
+            referer: None,
+            user_agent: None,
+        };
+        let clean = sanitize_browser_add_request(raw);
+        assert_eq!(clean.output_dir, None);
+        assert_eq!(clean.overwrite_mode, None);
+        assert_eq!(clean.post_action, None);
+        assert_eq!(clean.filename.as_deref(), Some("file_name_.zip"));
+    }
+
+    #[test]
+    fn browser_view_exposes_only_host_and_filename() {
+        let info = DownloadInfo {
+            id: 9,
+            host:
+                "https://user:pass@cdn.example.com/super-secret-path-token/archive.tar.zst?sig=xyz"
+                    .into(),
+            filename: "/tmp/archive.tar.zst".into(),
+            state: DownloadState::Downloading,
+            total_bytes: Some(4096),
+            downloaded_bytes: 1024,
+            speed_bps: 512,
+            supports_range: true,
+            connections: 4,
+            etag: Some("\"secret-etag\"".into()),
+            last_modified: Some("Wed, 23 Dec 2026 00:00:00 GMT".into()),
+            error_code: None,
+            error: Some("internal path /secret".into()),
+            segments: vec![],
+        };
+        let view = BrowserDownloadView::from(&info);
+        assert_eq!(view.host, "cdn.example.com");
+        assert_eq!(view.filename, "archive.tar.zst");
+
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("super-secret-path-token"));
+        assert!(!json.contains("sig=xyz"));
+        assert!(!json.contains("user:pass"));
+        assert!(!json.contains("secret-etag"));
+        assert!(!json.contains("/tmp/"));
+    }
+
+    #[test]
+    fn pagination_limit_clamps_properly() {
+        assert_eq!(
+            ListDownloadsRequest::default().effective_limit(),
+            DEFAULT_LIST_LIMIT
+        );
+        assert_eq!(
+            ListDownloadsRequest {
+                limit: Some(0),
+                ..Default::default()
+            }
+            .effective_limit(),
+            1
+        );
+        assert_eq!(
+            ListDownloadsRequest {
+                limit: Some(9999),
+                ..Default::default()
+            }
+            .effective_limit(),
+            MAX_LIST_LIMIT
+        );
+    }
+}
