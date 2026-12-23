@@ -46,6 +46,7 @@ dependencies = [
  "getrandom 0.4.4",
  "httpdate",
  "keyring",
+ "libc",
  "md-5",
  "percent-encoding",
  "proptest",
