@@ -21,15 +21,21 @@ pub enum CodecError {
 }
 
 /// Reads a single 4-byte little-endian length-prefixed frame.
-/// Returns `Ok(None)` on clean EOF before the 4-byte length prefix.
+/// Returns `Ok(None)` on clean EOF before the first byte of the length prefix.
+/// Returns `Err(CodecError::UnexpectedEof)` if EOF occurs mid-header or mid-payload.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_len: usize,
 ) -> Result<Option<Vec<u8>>, CodecError> {
     let mut header = [0u8; 4];
-    match reader.read_exact(&mut header).await {
+    if reader.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    match reader.read_exact(&mut header[1..]).await {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(CodecError::UnexpectedEof);
+        }
         Err(e) => return Err(CodecError::Io(e)),
     }
 
@@ -128,6 +134,18 @@ mod tests {
                 max: 1024
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_header() {
+        for partial_len in 1..=3usize {
+            let mut cursor = Cursor::new(vec![0x10u8; partial_len]);
+            let err = read_frame(&mut cursor, 1024).await.unwrap_err();
+            assert!(
+                matches!(err, CodecError::UnexpectedEof),
+                "expected UnexpectedEof for {partial_len}-byte header, got {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

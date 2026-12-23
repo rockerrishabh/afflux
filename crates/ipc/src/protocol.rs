@@ -168,6 +168,39 @@ pub fn sanitize_browser_add_request(mut req: AddDownloadRequest) -> AddDownloadR
     req
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename_hint(raw: &str) -> Option<String> {
     let base = raw.rsplit(['/', '\\']).next()?.trim();
     let cleaned: String = base
@@ -178,9 +211,12 @@ fn sanitize_filename_hint(raw: &str) -> Option<String> {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        None
+        return None;
+    }
+    if is_windows_reserved_name(trimmed) {
+        Some(format!("_{trimmed}"))
     } else {
         Some(trimmed.to_string())
     }
@@ -268,23 +304,28 @@ impl From<&DownloadInfo> for BrowserDownloadView {
     }
 }
 
-/// Extracts only the hostname from either a bare host string or a full URL,
+/// Extracts only a validated hostname from either a bare host string or a full URL,
 /// dropping scheme, userinfo, path, query string, and fragment.
+/// Returns an empty string if the input is malformed or contains unexpected delimiters.
 pub fn extract_host_only(input: &str) -> String {
-    if let Ok(parsed) = Url::parse(input)
-        && let Some(host) = parsed.host_str()
-    {
-        return host.to_string();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    input
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    if trimmed.contains("://") {
+        return Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+    }
+    // Reject bare values that contain path, query, fragment, backslash, userinfo, or whitespace.
+    if trimmed.contains(['/', '\\', '?', '#', '@']) || trimmed.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    Url::parse(&format!("http://{trimmed}"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,6 +429,23 @@ pub enum ResponsePayload {
     Error(ErrorPayload),
 }
 
+/// Browser-safe error payload that preserves the structured [`ErrorCode`] while
+/// replacing unrestricted daemon error messages with approved static text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserErrorPayload {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl From<ErrorCode> for BrowserErrorPayload {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            message: code.browser_message().to_string(),
+        }
+    }
+}
+
 /// Browser-safe response payload emitted by `afflux-nmh`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -400,7 +458,7 @@ pub enum BrowserResponsePayload {
         next_cursor: Option<u64>,
     },
     Ok,
-    Error(ErrorPayload),
+    Error(BrowserErrorPayload),
 }
 
 impl From<&ResponsePayload> for BrowserResponsePayload {
@@ -417,7 +475,7 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
                 next_cursor: *next_cursor,
             },
             ResponsePayload::Ok => Self::Ok,
-            ResponsePayload::Error(err) => Self::Error(err.clone()),
+            ResponsePayload::Error(err) => Self::Error(BrowserErrorPayload::from(err.code)),
         }
     }
 }
@@ -438,6 +496,26 @@ pub enum ErrorCode {
     RemoteChanged,
     NetworkTimeout,
     Internal,
+}
+
+impl ErrorCode {
+    /// Approved non-sensitive description safe to expose to browser extensions.
+    pub const fn browser_message(self) -> &'static str {
+        match self {
+            Self::VersionMismatch => "Protocol version mismatch",
+            Self::HandshakeRequired => "Handshake required",
+            Self::NotFound => "Download not found",
+            Self::InvalidRequest => "Invalid request",
+            Self::Forbidden => "Command not permitted",
+            Self::ExpiredLink => "Download link has expired",
+            Self::DiskFull => "Insufficient disk space",
+            Self::PermissionDenied => "Permission denied",
+            Self::TlsError => "TLS connection failed",
+            Self::RemoteChanged => "Remote file changed",
+            Self::NetworkTimeout => "Network timeout",
+            Self::Internal => "Internal error",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,6 +632,61 @@ mod tests {
         assert!(!json.contains("user:pass"));
         assert!(!json.contains("secret-etag"));
         assert!(!json.contains("/tmp/"));
+    }
+
+    #[test]
+    fn browser_error_payload_redacts_daemon_message() {
+        let daemon_err = ResponsePayload::Error(ErrorPayload {
+            code: ErrorCode::PermissionDenied,
+            message:
+                "open C:\\Users\\alice\\secret.bin failed for https://user:pass@cdn.example.com/tok?sig=1"
+                    .into(),
+        });
+        let browser_resp = BrowserResponsePayload::from(&daemon_err);
+        let json = serde_json::to_string(&browser_resp).unwrap();
+        assert!(json.contains("permission_denied"));
+        assert!(json.contains("Permission denied"));
+        assert!(!json.contains("alice"));
+        assert!(!json.contains("cdn.example.com"));
+        assert!(!json.contains("user:pass"));
+        assert!(!json.contains("sig=1"));
+    }
+
+    #[test]
+    fn extract_host_only_rejects_backslash_and_malformed_hosts() {
+        assert_eq!(extract_host_only("example.com"), "example.com");
+        assert_eq!(extract_host_only("example.com:8443"), "example.com");
+        assert_eq!(extract_host_only("[::1]:8080"), "[::1]");
+        assert_eq!(
+            extract_host_only("https://example.com\\secret-token"),
+            "example.com"
+        );
+        assert_eq!(extract_host_only("example.com\\secret-token"), "");
+        assert_eq!(extract_host_only("user:pass@example.com"), "");
+        assert_eq!(extract_host_only("example.com/secret"), "");
+        assert_eq!(extract_host_only("not a host"), "");
+    }
+
+    #[test]
+    fn sanitize_filename_handles_windows_device_names_and_trailing_dots() {
+        assert_eq!(
+            sanitize_filename_hint("CON.txt").as_deref(),
+            Some("_CON.txt")
+        );
+        assert_eq!(sanitize_filename_hint("NUL").as_deref(), Some("_NUL"));
+        assert_eq!(
+            sanitize_filename_hint("com1.tar.gz").as_deref(),
+            Some("_com1.tar.gz")
+        );
+        assert_eq!(
+            sanitize_filename_hint("CON .txt").as_deref(),
+            Some("_CON .txt")
+        );
+        assert_eq!(
+            sanitize_filename_hint("report.pdf... ").as_deref(),
+            Some("report.pdf")
+        );
+        assert_eq!(sanitize_filename_hint("..."), None);
     }
 
     #[test]

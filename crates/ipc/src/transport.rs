@@ -368,8 +368,8 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
     use tokio::net::{UnixListener, UnixStream};
 
     pub struct IpcStream(UnixStream);
@@ -405,6 +405,7 @@ mod imp {
     pub struct IpcListener {
         endpoint: String,
         path: PathBuf,
+        socket_id: Option<(u64, u64)>,
         inner: UnixListener,
     }
 
@@ -416,14 +417,47 @@ mod imp {
                 std::fs::create_dir_all(parent)?;
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
-            if Path::new(&path).exists() {
-                let _ = std::fs::remove_file(&path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "IPC endpoint exists and is not a Unix socket",
+                        ));
+                    }
+                    match std::os::unix::net::UnixStream::connect(&path) {
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                "IPC endpoint is already in use",
+                            ));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {}
+                                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
+                                Err(rm_err) => return Err(rm_err),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             let inner = UnixListener::bind(&path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let meta = std::fs::symlink_metadata(&path)?;
+            let socket_id = Some((meta.dev(), meta.ino()));
             Ok(Self {
                 endpoint,
                 path,
+                socket_id,
                 inner,
             })
         }
@@ -441,7 +475,15 @@ mod imp {
 
     impl Drop for IpcListener {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+            let Some((dev, ino)) = self.socket_id else {
+                return;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_socket()
+                && (meta.dev(), meta.ino()) == (dev, ino)
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -477,6 +519,63 @@ mod tests {
     fn current_user_sddl_is_protected_and_scoped() {
         let sddl = win_security::current_user_sddl().expect("build SDDL");
         assert!(sddl.starts_with("D:P(A;;GA;;;S-1-") && sddl.ends_with(')'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bind_rejects_regular_file_and_active_listener() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("afflux-unix-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file_path = dir.join("regular-file");
+        std::fs::write(&file_path, b"keep-me").unwrap();
+        let err = IpcListener::bind(file_path.to_string_lossy().into_owned())
+            .err()
+            .expect("bind must reject regular file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"keep-me");
+
+        let sock_path = dir.join("afflux.sock");
+        let sock_ep = sock_path.to_string_lossy().into_owned();
+        let first = IpcListener::bind(&sock_ep).expect("first bind");
+        let err = IpcListener::bind(&sock_ep)
+            .err()
+            .expect("second bind must fail while first listener is active");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+        drop(first);
+        assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_drop_does_not_unlink_replaced_socket() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("afflux-unix-replace-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("afflux.sock");
+        let sock_ep = sock_path.to_string_lossy().into_owned();
+
+        let first = IpcListener::bind(&sock_ep).expect("first bind");
+        std::fs::remove_file(&sock_path).unwrap();
+        let second = IpcListener::bind(&sock_ep).expect("second bind");
+
+        drop(first);
+        assert!(
+            sock_path.exists(),
+            "dropping old listener must not unlink replacement socket"
+        );
+        drop(second);
+        assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
