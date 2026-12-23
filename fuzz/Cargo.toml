@@ -11,6 +11,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+afflux-core = { path = "../crates/core" }
 afflux-ipc = { path = "../crates/ipc" }
 libfuzzer-sys = "0.4"
 serde_json = "1.0.157"
@@ -26,6 +27,34 @@ bench = false
 [[bin]]
 name = "browser_view"
 path = "fuzz_targets/browser_view.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_range"
+path = "fuzz_targets/content_range.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_disposition"
+path = "fuzz_targets/content_disposition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize_filename"
+path = "fuzz_targets/sanitize_filename.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redactor"
+path = "fuzz_targets/redactor.rs"
 test = false
 doc = false
 bench = false
