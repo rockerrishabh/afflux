@@ -621,6 +621,25 @@ async fn session_only_mode_stores_no_auth_blob_and_sanitizes_url() {
     assert_eq!(rec.sanitized_url, format!("http://{addr}/file.bin"));
     assert!(!rec.sanitized_url.contains("supersecret"));
     assert!(!rec.sanitized_url.contains("alice:secret"));
+
+    // Path-token URL must not persist the token in sanitized_url OR derived filename.
+    let path_tok_id = engine
+        .add_download(AddDownloadOptions::simple(format!(
+            "http://{addr}/token/myshortsecret"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_terminal(&engine, path_tok_id, Duration::from_secs(10)).await,
+        DownloadState::Completed
+    );
+    let path_tok_rec = engine.get(path_tok_id).await.unwrap().unwrap();
+    assert_eq!(
+        path_tok_rec.sanitized_url,
+        format!("http://{addr}/token/<redacted>")
+    );
+    assert!(!path_tok_rec.sanitized_url.contains("myshortsecret"));
+    assert_eq!(path_tok_rec.filename, "download");
     engine.shutdown().await;
 }
 

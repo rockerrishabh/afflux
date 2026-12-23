@@ -221,12 +221,21 @@ fn decode_rfc5987(raw: &str) -> Option<String> {
 }
 
 /// Derives a safe filename from a URL path segment as a fallback when no `Content-Disposition` exists.
+/// Returns `None` when the trailing segment looks like an authorization token or immediately follows
+/// an auth marker segment (for example `/token/<secret>`).
 pub fn filename_from_url(url: &Url) -> Option<String> {
-    let last = url.path_segments()?.next_back()?;
+    let segs: Vec<&str> = url.path_segments()?.collect();
+    let last = *segs.last()?;
     if last.is_empty() {
         return None;
     }
+    if segs.len() >= 2 && crate::redact::is_auth_marker_segment(segs[segs.len() - 2]) {
+        return None;
+    }
     let decoded = percent_decode_str(last).decode_utf8_lossy();
+    if crate::redact::is_probable_token_segment(&decoded) {
+        return None;
+    }
     sanitize_filename(&decoded)
 }
 
@@ -485,6 +494,24 @@ mod tests {
         let sanitized = sanitize_filename(&long).unwrap();
         assert!(sanitized.len() <= 200);
         assert!(sanitized.ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn filename_from_url_ignores_path_tokens() {
+        let token_tail = Url::parse("https://cdn.example.com/token/myshortsecret").unwrap();
+        assert_eq!(filename_from_url(&token_tail), None);
+
+        let hex_tail = Url::parse(
+            "https://cdn.example.com/dl/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        )
+        .unwrap();
+        assert_eq!(filename_from_url(&hex_tail), None);
+
+        let normal = Url::parse("https://cdn.example.com/releases/afflux-0.1.0.zip").unwrap();
+        assert_eq!(
+            filename_from_url(&normal).as_deref(),
+            Some("afflux-0.1.0.zip")
+        );
     }
 
     #[test]

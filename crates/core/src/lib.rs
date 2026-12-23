@@ -29,8 +29,8 @@ pub use http_parse::{
 };
 pub use limiter::SpeedLimiter;
 pub use redact::{
-    is_sensitive_header, redact_header_value, redact_url_for_log, redact_urls_in_text,
-    sanitize_url_for_storage,
+    is_auth_marker_segment, is_probable_token_segment, is_sensitive_header, redact_header_value,
+    redact_url_for_log, redact_urls_in_text, sanitize_url_for_storage,
 };
 pub use segments::{
     DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
