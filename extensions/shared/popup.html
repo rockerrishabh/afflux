@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="popup.css" />
+    <title>Afflux</title>
+  </head>
+  <body>
+    <header>
+      <h1>Afflux</h1>
+      <span id="status" class="status disconnected">connecting…</span>
+    </header>
+
+    <label class="toggle">
+      <input type="checkbox" id="enabled" checked />
+      Intercept downloads
+    </label>
+
+    <section class="bypass">
+      <div class="bypass-current">
+        <span id="current-host"></span>
+        <button id="add-bypass" type="button">Bypass this site</button>
+      </div>
+      <ul id="bypass-list"></ul>
+    </section>
+
+    <section>
+      <h2>Downloads</h2>
+      <p id="empty" class="empty">No downloads yet.</p>
+      <ul id="downloads"></ul>
+    </section>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Afflux Download Manager",
+  "version": "0.1.0",
+  "description": "Send browser downloads to the Afflux download manager (affluxd via afflux-nmh).",
+  "permissions": ["downloads", "cookies", "storage", "nativeMessaging"],
+  "host_permissions": ["*://*/*"],
+  "background": {
+    "scripts": ["bridge.js", "background.js", "bootstrap.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "io.afflux.extension",
+      "strict_min_version": "109.0"
+    }
+  },
+  "action": {
+    "default_title": "Afflux Download Manager",
+    "default_popup": "popup.html"
+  }
+}
