@@ -7,11 +7,11 @@ use crate::db::{
 use crate::error::{CoreError, ErrorCode};
 use crate::http_parse::{
     ConflictMode, ContentRange, category_for_filename, filename_from_url,
-    parse_content_disposition, parse_content_range, parse_retry_after, resolve_safe_output_path,
-    sanitize_filename, select_if_range,
+    parse_content_disposition, parse_content_range, parse_etag, parse_retry_after,
+    resolve_safe_output_path, sanitize_filename, select_if_range,
 };
 use crate::limiter::SpeedLimiter;
-use crate::redact::{is_sensitive_header, redact_url_for_log, sanitize_url_for_storage};
+use crate::redact::{redact_url_for_log, sanitize_url_for_storage};
 use crate::segments::{
     DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
     all_segments_complete, overlap_range, plan_initial_segments, steal_work, total_downloaded,
@@ -25,6 +25,7 @@ use reqwest::{Client, Proxy, Response, StatusCode};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore, broadcast, watch};
@@ -177,6 +178,8 @@ struct EngineInner {
     concurrency: Arc<Semaphore>,
     events: broadcast::Sender<EngineEvent>,
     active: Mutex<HashMap<u64, watch::Sender<ControlSignal>>>,
+    /// Tracks downloads where `resume` was requested while a previous task was still exiting.
+    resume_requested: StdMutex<HashSet<u64>>,
     /// Tracks downloads whose `Refresh Expired Link` overlap check passed, so resuming
     /// them takes precedence over the no-validator restart-from-0 rule.
     overlap_verified: StdMutex<HashSet<u64>>,
@@ -204,6 +207,7 @@ impl DownloadEngine {
                 concurrency,
                 events,
                 active: Mutex::new(HashMap::new()),
+                resume_requested: StdMutex::new(HashSet::new()),
                 overlap_verified: StdMutex::new(HashSet::new()),
             }),
         })
@@ -254,10 +258,9 @@ impl DownloadEngine {
 
         let host = parsed.host_str().unwrap_or("").to_string();
         let clean_url = sanitize_url_for_storage(opts.url.trim());
-        let initial_filename = opts
-            .filename
-            .as_deref()
-            .and_then(sanitize_filename)
+        let explicit_filename = opts.filename.as_deref().and_then(sanitize_filename);
+        let filename_locked = explicit_filename.is_some();
+        let initial_filename = explicit_filename
             .or_else(|| filename_from_url(&parsed))
             .unwrap_or_else(|| "download".into());
         let output_dir = opts
@@ -276,6 +279,7 @@ impl DownloadEngine {
                 sanitized_url: clean_url,
                 host: host.clone(),
                 filename: initial_filename.clone(),
+                filename_locked,
                 output_dir: output_dir.to_string_lossy().into_owned(),
                 category,
                 conflict_mode: opts.conflict_mode,
@@ -360,6 +364,17 @@ impl DownloadEngine {
         ) {
             return Ok(());
         }
+        {
+            let active = self.inner.active.lock().await;
+            if let Some(tx) = active.get(&id) {
+                if *tx.borrow() != ControlSignal::Run
+                    && let Ok(mut pending) = self.inner.resume_requested.lock()
+                {
+                    pending.insert(id);
+                }
+                return Ok(());
+            }
+        }
         self.inner
             .db
             .set_state(id, DownloadState::Queued, None, None)
@@ -404,13 +419,22 @@ impl DownloadEngine {
     }
 
     pub async fn resume_all(&self) -> Result<(), CoreError> {
-        let (rows, _) = self
-            .inner
-            .db
-            .list_downloads(None, 200, Some(DownloadState::Paused))
-            .await?;
-        for row in rows {
-            let _ = self.resume(row.id).await;
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (rows, next_cursor) = self
+                .inner
+                .db
+                .list_downloads(cursor, 200, Some(DownloadState::Paused))
+                .await?;
+            ids.extend(rows.into_iter().map(|r| r.id));
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        for id in ids {
+            let _ = self.resume(id).await;
         }
         Ok(())
     }
@@ -477,11 +501,7 @@ impl DownloadEngine {
                         overlap_range(seg.start, seg.downloaded, REFRESH_OVERLAP_BYTES)
                     {
                         self.verify_remote_overlap(
-                            &probe.effective_url,
-                            &new_blob,
-                            &part_path,
-                            ov_start,
-                            ov_len,
+                            &parsed, &new_blob, &part_path, ov_start, ov_len,
                         )
                         .await?;
                     }
@@ -525,7 +545,17 @@ impl DownloadEngine {
         Ok(())
     }
 
-    pub fn shutdown(&self) {
+    /// Signals active downloads to pause, waits briefly for them to flush and exit,
+    /// then stops the dedicated SQLite thread.
+    pub async fn shutdown(&self) {
+        let _ = self.pause_all().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if self.inner.active.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         self.inner.db.shutdown();
     }
 
@@ -558,10 +588,16 @@ impl DownloadEngine {
 
             let result = engine.run_download_lifecycle(id, is_resume, ctrl_rx).await;
 
-            {
+            let should_restart = {
                 let mut active = engine.inner.active.lock().await;
                 active.remove(&id);
-            }
+                engine
+                    .inner
+                    .resume_requested
+                    .lock()
+                    .map(|mut s| s.remove(&id))
+                    .unwrap_or(false)
+            };
 
             if let Err(err) = result {
                 let code = err.code();
@@ -578,6 +614,14 @@ impl DownloadEngine {
                     .set_state(id, state, Some(code), Some(msg.clone()))
                     .await;
                 engine.emit_state(id, state, Some(code), Some(msg));
+            } else if should_restart {
+                let _ = engine
+                    .inner
+                    .db
+                    .set_state(id, DownloadState::Queued, None, None)
+                    .await;
+                engine.emit_state(id, DownloadState::Queued, None, None);
+                engine.spawn_download_task(id, true);
             }
         });
     }
@@ -615,14 +659,18 @@ impl DownloadEngine {
             .await?
             .ok_or(CoreError::NotFound(id))?;
 
-        // Crash-between-rename-and-DB recovery: if .part is gone and final exists with matching size.
-        if let (Some(part_s), Some(final_s)) = (&rec.part_path, &rec.final_path) {
+        // Crash-between-rename-and-DB recovery: only when an in-progress download has
+        // known total size matching the final file and its `.part` file is already gone.
+        if rec.state == DownloadState::Downloading
+            && let (Some(part_s), Some(final_s), Some(expected_total)) =
+                (&rec.part_path, &rec.final_path, rec.total_bytes)
+        {
             let part_p = Path::new(part_s);
             let final_p = Path::new(final_s);
             if !part_p.exists()
                 && final_p.exists()
                 && let Ok(meta) = std::fs::metadata(final_p)
-                && (rec.total_bytes == Some(meta.len()) || rec.total_bytes.is_none())
+                && meta.len() == expected_total
             {
                 if let Some(ref expected) = rec.expected_checksum {
                     verify_file_checksum(final_p, expected)?;
@@ -640,17 +688,12 @@ impl DownloadEngine {
             }
         }
 
-        let auth = self
-            .inner
-            .auth
-            .load(id, rec.auth_blob.as_deref())
-            .unwrap_or_else(|| AuthBlob {
-                url: rec.sanitized_url.clone(),
-                headers: BTreeMap::new(),
-                cookies: None,
-                referer: None,
-                user_agent: None,
+        let Some(auth) = self.inner.auth.load(id, rec.auth_blob.as_deref()) else {
+            return Err(CoreError::ExpiredLink {
+                status: 401,
+                message: "credentials unavailable; refresh the download link".into(),
             });
+        };
 
         let had_progress = rec.downloaded_bytes > 0
             && rec
@@ -674,11 +717,15 @@ impl DownloadEngine {
             self.emit_state(id, DownloadState::Probing, None, None);
 
             let probe = self.probe_url(&auth).await?;
-            let filename = probe
-                .suggested_filename
-                .clone()
-                .or_else(|| sanitize_filename(&rec.filename))
-                .unwrap_or_else(|| "download".into());
+            let filename = if rec.filename_locked {
+                sanitize_filename(&rec.filename).unwrap_or_else(|| "download".into())
+            } else {
+                probe
+                    .suggested_filename
+                    .clone()
+                    .or_else(|| sanitize_filename(&rec.filename))
+                    .unwrap_or_else(|| "download".into())
+            };
             let out_dir = PathBuf::from(&rec.output_dir);
             let final_path = match resolve_safe_output_path(&out_dir, &filename, rec.conflict_mode)?
             {
@@ -699,9 +746,13 @@ impl DownloadEngine {
                 }
             };
 
-            // Zero-byte file fast path.
+            // Zero-byte file fast path (no-follow / exclusive create).
             if probe.total_bytes == Some(0) {
-                let mut f = std::fs::File::create(&final_path)?;
+                let mut f = open_part_file_safe(
+                    &final_path,
+                    rec.conflict_mode != ConflictMode::Overwrite,
+                    true,
+                )?;
                 f.flush()?;
                 f.sync_data()?;
                 sync_parent_dir(&final_path)?;
@@ -733,7 +784,8 @@ impl DownloadEngine {
                 return Ok(());
             }
 
-            let part_path = make_part_path(&final_path);
+            let (final_path, part_path, _created) =
+                reserve_part_file(&out_dir, &final_path, &filename, rec.conflict_mode)?;
             let segments = if probe.supports_range
                 && let Some(total) = probe.total_bytes
             {
@@ -751,13 +803,6 @@ impl DownloadEngine {
             let category = category_for_filename(&filename).to_string();
             let final_s = final_path.to_string_lossy().into_owned();
             let part_s = part_path.to_string_lossy().into_owned();
-
-            // Pre-create empty .part file.
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part_path)?;
 
             self.inner
                 .db
@@ -789,12 +834,16 @@ impl DownloadEngine {
             rec.downloaded_bytes = 0;
         } else if is_resume
             && !overlap_verified
-            && rec.etag.is_none()
-            && rec.last_modified.is_none()
+            && select_if_range(
+                rec.etag.as_deref(),
+                rec.last_modified.as_deref(),
+                rec.server_date.as_deref(),
+            )
+            .is_none()
         {
-            // No-validator resume after pause/crash (NOT a passed link-refresh overlap check!):
-            // restart cleanly from byte 0 rather than risking silent file corruption.
-            let msg = "No ETag or Last-Modified validator available; restarting from byte 0 after pause/crash to prevent corruption".to_string();
+            // No strong ETag/Last-Modified validator available (weak ETags are rejected!)
+            // and not a passed link-refresh overlap check: restart cleanly from byte 0.
+            let msg = "No strong ETag or Last-Modified validator available; restarting from byte 0 after pause/crash to prevent corruption".to_string();
             tracing::warn!(download_id = id, "{msg}");
             let _ = self
                 .inner
@@ -802,11 +851,7 @@ impl DownloadEngine {
                 .send(EngineEvent::Warning { id, message: msg });
 
             if let Some(ref part_s) = rec.part_path {
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(part_s)?;
+                let _ = open_part_file_safe(Path::new(part_s), false, true)?;
             }
             for seg in &mut rec.segments {
                 seg.downloaded = 0;
@@ -854,7 +899,10 @@ impl DownloadEngine {
         let next_seg_index = Arc::new(StdMutex::new(
             rec.segments.iter().map(|s| s.index).max().unwrap_or(0) + 1,
         ));
-        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let next_lease_gen = Arc::new(AtomicU64::new(1));
+        let progress_bytes = Arc::new(AtomicU64::new(0));
+        let progress_clock = Arc::new(Mutex::new(Instant::now()));
 
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
@@ -871,9 +919,12 @@ impl DownloadEngine {
                 server_date: rec.server_date.clone(),
                 shared_segs: shared_segs.clone(),
                 in_flight: in_flight.clone(),
+                next_lease_gen: next_lease_gen.clone(),
                 next_seg_index: next_seg_index.clone(),
                 per_dl_limiter: per_dl_limiter.clone(),
                 checkpoint_gate: checkpoint_gate.clone(),
+                progress_bytes: progress_bytes.clone(),
+                progress_clock: progress_clock.clone(),
                 ctrl_rx: ctrl_rx.clone(),
                 min_segment_size: self.inner.config.min_segment_size,
             };
@@ -1159,26 +1210,24 @@ impl DownloadEngine {
             if let Ok(v) = HeaderValue::from_str(ua) {
                 req = req.header(USER_AGENT, v);
             }
-            if let Some(ref referer) = auth.referer
-                && let Ok(v) = HeaderValue::from_str(referer)
-            {
-                req = req.header(REFERER, v);
-            }
-            if !stripped_auth
-                && let Some(ref cookie) = auth.cookies
-                && let Ok(v) = HeaderValue::from_str(cookie)
-            {
-                req = req.header(reqwest::header::COOKIE, v);
-            }
-            for (k, v) in &auth.headers {
-                if stripped_auth && is_sensitive_header(k) {
-                    continue;
+            if !stripped_auth {
+                if let Some(ref referer) = auth.referer
+                    && let Ok(v) = HeaderValue::from_str(referer)
+                {
+                    req = req.header(REFERER, v);
                 }
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    req = req.header(hn, hv);
+                if let Some(ref cookie) = auth.cookies
+                    && let Ok(v) = HeaderValue::from_str(cookie)
+                {
+                    req = req.header(reqwest::header::COOKIE, v);
+                }
+                for (k, v) in &auth.headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) {
+                        req = req.header(hn, hv);
+                    }
                 }
             }
             for (hn, hv) in extra_headers {
@@ -1230,10 +1279,13 @@ struct WorkerContext {
     last_modified: Option<String>,
     server_date: Option<String>,
     shared_segs: Arc<Mutex<Vec<SegmentRecord>>>,
-    in_flight: Arc<Mutex<HashSet<u32>>>,
+    in_flight: Arc<Mutex<HashMap<u32, u64>>>,
+    next_lease_gen: Arc<AtomicU64>,
     next_seg_index: Arc<StdMutex<u32>>,
     per_dl_limiter: SpeedLimiter,
     checkpoint_gate: Arc<Mutex<CheckpointState>>,
+    progress_bytes: Arc<AtomicU64>,
+    progress_clock: Arc<Mutex<Instant>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     min_segment_size: u64,
 }
@@ -1244,7 +1296,7 @@ async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
             return Ok(());
         }
 
-        let Some(mut seg) = claim_segment(&ctx).await else {
+        let Some((mut seg, lease_gen)) = claim_segment(&ctx).await else {
             return Ok(());
         };
         let seg_idx = seg.index;
@@ -1255,7 +1307,7 @@ async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
             if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
                 break Ok(());
             }
-            match download_segment(&ctx, &mut seg, is_retry).await {
+            match download_segment(&ctx, &mut seg, lease_gen, is_retry).await {
                 Ok(()) => break Ok(()),
                 Err(err) => {
                     if !is_retryable(&err) || attempt >= MAX_RETRIES {
@@ -1269,21 +1321,27 @@ async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
             }
         };
 
-        ctx.in_flight.lock().await.remove(&seg_idx);
+        {
+            let mut in_flight = ctx.in_flight.lock().await;
+            if in_flight.get(&seg_idx) == Some(&lease_gen) {
+                in_flight.remove(&seg_idx);
+            }
+        }
         res?;
     }
 }
 
-async fn claim_segment(ctx: &WorkerContext) -> Option<SegmentRecord> {
+async fn claim_segment(ctx: &WorkerContext) -> Option<(SegmentRecord, u64)> {
     let mut segs = ctx.shared_segs.lock().await;
     let mut in_flight = ctx.in_flight.lock().await;
     if let Some(seg) = segs
         .iter()
-        .find(|s| !s.is_done() && !in_flight.contains(&s.index))
+        .find(|s| !s.is_done() && !in_flight.contains_key(&s.index))
         .cloned()
     {
-        in_flight.insert(seg.index);
-        return Some(seg);
+        let lease_gen = ctx.next_lease_gen.fetch_add(1, Ordering::SeqCst);
+        in_flight.insert(seg.index, lease_gen);
+        return Some((seg, lease_gen));
     }
     let next_idx = {
         let mut g = ctx.next_seg_index.lock().ok()?;
@@ -1292,14 +1350,16 @@ async fn claim_segment(ctx: &WorkerContext) -> Option<SegmentRecord> {
         v
     };
     let stolen = steal_work(&mut segs, next_idx, ctx.min_segment_size)?;
-    in_flight.insert(stolen.index);
+    let lease_gen = ctx.next_lease_gen.fetch_add(1, Ordering::SeqCst);
+    in_flight.insert(stolen.index, lease_gen);
     segs.push(stolen.clone());
-    Some(stolen)
+    Some((stolen, lease_gen))
 }
 
 async fn download_segment(
     ctx: &WorkerContext,
     seg: &mut SegmentRecord,
+    lease_gen: u64,
     is_in_session_retry: bool,
 ) -> Result<(), CoreError> {
     // Re-read current segment end in case another worker stole from it.
@@ -1314,9 +1374,21 @@ async fn download_segment(
         return Ok(());
     }
 
+    // Without Range support, always restart cleanly from byte 0 rather than appending.
+    if !ctx.supports_range && seg.downloaded > 0 {
+        seg.downloaded = 0;
+        let mut segs = ctx.shared_segs.lock().await;
+        if let Some(live) = segs.iter_mut().find(|s| s.index == seg.index) {
+            live.downloaded = 0;
+            live.completed = false;
+        }
+    }
+
     let has_validators = ctx.etag.is_some() || ctx.last_modified.is_some();
     let mut overlap_to_verify: u64 = 0;
-    let req_start = if is_in_session_retry && !has_validators && ctx.supports_range {
+    let req_start = if !ctx.supports_range {
+        0
+    } else if is_in_session_retry && !has_validators {
         if let Some((ov_start, ov_len)) =
             overlap_range(seg.start, seg.downloaded, IN_SESSION_OVERLAP_BYTES)
         {
@@ -1385,27 +1457,33 @@ async fn download_segment(
     }
 
     // Validate validator consistency on EVERY segment response (not just probe!).
-    if let (Some(expected_etag), Some(resp_etag)) = (
-        ctx.etag.as_deref(),
-        resp.headers().get(ETAG).and_then(|v| v.to_str().ok()),
-    ) && expected_etag.trim() != resp_etag.trim()
+    // Strong ETag or fallback Last-Modified MUST remain present and identical.
+    if let Some(expected_etag) = ctx.etag.as_deref()
+        && parse_etag(expected_etag).is_some_and(|e| !e.is_weak)
     {
-        return Err(CoreError::RemoteChanged(
-            "ETag changed during segment download".into(),
-        ));
-    }
-    if ctx.etag.is_none()
-        && let (Some(expected_lm), Some(resp_lm)) = (
-            ctx.last_modified.as_deref(),
-            resp.headers()
-                .get(LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok()),
-        )
-        && expected_lm.trim() != resp_lm.trim()
+        match resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+            Some(resp_etag) if expected_etag.trim() == resp_etag.trim() => {}
+            _ => {
+                return Err(CoreError::RemoteChanged(
+                    "strong ETag missing or changed during segment download".into(),
+                ));
+            }
+        }
+    } else if ctx.etag.is_none()
+        && let Some(expected_lm) = ctx.last_modified.as_deref()
     {
-        return Err(CoreError::RemoteChanged(
-            "Last-Modified changed during segment download".into(),
-        ));
+        match resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(resp_lm) if expected_lm.trim() == resp_lm.trim() => {}
+            _ => {
+                return Err(CoreError::RemoteChanged(
+                    "Last-Modified missing or changed during segment download".into(),
+                ));
+            }
+        }
     }
 
     // Validate Content-Range on every 206 response.
@@ -1446,10 +1524,7 @@ async fn download_segment(
         }
     }
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&ctx.part_path)?;
+    let mut file = open_part_file_safe(&ctx.part_path, false, !ctx.supports_range)?;
     file.seek(SeekFrom::Start(req_start))?;
 
     let mut expected_overlap = if overlap_to_verify > 0 {
@@ -1464,8 +1539,6 @@ async fn download_segment(
     let mut overlap_pos = 0usize;
 
     let mut stream = resp.bytes_stream();
-    let mut progress_clock = Instant::now();
-    let mut bytes_since_progress = 0u64;
 
     while let Some(chunk_res) = stream.next().await {
         if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
@@ -1498,16 +1571,27 @@ async fn download_segment(
             }
         }
 
-        // Enforce dynamic segment end (in case work-stealing shrunk this segment's end!).
-        let max_write = {
-            let segs = ctx.shared_segs.lock().await;
-            if let Some(live) = segs.iter().find(|s| s.index == seg.index) {
-                seg.end = live.end;
-                live.end
-                    .map(|e| (e + 1).saturating_sub(seg.current_offset()))
-            } else {
-                Some(0)
+        // Validate active lease generation and dynamic segment bounds before writing.
+        let (max_write, write_offset) = {
+            let in_flight = ctx.in_flight.lock().await;
+            if in_flight.get(&seg.index) != Some(&lease_gen) {
+                return Err(CoreError::Internal(
+                    "segment lease superseded before write".into(),
+                ));
             }
+            let segs = ctx.shared_segs.lock().await;
+            let Some(live) = segs.iter().find(|s| s.index == seg.index) else {
+                return Err(CoreError::Internal("segment missing before write".into()));
+            };
+            seg.end = live.end;
+            let offset = seg.current_offset();
+            if offset < live.start {
+                return Err(CoreError::Internal(
+                    "segment write offset before lease start".into(),
+                ));
+            }
+            let rem = live.end.map(|e| (e + 1).saturating_sub(offset));
+            (rem, offset)
         };
 
         let to_write = match max_write {
@@ -1518,13 +1602,21 @@ async fn download_segment(
             Some(rem) => slice.len().min(rem as usize),
             None => slice.len(),
         };
+        if let Some(end) = seg.end
+            && write_offset + to_write as u64 > end + 1
+        {
+            return Err(CoreError::Internal(
+                "segment write would exceed exclusive end".into(),
+            ));
+        }
 
         ctx.engine.inner.global_limiter.acquire(to_write).await;
         ctx.per_dl_limiter.acquire(to_write).await;
 
         file.write_all(&slice[..to_write])?;
         seg.downloaded += to_write as u64;
-        bytes_since_progress += to_write as u64;
+        ctx.progress_bytes
+            .fetch_add(to_write as u64, Ordering::Relaxed);
 
         let seg_done = {
             let mut segs = ctx.shared_segs.lock().await;
@@ -1552,9 +1644,18 @@ async fn download_segment(
             flush_checkpoint(ctx, false).await?;
         }
 
-        if progress_clock.elapsed() >= PROGRESS_INTERVAL {
-            let secs = progress_clock.elapsed().as_secs_f64().max(0.001);
-            let speed_bps = (bytes_since_progress as f64 / secs) as u64;
+        let maybe_emit = {
+            let mut clock = ctx.progress_clock.lock().await;
+            if clock.elapsed() >= PROGRESS_INTERVAL {
+                let secs = clock.elapsed().as_secs_f64().max(0.001);
+                let agg_bytes = ctx.progress_bytes.swap(0, Ordering::Relaxed);
+                *clock = Instant::now();
+                Some((agg_bytes as f64 / secs) as u64)
+            } else {
+                None
+            }
+        };
+        if let Some(speed_bps) = maybe_emit {
             let total_dl = {
                 let segs = ctx.shared_segs.lock().await;
                 total_downloaded(&segs)
@@ -1566,8 +1667,6 @@ async fn download_segment(
                 total_bytes: ctx.total_bytes,
                 speed_bps,
             });
-            progress_clock = Instant::now();
-            bytes_since_progress = 0;
         }
 
         if seg_done {
@@ -1628,6 +1727,76 @@ fn make_part_path(final_path: &Path) -> PathBuf {
     let mut os = final_path.as_os_str().to_os_string();
     os.push(".part");
     PathBuf::from(os)
+}
+
+fn open_part_file_safe(
+    path: &Path,
+    create_new: bool,
+    truncate: bool,
+) -> Result<std::fs::File, CoreError> {
+    if !create_new
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::PermissionDenied(
+            "refusing to open symlink .part path".into(),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    if create_new {
+        opts.create_new(true);
+    } else if truncate {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).map_err(CoreError::from_io)
+}
+
+fn reserve_part_file(
+    out_dir: &Path,
+    initial_final: &Path,
+    filename: &str,
+    conflict_mode: ConflictMode,
+) -> Result<(PathBuf, PathBuf, std::fs::File), CoreError> {
+    let mut candidate = initial_final.to_path_buf();
+    for attempt in 0..=100u32 {
+        let part_path = make_part_path(&candidate);
+        match open_part_file_safe(&part_path, true, false) {
+            Ok(file) => return Ok((candidate, part_path, file)),
+            Err(err) if conflict_mode == ConflictMode::AutoRename => {
+                if attempt == 100 {
+                    return Err(err);
+                }
+                let next_name = format!(
+                    "{} ({})",
+                    filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(filename),
+                    attempt + 1
+                );
+                let with_ext = match filename.rsplit_once('.') {
+                    Some((_, ext)) => format!("{next_name}.{ext}"),
+                    None => next_name,
+                };
+                if let Some(next_path) =
+                    resolve_safe_output_path(out_dir, &with_ext, conflict_mode)?
+                {
+                    candidate = next_path;
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CoreError::Internal("failed to reserve .part file".into()))
 }
 
 #[cfg(unix)]

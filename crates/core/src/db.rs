@@ -76,6 +76,7 @@ pub struct DownloadRecord {
     pub sanitized_url: String,
     pub host: String,
     pub filename: String,
+    pub filename_locked: bool,
     pub output_dir: String,
     pub final_path: Option<String>,
     pub part_path: Option<String>,
@@ -104,6 +105,7 @@ pub struct NewDownloadRow {
     pub sanitized_url: String,
     pub host: String,
     pub filename: String,
+    pub filename_locked: bool,
     pub output_dir: String,
     pub category: String,
     pub conflict_mode: ConflictMode,
@@ -466,6 +468,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 url TEXT NOT NULL,
                 host TEXT NOT NULL,
                 filename TEXT NOT NULL,
+                filename_locked INTEGER NOT NULL DEFAULT 0,
                 output_dir TEXT NOT NULL,
                 final_path TEXT,
                 part_path TEXT,
@@ -619,13 +622,14 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
 
     conn.execute(
         "INSERT INTO downloads (
-            url, host, filename, output_dir, category, conflict_mode, state,
+            url, host, filename, filename_locked, output_dir, category, conflict_mode, state,
             connections, priority, expected_checksum, speed_limit_bps, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
         params![
             clean_url,
             row.host,
             row.filename,
+            i64::from(row.filename_locked),
             row.output_dir,
             row.category,
             conflict,
@@ -662,11 +666,11 @@ fn read_segments(conn: &Connection, id: u64) -> Result<Vec<SegmentRecord>, CoreE
 }
 
 fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
-    let conflict_str: String = r.get(8)?;
+    let conflict_str: String = r.get(9)?;
     let conflict_mode = serde_json::from_str(&conflict_str).unwrap_or(ConflictMode::AutoRename);
-    let checksum_str: Option<String> = r.get(18)?;
+    let checksum_str: Option<String> = r.get(19)?;
     let expected_checksum = checksum_str.and_then(|s| serde_json::from_str(&s).ok());
-    let err_code_str: Option<String> = r.get(19)?;
+    let err_code_str: Option<String> = r.get(20)?;
     let error_code = err_code_str.and_then(|s| serde_json::from_str(&s).ok());
 
     Ok(DownloadRecord {
@@ -674,32 +678,34 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         sanitized_url: r.get(1)?,
         host: r.get(2)?,
         filename: r.get(3)?,
-        output_dir: r.get(4)?,
-        final_path: r.get(5)?,
-        part_path: r.get(6)?,
-        category: r.get(7)?,
+        filename_locked: r.get::<_, i64>(4)? != 0,
+        output_dir: r.get(5)?,
+        final_path: r.get(6)?,
+        part_path: r.get(7)?,
+        category: r.get(8)?,
         conflict_mode,
-        state: DownloadState::parse(&r.get::<_, String>(9)?),
-        total_bytes: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-        downloaded_bytes: r.get::<_, i64>(11)? as u64,
-        supports_range: r.get::<_, i64>(12)? != 0,
-        connections: r.get::<_, i64>(13)? as u8,
-        priority: r.get(14)?,
-        etag: r.get(15)?,
-        last_modified: r.get(16)?,
-        server_date: r.get(17)?,
+        state: DownloadState::parse(&r.get::<_, String>(10)?),
+        total_bytes: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+        downloaded_bytes: r.get::<_, i64>(12)? as u64,
+        supports_range: r.get::<_, i64>(13)? != 0,
+        connections: r.get::<_, i64>(14)? as u8,
+        priority: r.get(15)?,
+        etag: r.get(16)?,
+        last_modified: r.get(17)?,
+        server_date: r.get(18)?,
         expected_checksum,
         error_code,
-        error_message: r.get(20)?,
-        speed_limit_bps: r.get::<_, i64>(21)? as u64,
-        auth_blob: r.get(22)?,
-        created_at_ms: r.get(23)?,
-        updated_at_ms: r.get(24)?,
+        error_message: r.get(21)?,
+        speed_limit_bps: r.get::<_, i64>(22)? as u64,
+        auth_blob: r.get(23)?,
+        created_at_ms: r.get(24)?,
+        updated_at_ms: r.get(25)?,
         segments: Vec::new(),
     })
 }
 
-const SELECT_DOWNLOAD_COLS: &str = "id, url, host, filename, output_dir, final_path, part_path,
+const SELECT_DOWNLOAD_COLS: &str =
+    "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
     speed_limit_bps, auth_blob, created_at_ms, updated_at_ms";
@@ -916,6 +922,7 @@ mod tests {
                 sanitized_url: "https://user:pass@cdn.example.com/a.zip?sig=secret".into(),
                 host: "cdn.example.com".into(),
                 filename: "a.zip".into(),
+                filename_locked: false,
                 output_dir: dir.path().to_string_lossy().into_owned(),
                 category: "Compressed".into(),
                 conflict_mode: ConflictMode::AutoRename,
@@ -931,6 +938,7 @@ mod tests {
                 sanitized_url: "https://cdn.example.com/b.bin".into(),
                 host: "cdn.example.com".into(),
                 filename: "b.bin".into(),
+                filename_locked: false,
                 output_dir: dir.path().to_string_lossy().into_owned(),
                 category: "General".into(),
                 conflict_mode: ConflictMode::AutoRename,

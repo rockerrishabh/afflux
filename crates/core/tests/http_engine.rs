@@ -23,6 +23,8 @@ struct MockState {
     redirect_to: Option<String>,
     seen_auth_headers: std::sync::Mutex<Vec<Option<String>>>,
     seen_cookie_headers: std::sync::Mutex<Vec<Option<String>>>,
+    seen_referer_headers: std::sync::Mutex<Vec<Option<String>>>,
+    seen_custom_headers: std::sync::Mutex<Vec<Option<String>>>,
     seen_accept_encoding: std::sync::Mutex<Vec<Option<String>>>,
     seen_if_range: std::sync::Mutex<Vec<Option<String>>>,
     seen_range: std::sync::Mutex<Vec<Option<String>>>,
@@ -44,6 +46,8 @@ impl MockState {
             redirect_to: None,
             seen_auth_headers: std::sync::Mutex::new(Vec::new()),
             seen_cookie_headers: std::sync::Mutex::new(Vec::new()),
+            seen_referer_headers: std::sync::Mutex::new(Vec::new()),
+            seen_custom_headers: std::sync::Mutex::new(Vec::new()),
             seen_accept_encoding: std::sync::Mutex::new(Vec::new()),
             seen_if_range: std::sync::Mutex::new(Vec::new()),
             seen_range: std::sync::Mutex::new(Vec::new()),
@@ -101,6 +105,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockState>) -> std::io::R
         .lock()
         .unwrap()
         .push(headers.get("cookie").cloned());
+    state
+        .seen_referer_headers
+        .lock()
+        .unwrap()
+        .push(headers.get("referer").cloned());
+    state
+        .seen_custom_headers
+        .lock()
+        .unwrap()
+        .push(headers.get("x-custom-secret").cloned());
     state
         .seen_accept_encoding
         .lock()
@@ -283,7 +297,7 @@ async fn multi_connection_download_verifies_sha256_and_headers() {
             .iter()
             .any(|v| v.as_deref() == Some("\"v1-strong\""))
     );
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -304,7 +318,10 @@ async fn cross_origin_redirect_strips_authorization_and_cookie() {
     let mut opts = AddDownloadOptions::simple(format!("http://{addr_a}/start.bin"));
     opts.headers
         .insert("Authorization".into(), "Bearer topsecret".into());
+    opts.headers
+        .insert("X-Custom-Secret".into(), "leak-me-not".into());
     opts.cookies = Some("session=abc123".into());
+    opts.referer = Some(format!("http://{addr_a}/private-page?tok=1"));
     let id = engine.add_download(opts).await.unwrap();
 
     assert_eq!(
@@ -312,14 +329,20 @@ async fn cross_origin_redirect_strips_authorization_and_cookie() {
         DownloadState::Completed
     );
 
-    // Origin B (different port => different origin!) must NEVER receive Authorization or Cookie.
+    // Origin B (different port => different origin!) must NEVER receive Authorization, Cookie, Referer, or custom headers.
     for h in origin_b.seen_auth_headers.lock().unwrap().iter() {
         assert!(h.is_none(), "Authorization leaked across origins: {h:?}");
     }
     for c in origin_b.seen_cookie_headers.lock().unwrap().iter() {
         assert!(c.is_none(), "Cookie leaked across origins: {c:?}");
     }
-    engine.shutdown();
+    for r in origin_b.seen_referer_headers.lock().unwrap().iter() {
+        assert!(r.is_none(), "Referer leaked across origins: {r:?}");
+    }
+    for x in origin_b.seen_custom_headers.lock().unwrap().iter() {
+        assert!(x.is_none(), "Custom header leaked across origins: {x:?}");
+    }
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -448,7 +471,7 @@ async fn refresh_expired_link_overlap_check_saves_new_validators_and_precedes_re
             .iter()
             .any(|r| r.as_deref() == Some("bytes=0-262143"))
     );
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -568,7 +591,7 @@ async fn weak_etag_omits_if_range_and_no_validator_pause_restarts_from_zero() {
         saw_warning,
         "expected Warning when restarting without validator"
     );
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -598,7 +621,7 @@ async fn session_only_mode_stores_no_auth_blob_and_sanitizes_url() {
     assert_eq!(rec.sanitized_url, format!("http://{addr}/file.bin"));
     assert!(!rec.sanitized_url.contains("supersecret"));
     assert!(!rec.sanitized_url.contains("alice:secret"));
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -657,5 +680,5 @@ async fn zero_byte_file_and_in_session_retry_overlap() {
             .any(|r| r.as_deref() == Some("bytes=32768-131071")),
         "expected overlap retry range bytes=32768-131071, got {ranges:?}"
     );
-    engine.shutdown();
+    engine.shutdown().await;
 }

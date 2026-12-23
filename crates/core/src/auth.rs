@@ -9,7 +9,17 @@ use std::sync::{Arc, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const AUTH_BLOB_VERSION: u8 = 1;
+const AUTH_BLOB_FIELD_TAG: &[u8] = b"auth_blob";
 const NONCE_LEN: usize = 24;
+
+fn build_aad(download_id: u64, field_tag: &[u8], version: u8) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(1 + 4 + field_tag.len() + 8);
+    aad.push(version);
+    aad.extend_from_slice(&(field_tag.len() as u32).to_le_bytes());
+    aad.extend_from_slice(field_tag);
+    aad.extend_from_slice(&download_id.to_le_bytes());
+    aad
+}
 #[cfg(any(windows, target_os = "linux"))]
 const KEYRING_SERVICE: &str = "afflux";
 #[cfg(any(windows, target_os = "linux"))]
@@ -183,6 +193,7 @@ pub struct AuthStore {
     key: Option<Arc<MasterKey>>,
     session_cache: Arc<RwLock<HashMap<u64, AuthBlob>>>,
     session_notice: Option<String>,
+    key_corrupt: bool,
 }
 
 impl AuthStore {
@@ -192,7 +203,21 @@ impl AuthStore {
                 key: Some(Arc::new(MasterKey(bytes))),
                 session_cache: Arc::new(RwLock::new(HashMap::new())),
                 session_notice: None,
+                key_corrupt: false,
             },
+            Err(KeyError::Corrupt(msg)) => {
+                tracing::error!(
+                    "OS keyring master key is corrupt ({msg}); refusing to overwrite it and falling back to session-only mode"
+                );
+                Self {
+                    key: None,
+                    session_cache: Arc::new(RwLock::new(HashMap::new())),
+                    session_notice: Some(format!(
+                        "Saved OS keyring key is corrupt ({msg}). Existing encrypted logins cannot be decrypted until repaired; new credentials are kept in memory only."
+                    )),
+                    key_corrupt: true,
+                }
+            }
             Err(err) => {
                 tracing::warn!(
                     "No OS keyring available ({err}); running in session-only credential mode"
@@ -203,6 +228,7 @@ impl AuthStore {
                     session_notice: Some(format!(
                         "OS keyring unavailable ({err}); cookies, auth headers, and signed URLs are kept in memory only and will require link refresh after restart."
                     )),
+                    key_corrupt: false,
                 }
             }
         }
@@ -215,6 +241,11 @@ impl AuthStore {
     /// Returns `true` when credentials are kept in RAM only (no persistent keyring key).
     pub fn is_session_only(&self) -> bool {
         self.key.is_none()
+    }
+
+    /// Returns `true` when an existing keyring key was present but corrupt/unreadable.
+    pub fn is_key_corrupt(&self) -> bool {
+        self.key_corrupt
     }
 
     /// Human-readable status notice when running in session-only mode.
@@ -235,7 +266,7 @@ impl AuthStore {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|e| e.to_string())?;
         let cipher = XChaCha20Poly1305::new((&key.0).into());
-        let aad = download_id.to_le_bytes();
+        let aad = build_aad(download_id, AUTH_BLOB_FIELD_TAG, AUTH_BLOB_VERSION);
         let nonce = XNonce::try_from(nonce_bytes.as_slice()).map_err(|e| e.to_string())?;
         let ciphertext = cipher
             .encrypt(
@@ -269,7 +300,7 @@ impl AuthStore {
         let nonce = XNonce::try_from(&data[1..1 + NONCE_LEN]).ok()?;
         let ciphertext = &data[1 + NONCE_LEN..];
         let cipher = XChaCha20Poly1305::new((&key.0).into());
-        let aad = download_id.to_le_bytes();
+        let aad = build_aad(download_id, AUTH_BLOB_FIELD_TAG, data[0]);
         let plaintext = cipher
             .decrypt(
                 &nonce,
@@ -326,6 +357,48 @@ mod tests {
 
         // Wrong download ID fails AAD verification.
         assert!(reloaded.load(8, Some(&encrypted)).is_none());
+
+        // Tampered version byte fails AAD verification on a fresh store (bypassing RAM cache).
+        let mut tampered = encrypted.clone();
+        tampered[0] = AUTH_BLOB_VERSION + 1;
+        let fresh = AuthStore::from_provider(&provider);
+        assert!(fresh.load(7, Some(&tampered)).is_none());
+
+        // Wrong field tag fails AAD verification.
+        let cipher = XChaCha20Poly1305::new((&[0x42u8; 32]).into());
+        let nonce = XNonce::try_from(&encrypted[1..1 + NONCE_LEN]).unwrap();
+        let wrong_aad = build_aad(7, b"other_field", AUTH_BLOB_VERSION);
+        assert!(
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: &encrypted[1 + NONCE_LEN..],
+                        aad: &wrong_aad,
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn corrupt_key_sets_distinct_flag_and_notice() {
+        struct CorruptKeyProvider;
+        impl KeyProvider for CorruptKeyProvider {
+            fn load_or_create_key(&self) -> Result<[u8; 32], KeyError> {
+                Err(KeyError::Corrupt("bad hex length".into()))
+            }
+        }
+        let store = AuthStore::from_provider(&CorruptKeyProvider);
+        assert!(store.is_session_only());
+        assert!(store.is_key_corrupt());
+        assert!(
+            store
+                .session_only_notice()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("corrupt")
+        );
     }
 
     #[test]
