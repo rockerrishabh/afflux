@@ -1,0 +1,19 @@
+[package]
+name = "afflux-android"
+description = "UniFFI Rust bridge exposing afflux-core to the Afflux Android app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "afflux_android"
+
+[dependencies]
+afflux-core.workspace = true
+
+[lints]
+workspace = true

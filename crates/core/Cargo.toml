@@ -1,0 +1,20 @@
+[package]
+name = "afflux-core"
+description = "Core download engine, SQLite persistence, and protocol traits for Afflux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+media = []
+torrent = []
+ftp = []
+
+[dependencies]
+
+[lints]
+workspace = true

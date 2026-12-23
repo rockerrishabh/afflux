@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/ipc",
+    "apps/daemon",
+    "apps/tray",
+    "apps/cli",
+    "apps/nmh",
+    "apps/desktop",
+    "apps/android/rust",
+]
+default-members = [
+    "crates/core",
+    "crates/ipc",
+    "apps/daemon",
+    "apps/tray",
+    "apps/cli",
+    "apps/nmh",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "GPL-3.0-only"
+repository = "https://github.com/rockerrishabh/afflux"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+# Internal crates (ipc has zero dependency on core; core has zero dependency on UI/Android)
+afflux-core = { path = "crates/core" }
+afflux-ipc = { path = "crates/ipc" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a crash, data corruption, or incorrect download behavior
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - afflux-core (engine / DB)
+        - afflux-ipc
+        - affluxd (daemon)
+        - afflux-tray
+        - afflux-cli
+        - afflux-nmh
+        - afflux-desktop (Slint UI)
+        - afflux-android
+        - Browser extension (Chromium / Firefox)
+        - Build / CI / Installer
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS / Version
+      placeholder: e.g. Windows 11 24H2, Ubuntu 26.04 Wayland, Android 15
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: Do NOT include private cookies, auth headers, or signed URL tokens.
+    validations:
+      required: true

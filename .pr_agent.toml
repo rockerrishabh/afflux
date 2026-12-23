@@ -1,0 +1,19 @@
+# Minimal Qodo (PR-Agent) configuration for the trial period.
+# Re-evaluate around 2027-01-03. Keep Qodo advisory only (never a required check).
+
+[pr_reviewer]
+require_score_review = false
+require_tests_review = true
+require_security_review = true
+extra_instructions = """
+Focus on real bugs and security issues in this Rust download manager:
+- IPC / Native Messaging boundary (afflux-nmh command allowlist, BrowserDownloadView redaction, 4B LE framing, <1 MiB response limit, Windows SID-named pipe + DACL + client server-SID check, Unix 0700/0600 + SO_PEERCRED, CREATE_BREAKAWAY_FROM_JOB + null stdio).
+- Download durability (flush + sync_data BEFORE SQLite checkpoint; Linux parent-dir fsync after rename; sanitized url column without query/userinfo; OS-keyring encrypted auth_blob with session-only fallback).
+- HTTP correctness (.http1_only(), Accept-Encoding: identity, strict RFC 9110 §13.1.5 If-Range, per-segment validation, overlap-checked link refresh updating validators, scoped no-validator restart).
+- Avoid noisy style nits already enforced by rustfmt and clippy (-D warnings).
+"""
+
+[pr_code_suggestions]
+extra_instructions = """
+Prioritize high-impact correctness, crash-safety, and security fixes over cosmetic refactors.
+"""

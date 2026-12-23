@@ -1,0 +1,6 @@
+/target
+.gradle/
+build/
+local.properties
+*.jks
+/ROADMAP.md
