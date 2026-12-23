@@ -522,8 +522,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn unix_bind_rejects_regular_file_and_active_listener() {
+    #[tokio::test]
+    async fn unix_bind_rejects_regular_file_and_active_listener() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -553,8 +553,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn unix_drop_does_not_unlink_replaced_socket() {
+    #[tokio::test]
+    async fn unix_drop_does_not_unlink_replaced_socket() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
