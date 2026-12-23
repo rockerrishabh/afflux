@@ -1,3 +1,443 @@
-fn main() {
-    println!("afflux-cli (ipc=v{})", afflux_ipc::PROTOCOL_VERSION);
+use afflux_ipc::{
+    AddDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadState, Envelope,
+    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
+    ResponsePayload, default_endpoint, read_json, write_json,
+};
+use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const NMH_HOST_NAME: &str = "io.afflux.nmh";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "afflux-cli",
+    version,
+    about = "Command-line IPC client for affluxd"
+)]
+struct Cli {
+    /// Override the IPC endpoint (named pipe on Windows, Unix socket on Linux).
+    #[arg(long, global = true)]
+    endpoint: Option<String>,
+
+    /// Emit raw JSON responses.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Check daemon connectivity.
+    Ping,
+    /// Add a new HTTP/HTTPS download.
+    Add {
+        url: String,
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        connections: Option<u8>,
+        #[arg(long)]
+        cookie: Option<String>,
+        #[arg(long)]
+        referer: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// List downloads (paginated).
+    List {
+        #[arg(long)]
+        cursor: Option<u64>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Show status for a single download ID.
+    Status { id: u64 },
+    /// Pause a download.
+    Pause { id: u64 },
+    /// Resume a download.
+    Resume { id: u64 },
+    /// Cancel a download and remove its `.part` file.
+    Cancel { id: u64 },
+    /// Replace the URL/credentials of an expired paused or failed download.
+    RefreshLink {
+        id: u64,
+        url: String,
+        #[arg(long)]
+        cookie: Option<String>,
+        #[arg(long)]
+        referer: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// Pause all active downloads.
+    PauseAll,
+    /// Resume all paused downloads.
+    ResumeAll,
+    /// Gracefully shut down affluxd.
+    Shutdown,
+    /// Generate/register Native Messaging host manifests for Chrome, Edge, and Firefox.
+    RegisterNmh {
+        #[arg(long)]
+        nmh_bin: Option<PathBuf>,
+        #[arg(long)]
+        chrome_id: Option<String>,
+        #[arg(long)]
+        edge_id: Option<String>,
+        #[arg(long)]
+        firefox_id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn parse_state(s: &str) -> Result<DownloadState, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "queued" => Ok(DownloadState::Queued),
+        "probing" => Ok(DownloadState::Probing),
+        "downloading" => Ok(DownloadState::Downloading),
+        "paused" => Ok(DownloadState::Paused),
+        "completed" => Ok(DownloadState::Completed),
+        "failed" => Ok(DownloadState::Failed),
+        "canceled" => Ok(DownloadState::Canceled),
+        "remote_changed" => Ok(DownloadState::RemoteChanged),
+        _ => Err(format!("unknown download state: {s}")),
+    }
+}
+
+async fn send_command(endpoint: &str, command: Command) -> Result<ResponsePayload, String> {
+    let mut stream = IpcStream::connect(endpoint)
+        .await
+        .map_err(|e| format!("failed to connect to affluxd at {endpoint}: {e}"))?;
+
+    let hs = Envelope::Request {
+        v: PROTOCOL_VERSION,
+        id: 1,
+        command: Command::Handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client: ClientKind::Cli,
+            client_version: env!("CARGO_PKG_VERSION").into(),
+        }),
+    };
+    write_json(&mut stream, &hs, DEFAULT_MAX_FRAME_SIZE)
+        .await
+        .map_err(|e| format!("handshake write failed: {e}"))?;
+    match read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE)
+        .await
+        .map_err(|e| format!("handshake read failed: {e}"))?
+    {
+        Some(Envelope::Response {
+            payload: ResponsePayload::Handshake(_),
+            ..
+        }) => {}
+        Some(Envelope::Response {
+            payload: ResponsePayload::Error(err),
+            ..
+        }) => {
+            return Err(format!(
+                "handshake rejected ({:?}): {}",
+                err.code, err.message
+            ));
+        }
+        _ => return Err("unexpected handshake response".into()),
+    }
+
+    let req = Envelope::Request {
+        v: PROTOCOL_VERSION,
+        id: 2,
+        command,
+    };
+    write_json(&mut stream, &req, DEFAULT_MAX_FRAME_SIZE)
+        .await
+        .map_err(|e| format!("request write failed: {e}"))?;
+    match read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE)
+        .await
+        .map_err(|e| format!("response read failed: {e}"))?
+    {
+        Some(Envelope::Response { payload, .. }) => Ok(payload),
+        _ => Err("daemon closed connection without responding".into()),
+    }
+}
+
+fn default_nmh_bin() -> PathBuf {
+    let name = if cfg!(windows) {
+        "afflux-nmh.exe"
+    } else {
+        "afflux-nmh"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn register_nmh(
+    nmh_bin: PathBuf,
+    chrome_id: Option<String>,
+    edge_id: Option<String>,
+    firefox_id: Option<String>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let mut chromium_origins = Vec::new();
+    if let Some(id) = chrome_id {
+        chromium_origins.push(format!("chrome-extension://{id}/"));
+    }
+    if let Some(id) = edge_id {
+        chromium_origins.push(format!("chrome-extension://{id}/"));
+    }
+
+    if !chromium_origins.is_empty() {
+        let manifest = serde_json::json!({
+            "name": NMH_HOST_NAME,
+            "description": "Afflux Download Manager Native Messaging Host",
+            "path": nmh_bin.to_string_lossy(),
+            "type": "stdio",
+            "allowed_origins": chromium_origins,
+        });
+        let pretty = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        if dry_run {
+            println!("=== Chromium NMH manifest ===\n{pretty}");
+        } else {
+            write_nmh_manifest_targets("chromium", &pretty)?;
+        }
+    }
+
+    if let Some(gecko_id) = firefox_id {
+        let manifest = serde_json::json!({
+            "name": NMH_HOST_NAME,
+            "description": "Afflux Download Manager Native Messaging Host",
+            "path": nmh_bin.to_string_lossy(),
+            "type": "stdio",
+            "allowed_extensions": [gecko_id],
+        });
+        let pretty = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        if dry_run {
+            println!("=== Firefox NMH manifest ===\n{pretty}");
+        } else {
+            write_nmh_manifest_targets("firefox", &pretty)?;
+        }
+    }
+
+    if chromium_origins.is_empty() && !dry_run {
+        println!(
+            "Tip: pass --chrome-id / --edge-id / --firefox-id to generate browser-specific manifests."
+        );
+    }
+    Ok(())
+}
+
+fn write_nmh_manifest_targets(browser: &str, json: &str) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "could not determine home directory".to_string())?;
+
+    #[cfg(unix)]
+    let targets = match browser {
+        "firefox" => vec![home.join(".mozilla/native-messaging-hosts")],
+        _ => vec![
+            home.join(".config/google-chrome/NativeMessagingHosts"),
+            home.join(".config/chromium/NativeMessagingHosts"),
+            home.join(".config/microsoft-edge/NativeMessagingHosts"),
+        ],
+    };
+    #[cfg(windows)]
+    let targets = vec![home.join("AppData/Local/Afflux/nmh").join(browser)];
+
+    for dir in targets {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let path = dir.join(format!("{NMH_HOST_NAME}.json"));
+        std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote NMH manifest: {}", path.display());
+        #[cfg(windows)]
+        register_windows_registry_keys(browser, &path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_windows_registry_keys(
+    browser: &str,
+    manifest_path: &std::path::Path,
+) -> Result<(), String> {
+    let abs = std::fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    let abs_str = abs.to_string_lossy();
+    let keys: &[&str] = match browser {
+        "firefox" => &[r"HKCU\Software\Mozilla\NativeMessagingHosts"],
+        _ => &[
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
+            r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts",
+        ],
+    };
+    for root in keys {
+        let full_key = format!(r"{root}\{NMH_HOST_NAME}");
+        let status = std::process::Command::new("reg")
+            .args([
+                "add", &full_key, "/ve", "/t", "REG_SZ", "/d", &abs_str, "/f",
+            ])
+            .status()
+            .map_err(|e| format!("failed to run reg.exe for {full_key}: {e}"))?;
+        if !status.success() {
+            return Err(format!("reg add failed for {full_key} (status {status})"));
+        }
+        println!("Registered HKCU key: {full_key}");
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cli = Cli::parse();
+    let endpoint = cli.endpoint.unwrap_or_else(default_endpoint);
+
+    let command = match cli.cmd {
+        Cmd::Ping => Command::Ping,
+        Cmd::Add {
+            url,
+            output_dir,
+            filename,
+            connections,
+            cookie,
+            referer,
+            user_agent,
+        } => Command::AddDownload(AddDownloadRequest {
+            url,
+            output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
+            filename,
+            connections,
+            overwrite_mode: None,
+            post_action: None,
+            headers: BTreeMap::new(),
+            cookies: cookie,
+            referer,
+            user_agent,
+        }),
+        Cmd::List {
+            cursor,
+            limit,
+            state,
+        } => {
+            let filter = match state {
+                Some(s) => match parse_state(&s) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            Command::ListDownloads(ListDownloadsRequest {
+                cursor,
+                limit: Some(limit),
+                filter,
+            })
+        }
+        Cmd::Status { id } => Command::GetDownload { id },
+        Cmd::Pause { id } => Command::PauseDownload { id },
+        Cmd::Resume { id } => Command::ResumeDownload { id },
+        Cmd::Cancel { id } => Command::CancelDownload { id },
+        Cmd::RefreshLink {
+            id,
+            url,
+            cookie,
+            referer,
+            user_agent,
+        } => Command::RefreshDownloadUrl(RefreshDownloadUrlRequest {
+            id,
+            url,
+            headers: BTreeMap::new(),
+            cookies: cookie,
+            referer,
+            user_agent,
+        }),
+        Cmd::PauseAll => Command::PauseAll,
+        Cmd::ResumeAll => Command::ResumeAll,
+        Cmd::Shutdown => Command::Shutdown,
+        Cmd::RegisterNmh {
+            nmh_bin,
+            chrome_id,
+            edge_id,
+            firefox_id,
+            dry_run,
+        } => {
+            let bin = nmh_bin.unwrap_or_else(default_nmh_bin);
+            if let Err(err) = register_nmh(bin, chrome_id, edge_id, firefox_id, dry_run) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    };
+
+    let payload = match send_command(&endpoint, command).await {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        if matches!(payload, ResponsePayload::Error(_)) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    match payload {
+        ResponsePayload::Pong => println!("pong"),
+        ResponsePayload::Ok => println!("ok"),
+        ResponsePayload::Handshake(hs) => {
+            println!(
+                "connected (affluxd {}, ipc=v{})",
+                hs.daemon_version, hs.protocol_version
+            )
+        }
+        ResponsePayload::Download(info) => {
+            let total = info
+                .total_bytes
+                .map(|t| format!("{t} B"))
+                .unwrap_or_else(|| "unknown".into());
+            println!(
+                "#{} [{:?}] {} ({}) — {}/{}",
+                info.id, info.state, info.filename, info.host, info.downloaded_bytes, total
+            );
+        }
+        ResponsePayload::DownloadList {
+            downloads,
+            next_cursor,
+        } => {
+            if downloads.is_empty() {
+                println!("(no downloads)");
+            }
+            for info in downloads {
+                let total = info
+                    .total_bytes
+                    .map(|t| format!("{t}"))
+                    .unwrap_or_else(|| "?".into());
+                println!(
+                    "#{} [{:?}] {} ({}) {}/{}",
+                    info.id, info.state, info.filename, info.host, info.downloaded_bytes, total
+                );
+            }
+            if let Some(next) = next_cursor {
+                println!("next_cursor={next}");
+            }
+        }
+        ResponsePayload::Error(err) => {
+            eprintln!("error ({:?}): {}", err.code, err.message);
+            std::process::exit(1);
+        }
+    }
 }

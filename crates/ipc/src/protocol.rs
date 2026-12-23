@@ -135,6 +135,8 @@ pub enum Command {
     PauseDownload { id: u64 },
     ResumeDownload { id: u64 },
     CancelDownload { id: u64 },
+    PauseAll,
+    ResumeAll,
     GetDownload { id: u64 },
     ListDownloads(ListDownloadsRequest),
     SubscribeEvents,
@@ -351,6 +353,11 @@ pub enum DownloadEvent {
         id: u64,
         total_bytes: u64,
     },
+    /// Emitted when a subscriber's bounded broadcast queue lags and drops events;
+    /// clients should refresh their view via paginated `ListDownloads`.
+    ResyncRequired {
+        skipped: u64,
+    },
 }
 
 /// Browser-safe event pushed by `afflux-nmh` (omits filesystem paths and detailed error strings).
@@ -375,6 +382,9 @@ pub enum BrowserEvent {
     Completed {
         id: u64,
         total_bytes: u64,
+    },
+    ResyncRequired {
+        skipped: u64,
     },
 }
 
@@ -411,6 +421,7 @@ impl From<&DownloadEvent> for BrowserEvent {
                 id: *id,
                 total_bytes: *total_bytes,
             },
+            DownloadEvent::ResyncRequired { skipped } => Self::ResyncRequired { skipped: *skipped },
         }
     }
 }
@@ -687,6 +698,15 @@ mod tests {
             Some("report.pdf")
         );
         assert_eq!(sanitize_filename_hint("..."), None);
+    }
+
+    #[test]
+    fn browser_event_projects_resync_required() {
+        let ev = DownloadEvent::ResyncRequired { skipped: 42 };
+        let projected = BrowserEvent::from(&ev);
+        let json = serde_json::to_string(&projected).unwrap();
+        assert!(json.contains("resync_required"));
+        assert!(json.contains("42"));
     }
 
     #[test]

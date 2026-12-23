@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DbDurability {
@@ -96,6 +96,7 @@ pub struct DownloadRecord {
     pub error_message: Option<String>,
     pub speed_limit_bps: u64,
     pub auth_blob: Option<Vec<u8>>,
+    pub has_auth_data: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -113,6 +114,7 @@ pub struct NewDownloadRow {
     pub priority: i32,
     pub expected_checksum: Option<ExpectedChecksum>,
     pub speed_limit_bps: u64,
+    pub has_auth_data: bool,
 }
 
 pub struct ProbeMetadataUpdate {
@@ -134,6 +136,7 @@ pub struct RefreshValidatorsUpdate {
     pub sanitized_url: String,
     pub host: String,
     pub auth_blob: Option<Vec<u8>>,
+    pub has_auth_data: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub server_date: Option<String>,
@@ -488,6 +491,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 error_message TEXT,
                 speed_limit_bps INTEGER NOT NULL DEFAULT 0,
                 auth_blob BLOB,
+                has_auth_data INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -501,7 +505,14 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 PRIMARY KEY (download_id, idx)
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
-            PRAGMA user_version = 1;",
+            PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    } else if version == 1 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE downloads ADD COLUMN has_auth_data INTEGER NOT NULL DEFAULT 1;
+             PRAGMA user_version = 2;",
         )?;
         tx.commit()?;
     }
@@ -582,12 +593,13 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                 let _ = reply.send(
                     conn.execute(
                         "UPDATE downloads
-                         SET url = ?1, host = ?2, auth_blob = ?3, etag = ?4, last_modified = ?5, server_date = ?6, updated_at_ms = ?7
-                         WHERE id = ?8",
+                         SET url = ?1, host = ?2, auth_blob = ?3, has_auth_data = ?4, etag = ?5, last_modified = ?6, server_date = ?7, updated_at_ms = ?8
+                         WHERE id = ?9",
                         params![
                             crate::redact::sanitize_url_for_storage(&update.sanitized_url),
                             update.host,
                             update.auth_blob,
+                            i64::from(update.has_auth_data),
                             update.etag,
                             update.last_modified,
                             update.server_date,
@@ -623,8 +635,8 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
     conn.execute(
         "INSERT INTO downloads (
             url, host, filename, filename_locked, output_dir, category, conflict_mode, state,
-            connections, priority, expected_checksum, speed_limit_bps, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             clean_url,
             row.host,
@@ -638,6 +650,7 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
             row.priority,
             checksum,
             row.speed_limit_bps as i64,
+            i64::from(row.has_auth_data),
             ts
         ],
     )?;
@@ -698,8 +711,9 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         error_message: r.get(21)?,
         speed_limit_bps: r.get::<_, i64>(22)? as u64,
         auth_blob: r.get(23)?,
-        created_at_ms: r.get(24)?,
-        updated_at_ms: r.get(25)?,
+        has_auth_data: r.get::<_, i64>(24)? != 0,
+        created_at_ms: r.get(25)?,
+        updated_at_ms: r.get(26)?,
         segments: Vec::new(),
     })
 }
@@ -708,7 +722,7 @@ const SELECT_DOWNLOAD_COLS: &str =
     "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
-    speed_limit_bps, auth_blob, created_at_ms, updated_at_ms";
+    speed_limit_bps, auth_blob, has_auth_data, created_at_ms, updated_at_ms";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -907,9 +921,69 @@ mod tests {
             err,
             CoreError::SchemaTooNew {
                 found: 99,
-                supported: 1
+                supported: CURRENT_SCHEMA_VERSION
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_database_adding_has_auth_data_default_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("afflux.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_locked INTEGER NOT NULL DEFAULT 0,
+                    output_dir TEXT NOT NULL,
+                    final_path TEXT,
+                    part_path TEXT,
+                    category TEXT NOT NULL,
+                    conflict_mode TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    server_date TEXT,
+                    expected_checksum TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    auth_blob BLOB,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE segments (
+                    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                    idx INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (download_id, idx)
+                );
+                INSERT INTO downloads (url, host, filename, output_dir, category, conflict_mode, state, created_at_ms, updated_at_ms)
+                VALUES ('https://example.com/old.bin', 'example.com', 'old.bin', '/tmp', 'General', '\"auto_rename\"', 'paused', 0, 0);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(dir.path(), DbDurability::Normal).unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), CURRENT_SCHEMA_VERSION);
+        let rec = db.get_download(1).await.unwrap().unwrap();
+        assert!(
+            rec.has_auth_data,
+            "migrated v1 rows must fail closed (has_auth_data = true)"
+        );
+        db.shutdown();
     }
 
     #[tokio::test]
@@ -930,6 +1004,7 @@ mod tests {
                 priority: 0,
                 expected_checksum: None,
                 speed_limit_bps: 0,
+                has_auth_data: true,
             })
             .await
             .unwrap();
@@ -946,6 +1021,7 @@ mod tests {
                 priority: 0,
                 expected_checksum: None,
                 speed_limit_bps: 0,
+                has_auth_data: false,
             })
             .await
             .unwrap();

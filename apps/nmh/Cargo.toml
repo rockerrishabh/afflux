@@ -10,6 +10,18 @@ publish = false
 
 [dependencies]
 afflux-ipc.workspace = true
+clap.workspace = true
+directories.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
 
 [lints]
 workspace = true

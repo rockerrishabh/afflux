@@ -1,7 +1,655 @@
-fn main() {
-    println!(
-        "affluxd (engine={}, ipc=v{})",
-        afflux_core::ENGINE_NAME,
-        afflux_ipc::PROTOCOL_VERSION
+use afflux_core::{
+    AddDownloadOptions, CoreError, DbDurability, DownloadEngine, DownloadRecord,
+    DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
+    RefreshLinkRequest, redact_urls_in_text,
+};
+use afflux_ipc::{
+    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadEvent, DownloadInfo, DownloadState,
+    Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream, PROTOCOL_VERSION,
+    ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh, read_json,
+    sanitize_browser_add_request, write_json,
+};
+use clap::Parser;
+use directories::{ProjectDirs, UserDirs};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, watch};
+use tracing_subscriber::fmt::MakeWriter;
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_ROTATED_LOGS: usize = 3;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "affluxd",
+    version,
+    about = "Headless background download daemon for Afflux"
+)]
+struct Args {
+    /// Override the per-user IPC endpoint (named pipe on Windows, Unix socket on Linux).
+    #[arg(long)]
+    endpoint: Option<String>,
+
+    /// Override the data directory holding afflux.db, afflux.lock, and logs.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Override the default download output directory.
+    #[arg(long)]
+    download_dir: Option<PathBuf>,
+
+    /// Maximum concurrent active downloads.
+    #[arg(long, default_value_t = 3)]
+    max_concurrent: usize,
+
+    /// Global speed limit in bytes per second (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    speed_limit: u64,
+
+    /// Optional proxy URL (http://, https://, or socks5://).
+    #[arg(long)]
+    proxy: Option<String>,
+
+    /// Use SQLite synchronous = FULL for maximum crash durability.
+    #[arg(long)]
+    full_sync: bool,
+
+    /// Use in-memory/ephemeral session-only auth (skip OS keyring lookup).
+    #[arg(long)]
+    session_only_auth: bool,
+}
+
+/// Redacting rotating file writer so logs never store unredacted URL tokens or credentials.
+#[derive(Clone)]
+struct RedactingRotatingLog {
+    path: PathBuf,
+    inner: Arc<Mutex<File>>,
+}
+
+impl RedactingRotatingLog {
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("affluxd.log");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(Self {
+            path,
+            inner: Arc::new(Mutex::new(file)),
+        })
+    }
+
+    fn rotate_if_needed(&self, file: &mut File) {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < MAX_LOG_BYTES {
+            return;
+        }
+        for i in (1..MAX_ROTATED_LOGS).rev() {
+            let src = self.path.with_extension(format!("log.{i}"));
+            let dst = self.path.with_extension(format!("log.{}", i + 1));
+            if src.exists() {
+                let _ = fs::rename(src, dst);
+            }
+        }
+        let rotated = self.path.with_extension("log.1");
+        let _ = fs::rename(&self.path, rotated);
+        if let Ok(fresh) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            *file = fresh;
+        }
+    }
+}
+
+struct RedactingWriter {
+    log: RedactingRotatingLog,
+}
+
+impl Write for RedactingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let safe = redact_urls_in_text(&text);
+        let mut file = self
+            .log
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        self.log.rotate_if_needed(&mut file);
+        file.write_all(safe.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut file) = self.log.inner.lock() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for RedactingRotatingLog {
+    type Writer = RedactingWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter { log: self.clone() }
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    ProjectDirs::from("io", "afflux", "afflux")
+        .map(|p| p.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("afflux"))
+}
+
+fn default_download_dir() -> PathBuf {
+    UserDirs::new()
+        .and_then(|u| u.download_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::temp_dir().join("afflux-downloads"))
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() {
+    let args = Args::parse();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let download_dir = args.download_dir.unwrap_or_else(default_download_dir);
+    let endpoint = args.endpoint.unwrap_or_else(default_endpoint);
+
+    if let Ok(log_writer) = RedactingRotatingLog::open(&data_dir.join("logs")) {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log_writer)
+            .try_init();
+    }
+
+    let mut config = EngineConfig::new(data_dir, download_dir);
+    config.max_concurrent = args.max_concurrent.max(1);
+    config.global_speed_limit_bps = args.speed_limit;
+    config.proxy_url = args.proxy;
+    config.durability = if args.full_sync {
+        DbDurability::Full
+    } else {
+        DbDurability::Normal
+    };
+
+    let engine = if args.session_only_auth {
+        DownloadEngine::open_with_auth(
+            config,
+            afflux_core::AuthStore::from_provider(&afflux_core::UnavailableKeyProvider),
+        )
+    } else {
+        DownloadEngine::open(config)
+    };
+    let engine = match engine {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::error!("Failed to start affluxd engine: {err}");
+            eprintln!("affluxd failed to start: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(notice) = engine.session_only_notice() {
+        tracing::warn!("{notice}");
+    }
+
+    let mut listener = match IpcListener::bind(&endpoint) {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!("Failed to bind IPC endpoint {endpoint}: {err}");
+            eprintln!("affluxd failed to bind IPC endpoint {endpoint}: {err}");
+            engine.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    match engine.resume_pending_on_startup().await {
+        Ok(n) if n > 0 => tracing::info!("Auto-resumed {n} pending download(s) on startup"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!("Failed to auto-resume pending downloads: {err}"),
+    }
+
+    tracing::info!(
+        "affluxd listening on {endpoint} (engine={}, ipc=v{PROTOCOL_VERSION})",
+        afflux_core::ENGINE_NAME
     );
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(stream) => {
+                        let eng = engine.clone();
+                        let stx = shutdown_tx.clone();
+                        tokio::spawn(handle_client(stream, eng, stx));
+                    }
+                    Err(err) => {
+                        tracing::warn!("IPC accept error: {err}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::info!("affluxd shutting down gracefully");
+    drop(listener);
+    engine.shutdown().await;
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn handle_client(
+    stream: IpcStream,
+    engine: DownloadEngine,
+    shutdown_tx: watch::Sender<bool>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Envelope>(32);
+
+    // Dedicated reader task ensures `read_json` is NEVER dropped mid-frame inside `tokio::select!`.
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(env)) =
+            read_json::<_, Envelope>(&mut reader, DEFAULT_MAX_FRAME_SIZE).await
+        {
+            if cmd_tx.send(env).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut client_kind: Option<ClientKind> = None;
+    let mut event_rx: Option<broadcast::Receiver<EngineEvent>> = None;
+
+    loop {
+        if let Some(ref mut rx) = event_rx {
+            tokio::select! {
+                ev_res = rx.recv() => {
+                    match ev_res {
+                        Ok(ev) => {
+                            if let Some(ipc_ev) = map_event(&ev, &engine).await {
+                                let env = Envelope::event(ipc_ev);
+                                if write_json(&mut writer, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "IPC event subscriber lagged; sending resync_required");
+                            let env = Envelope::event(DownloadEvent::ResyncRequired { skipped });
+                            if write_json(&mut writer, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                maybe_env = cmd_rx.recv() => {
+                    match maybe_env {
+                        Some(env) => {
+                            let Some(reply) = process_envelope(
+                                env,
+                                &mut client_kind,
+                                &mut event_rx,
+                                &engine,
+                                &shutdown_tx,
+                            ).await else {
+                                continue;
+                            };
+                            if write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        } else {
+            match cmd_rx.recv().await {
+                Some(env) => {
+                    if let Some(reply) = process_envelope(
+                        env,
+                        &mut client_kind,
+                        &mut event_rx,
+                        &engine,
+                        &shutdown_tx,
+                    )
+                    .await
+                        && write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE)
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    reader_task.abort();
+}
+
+async fn process_envelope(
+    env: Envelope,
+    client_kind: &mut Option<ClientKind>,
+    event_rx: &mut Option<broadcast::Receiver<EngineEvent>>,
+    engine: &DownloadEngine,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Option<Envelope> {
+    let Envelope::Request { v, id, command } = env else {
+        return None;
+    };
+
+    if v != PROTOCOL_VERSION {
+        return Some(Envelope::response_err(
+            id,
+            ErrorCode::VersionMismatch,
+            format!("expected protocol v{PROTOCOL_VERSION}, got v{v}"),
+        ));
+    }
+
+    if let Command::Handshake(hs) = command {
+        if hs.protocol_version != PROTOCOL_VERSION {
+            return Some(Envelope::response_err(
+                id,
+                ErrorCode::VersionMismatch,
+                format!(
+                    "expected protocol v{PROTOCOL_VERSION}, got v{}",
+                    hs.protocol_version
+                ),
+            ));
+        }
+        *client_kind = Some(hs.client);
+        return Some(Envelope::response_ok(
+            id,
+            ResponsePayload::Handshake(HandshakeResponse {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+            }),
+        ));
+    }
+
+    let Some(kind) = *client_kind else {
+        return Some(Envelope::response_err(
+            id,
+            ErrorCode::HandshakeRequired,
+            "send Handshake before issuing commands",
+        ));
+    };
+
+    // Defense-in-depth: also enforce the NMH allowlist inside affluxd itself.
+    if kind == ClientKind::Nmh && !is_allowed_for_nmh(&command) {
+        return Some(Envelope::response_err(
+            id,
+            ErrorCode::Forbidden,
+            "command not permitted for browser extension clients",
+        ));
+    }
+
+    match command {
+        Command::Handshake(_) => unreachable!(),
+        Command::Ping => Some(Envelope::response_ok(id, ResponsePayload::Pong)),
+        Command::AddDownload(raw_req) => {
+            let req = if kind == ClientKind::Nmh {
+                sanitize_browser_add_request(raw_req)
+            } else {
+                raw_req
+            };
+            let opts = AddDownloadOptions {
+                url: req.url,
+                output_dir: req.output_dir.map(PathBuf::from),
+                filename: req.filename,
+                connections: req.connections,
+                conflict_mode: map_conflict_mode(req.overwrite_mode),
+                priority: 0,
+                expected_checksum: None,
+                speed_limit_bps: 0,
+                headers: req.headers,
+                cookies: req.cookies,
+                referer: req.referer,
+                user_agent: req.user_agent,
+            };
+            match engine.add_download(opts).await {
+                Ok(dl_id) => match engine.get(dl_id).await {
+                    Ok(Some(rec)) => Some(Envelope::response_ok(
+                        id,
+                        ResponsePayload::Download(map_record(rec)),
+                    )),
+                    _ => Some(Envelope::response_err(
+                        id,
+                        ErrorCode::Internal,
+                        "download created but could not be loaded",
+                    )),
+                },
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::RefreshDownloadUrl(req) => {
+            match engine
+                .refresh_link(RefreshLinkRequest {
+                    id: req.id,
+                    url: req.url,
+                    headers: req.headers,
+                    cookies: req.cookies,
+                    referer: req.referer,
+                    user_agent: req.user_agent,
+                })
+                .await
+            {
+                Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::PauseDownload { id: dl_id } => match engine.pause(dl_id).await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ResumeDownload { id: dl_id } => match engine.resume(dl_id).await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::CancelDownload { id: dl_id } => match engine.cancel(dl_id).await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::PauseAll => match engine.pause_all().await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ResumeAll => match engine.resume_all().await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::GetDownload { id: dl_id } => match engine.get(dl_id).await {
+            Ok(Some(rec)) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::Download(map_record(rec)),
+            )),
+            Ok(None) => Some(Envelope::response_err(
+                id,
+                ErrorCode::NotFound,
+                format!("download {dl_id} not found"),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ListDownloads(req) => {
+            let filter = req.filter.map(map_state_to_core);
+            match engine.list(req.cursor, req.effective_limit(), filter).await {
+                Ok((rows, next_cursor)) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::DownloadList {
+                        downloads: rows.into_iter().map(map_record).collect(),
+                        next_cursor,
+                    },
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::SubscribeEvents => {
+            *event_rx = Some(engine.subscribe());
+            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+        }
+        Command::Shutdown => {
+            let _ = shutdown_tx.send(true);
+            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+        }
+    }
+}
+
+fn map_conflict_mode(mode: Option<afflux_ipc::OverwriteMode>) -> afflux_core::ConflictMode {
+    match mode {
+        Some(afflux_ipc::OverwriteMode::Overwrite) => afflux_core::ConflictMode::Overwrite,
+        Some(afflux_ipc::OverwriteMode::Skip) => afflux_core::ConflictMode::Skip,
+        _ => afflux_core::ConflictMode::AutoRename,
+    }
+}
+
+fn map_state(state: CoreState) -> DownloadState {
+    match state {
+        CoreState::Queued => DownloadState::Queued,
+        CoreState::Probing => DownloadState::Probing,
+        CoreState::Downloading => DownloadState::Downloading,
+        CoreState::Paused => DownloadState::Paused,
+        CoreState::Completed => DownloadState::Completed,
+        CoreState::Failed => DownloadState::Failed,
+        CoreState::Canceled => DownloadState::Canceled,
+        CoreState::RemoteChanged => DownloadState::RemoteChanged,
+    }
+}
+
+fn map_state_to_core(state: DownloadState) -> CoreState {
+    match state {
+        DownloadState::Queued => CoreState::Queued,
+        DownloadState::Probing => CoreState::Probing,
+        DownloadState::Downloading => CoreState::Downloading,
+        DownloadState::Paused => CoreState::Paused,
+        DownloadState::Completed => CoreState::Completed,
+        DownloadState::Failed => CoreState::Failed,
+        DownloadState::Canceled => CoreState::Canceled,
+        DownloadState::RemoteChanged => CoreState::RemoteChanged,
+    }
+}
+
+fn map_err_code(code: CoreErrorCode) -> ErrorCode {
+    match code {
+        CoreErrorCode::ExpiredLink => ErrorCode::ExpiredLink,
+        CoreErrorCode::DiskFull => ErrorCode::DiskFull,
+        CoreErrorCode::PermissionDenied => ErrorCode::PermissionDenied,
+        CoreErrorCode::TlsError => ErrorCode::TlsError,
+        CoreErrorCode::RemoteChanged => ErrorCode::RemoteChanged,
+        CoreErrorCode::NetworkTimeout => ErrorCode::NetworkTimeout,
+        CoreErrorCode::NotFound => ErrorCode::NotFound,
+        CoreErrorCode::InvalidRequest => ErrorCode::InvalidRequest,
+        _ => ErrorCode::Internal,
+    }
+}
+
+fn map_core_err(id: u64, err: CoreError) -> Envelope {
+    Envelope::response_err(id, map_err_code(err.code()), err.to_string())
+}
+
+fn map_record(rec: DownloadRecord) -> DownloadInfo {
+    DownloadInfo {
+        id: rec.id,
+        host: rec.host,
+        filename: rec.filename,
+        state: map_state(rec.state),
+        total_bytes: rec.total_bytes,
+        downloaded_bytes: rec.downloaded_bytes,
+        speed_bps: 0,
+        supports_range: rec.supports_range,
+        connections: rec.connections,
+        etag: rec.etag,
+        last_modified: rec.last_modified,
+        error_code: rec.error_code.map(map_err_code),
+        error: rec.error_message,
+        segments: rec
+            .segments
+            .into_iter()
+            .map(|s| SegmentInfo {
+                index: s.index,
+                start: s.start,
+                end: s.end,
+                downloaded: s.downloaded,
+                completed: s.completed,
+            })
+            .collect(),
+    }
+}
+
+async fn map_event(ev: &EngineEvent, engine: &DownloadEngine) -> Option<DownloadEvent> {
+    match ev {
+        EngineEvent::Added { id, .. } => {
+            let rec = engine.get(*id).await.ok()??;
+            Some(DownloadEvent::Added {
+                download: map_record(rec),
+            })
+        }
+        EngineEvent::Progress {
+            id,
+            state,
+            downloaded_bytes,
+            total_bytes,
+            speed_bps,
+        } => Some(DownloadEvent::Progress {
+            id: *id,
+            state: map_state(*state),
+            downloaded_bytes: *downloaded_bytes,
+            total_bytes: *total_bytes,
+            speed_bps: *speed_bps,
+        }),
+        EngineEvent::StateChanged {
+            id,
+            state,
+            error_code,
+            error,
+        } => Some(DownloadEvent::StateChanged {
+            id: *id,
+            state: map_state(*state),
+            error_code: error_code.map(map_err_code),
+            error: error.clone(),
+        }),
+        EngineEvent::Warning { .. } => None,
+        EngineEvent::Completed {
+            id, total_bytes, ..
+        } => Some(DownloadEvent::Completed {
+            id: *id,
+            total_bytes: *total_bytes,
+        }),
+    }
 }
