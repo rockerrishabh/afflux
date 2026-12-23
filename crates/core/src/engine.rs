@@ -272,6 +272,15 @@ impl DownloadEngine {
             .unwrap_or(self.inner.config.default_connections)
             .clamp(1, 16);
 
+        let blob = AuthBlob {
+            url: parsed.to_string(),
+            headers: opts.headers,
+            cookies: opts.cookies,
+            referer: opts.referer,
+            user_agent: opts.user_agent,
+        };
+        let has_auth_data = blob.has_sensitive_data();
+
         let id = self
             .inner
             .db
@@ -287,16 +296,10 @@ impl DownloadEngine {
                 priority: opts.priority,
                 expected_checksum: opts.expected_checksum,
                 speed_limit_bps: opts.speed_limit_bps,
+                has_auth_data,
             })
             .await?;
 
-        let blob = AuthBlob {
-            url: parsed.to_string(),
-            headers: opts.headers,
-            cookies: opts.cookies,
-            referer: opts.referer,
-            user_agent: opts.user_agent,
-        };
         let encrypted = self
             .inner
             .auth
@@ -688,11 +691,21 @@ impl DownloadEngine {
             }
         }
 
-        let Some(auth) = self.inner.auth.load(id, rec.auth_blob.as_deref()) else {
-            return Err(CoreError::ExpiredLink {
-                status: 401,
-                message: "credentials unavailable; refresh the download link".into(),
-            });
+        let auth = match self.inner.auth.load(id, rec.auth_blob.as_deref()) {
+            Some(blob) => blob,
+            None if !rec.has_auth_data && rec.auth_blob.is_none() => AuthBlob {
+                url: rec.sanitized_url.clone(),
+                headers: BTreeMap::new(),
+                cookies: None,
+                referer: None,
+                user_agent: None,
+            },
+            None => {
+                return Err(CoreError::ExpiredLink {
+                    status: 401,
+                    message: "credentials unavailable; refresh the download link".into(),
+                });
+            }
         };
 
         let had_progress = rec.downloaded_bytes > 0

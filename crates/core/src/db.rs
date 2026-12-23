@@ -96,6 +96,7 @@ pub struct DownloadRecord {
     pub error_message: Option<String>,
     pub speed_limit_bps: u64,
     pub auth_blob: Option<Vec<u8>>,
+    pub has_auth_data: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -113,6 +114,7 @@ pub struct NewDownloadRow {
     pub priority: i32,
     pub expected_checksum: Option<ExpectedChecksum>,
     pub speed_limit_bps: u64,
+    pub has_auth_data: bool,
 }
 
 pub struct ProbeMetadataUpdate {
@@ -488,6 +490,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 error_message TEXT,
                 speed_limit_bps INTEGER NOT NULL DEFAULT 0,
                 auth_blob BLOB,
+                has_auth_data INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -623,8 +626,8 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
     conn.execute(
         "INSERT INTO downloads (
             url, host, filename, filename_locked, output_dir, category, conflict_mode, state,
-            connections, priority, expected_checksum, speed_limit_bps, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             clean_url,
             row.host,
@@ -638,6 +641,7 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
             row.priority,
             checksum,
             row.speed_limit_bps as i64,
+            i64::from(row.has_auth_data),
             ts
         ],
     )?;
@@ -698,8 +702,9 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         error_message: r.get(21)?,
         speed_limit_bps: r.get::<_, i64>(22)? as u64,
         auth_blob: r.get(23)?,
-        created_at_ms: r.get(24)?,
-        updated_at_ms: r.get(25)?,
+        has_auth_data: r.get::<_, i64>(24)? != 0,
+        created_at_ms: r.get(25)?,
+        updated_at_ms: r.get(26)?,
         segments: Vec::new(),
     })
 }
@@ -708,7 +713,7 @@ const SELECT_DOWNLOAD_COLS: &str =
     "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
-    speed_limit_bps, auth_blob, created_at_ms, updated_at_ms";
+    speed_limit_bps, auth_blob, has_auth_data, created_at_ms, updated_at_ms";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -930,6 +935,7 @@ mod tests {
                 priority: 0,
                 expected_checksum: None,
                 speed_limit_bps: 0,
+                has_auth_data: true,
             })
             .await
             .unwrap();
@@ -946,6 +952,7 @@ mod tests {
                 priority: 0,
                 expected_checksum: None,
                 speed_limit_bps: 0,
+                has_auth_data: false,
             })
             .await
             .unwrap();

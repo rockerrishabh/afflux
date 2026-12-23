@@ -135,6 +135,8 @@ pub enum Command {
     PauseDownload { id: u64 },
     ResumeDownload { id: u64 },
     CancelDownload { id: u64 },
+    PauseAll,
+    ResumeAll,
     GetDownload { id: u64 },
     ListDownloads(ListDownloadsRequest),
     SubscribeEvents,
