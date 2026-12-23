@@ -4,10 +4,10 @@ use afflux_core::{
     RefreshLinkRequest, redact_urls_in_text,
 };
 use afflux_ipc::{
-    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadEvent, DownloadInfo, DownloadState,
-    Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream, PROTOCOL_VERSION,
-    ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh, read_json,
-    sanitize_browser_add_request, write_json,
+    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus, DownloadEvent,
+    DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream,
+    PROTOCOL_VERSION, ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh,
+    read_json, sanitize_browser_add_request, write_json,
 };
 use clap::Parser;
 use directories::{ProjectDirs, UserDirs};
@@ -40,13 +40,13 @@ struct Args {
     #[arg(long)]
     download_dir: Option<PathBuf>,
 
-    /// Maximum concurrent active downloads.
-    #[arg(long, default_value_t = 3)]
-    max_concurrent: usize,
+    /// Maximum concurrent active downloads. Overrides saved settings when given.
+    #[arg(long)]
+    max_concurrent: Option<usize>,
 
-    /// Global speed limit in bytes per second (0 = unlimited).
-    #[arg(long, default_value_t = 0)]
-    speed_limit: u64,
+    /// Global speed limit in bytes per second (0 = unlimited). Overrides saved settings when given.
+    #[arg(long)]
+    speed_limit: Option<u64>,
 
     /// Optional proxy URL (http://, https://, or socks5://).
     #[arg(long)]
@@ -149,11 +149,127 @@ fn default_download_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("afflux-downloads"))
 }
 
+/// Validates a proxy URL the same way engine startup will (`reqwest::Proxy::all`):
+/// parseable, an http/https/socks5/socks5h scheme, and a host present. Error
+/// strings stay generic so a credential-bearing proxy URL is never echoed.
+fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|_| "proxy URL is not parseable".to_string())?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err("proxy URL scheme must be http, https, socks5 or socks5h".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("proxy URL must include a host".to_string());
+    }
+    Ok(())
+}
+
+fn validate_settings(settings: &DaemonSettings) -> Result<(), String> {
+    let dir = settings.default_download_dir.trim();
+    if dir.is_empty() || !Path::new(dir).is_absolute() {
+        return Err("default_download_dir must be a non-empty absolute path".to_string());
+    }
+    if let Some(proxy) = &settings.proxy_url {
+        validate_proxy_url(proxy)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct SettingsState {
+    path: PathBuf,
+    settings: Arc<Mutex<DaemonSettings>>,
+    // Effective (proxy, max_concurrent) the engine was started with, including
+    // any CLI overrides applied after load.
+    initial: Arc<Mutex<(Option<String>, u32)>>,
+}
+
+impl SettingsState {
+    fn load(data_dir: &Path, fallback: DaemonSettings) -> Self {
+        let path = data_dir.join("settings.json");
+        // A hand-edited settings.json that no longer validates must not brick
+        // startup: fall back to the CLI/default settings instead.
+        let loaded = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DaemonSettings>(&raw).ok())
+            .filter(|s| validate_settings(s).is_ok())
+            .unwrap_or(fallback);
+        Self {
+            initial: Arc::new(Mutex::new((
+                loaded.proxy_url.clone(),
+                loaded.max_concurrent,
+            ))),
+            path,
+            settings: Arc::new(Mutex::new(loaded)),
+        }
+    }
+
+    fn snapshot(&self) -> DaemonSettings {
+        self.settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn save(&self, next: DaemonSettings) -> std::io::Result<DaemonSettings> {
+        let normalized = DaemonSettings {
+            default_download_dir: next.default_download_dir.trim().to_string(),
+            global_speed_limit_bps: next.global_speed_limit_bps,
+            proxy_url: next
+                .proxy_url
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty()),
+            // Preserve the range the CLI historically allowed (no silent 16 cap).
+            max_concurrent: next.max_concurrent.max(1),
+            default_connections: next.default_connections.clamp(1, 16),
+        };
+        // Reject before persisting: an invalid proxy or download dir saved now
+        // would otherwise fail engine construction on the next daemon start.
+        validate_settings(&normalized)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // Hold the settings lock across write+rename+memory update so concurrent
+        // saves cannot interleave on the shared temp file or lose each other's
+        // in-memory update.
+        let mut guard = self
+            .settings
+            .lock()
+            .map_err(|_| std::io::Error::other("settings mutex poisoned"))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&normalized)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &self.path)?;
+        *guard = normalized.clone();
+        Ok(normalized)
+    }
+
+    fn set_initial(&self, proxy_url: Option<String>, max_concurrent: u32) {
+        if let Ok(mut g) = self.initial.lock() {
+            *g = (proxy_url, max_concurrent);
+        }
+    }
+
+    fn restart_required(&self) -> bool {
+        let cur = self.snapshot();
+        let (initial_proxy, initial_max_concurrent) = self
+            .initial
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone());
+        cur.proxy_url != initial_proxy || cur.max_concurrent != initial_max_concurrent
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    let download_dir = args.download_dir.unwrap_or_else(default_download_dir);
+    let download_dir = args
+        .download_dir
+        .clone()
+        .unwrap_or_else(default_download_dir);
     let endpoint = args.endpoint.unwrap_or_else(default_endpoint);
 
     if let Ok(log_writer) = RedactingRotatingLog::open(&data_dir.join("logs")) {
@@ -163,10 +279,36 @@ async fn main() {
             .try_init();
     }
 
-    let mut config = EngineConfig::new(data_dir, download_dir);
-    config.max_concurrent = args.max_concurrent.max(1);
-    config.global_speed_limit_bps = args.speed_limit;
-    config.proxy_url = args.proxy;
+    let settings_state = SettingsState::load(
+        &data_dir,
+        DaemonSettings {
+            default_download_dir: download_dir.to_string_lossy().into_owned(),
+            global_speed_limit_bps: args.speed_limit.unwrap_or(0),
+            proxy_url: args.proxy.clone(),
+            max_concurrent: args.max_concurrent.unwrap_or(3).max(1) as u32,
+            default_connections: 4,
+        },
+    );
+    let active_settings = settings_state.snapshot();
+
+    // Precedence: explicit CLI flags win over saved settings.json values.
+    let mut config = EngineConfig::new(
+        data_dir,
+        match &args.download_dir {
+            Some(p) => p.clone(),
+            None => PathBuf::from(&active_settings.default_download_dir),
+        },
+    );
+    config.max_concurrent = args
+        .max_concurrent
+        .map(|v| v.max(1))
+        .unwrap_or_else(|| active_settings.max_concurrent.max(1) as usize);
+    config.default_connections = active_settings.default_connections.clamp(1, 16);
+    config.global_speed_limit_bps = args
+        .speed_limit
+        .unwrap_or(active_settings.global_speed_limit_bps);
+    config.proxy_url = args.proxy.clone().or(active_settings.proxy_url.clone());
+    settings_state.set_initial(config.proxy_url.clone(), config.max_concurrent as u32);
     config.durability = if args.full_sync {
         DbDurability::Full
     } else {
@@ -234,7 +376,8 @@ async fn main() {
                     Ok(stream) => {
                         let eng = engine.clone();
                         let stx = shutdown_tx.clone();
-                        tokio::spawn(handle_client(stream, eng, stx));
+                        let sst = settings_state.clone();
+                        tokio::spawn(handle_client(stream, eng, sst, stx));
                     }
                     Err(err) => {
                         tracing::warn!("IPC accept error: {err}");
@@ -275,6 +418,7 @@ async fn wait_for_shutdown_signal() {
 async fn handle_client(
     stream: IpcStream,
     engine: DownloadEngine,
+    settings: SettingsState,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -326,6 +470,7 @@ async fn handle_client(
                                 &mut client_kind,
                                 &mut event_rx,
                                 &engine,
+                                &settings,
                                 &shutdown_tx,
                             ).await else {
                                 continue;
@@ -346,6 +491,7 @@ async fn handle_client(
                         &mut client_kind,
                         &mut event_rx,
                         &engine,
+                        &settings,
                         &shutdown_tx,
                     )
                     .await
@@ -369,6 +515,7 @@ async fn process_envelope(
     client_kind: &mut Option<ClientKind>,
     event_rx: &mut Option<broadcast::Receiver<EngineEvent>>,
     engine: &DownloadEngine,
+    settings: &SettingsState,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
     let Envelope::Request { v, id, command } = env else {
@@ -430,11 +577,15 @@ async fn process_envelope(
             } else {
                 raw_req
             };
+            let cur_settings = settings.snapshot();
             let opts = AddDownloadOptions {
                 url: req.url,
-                output_dir: req.output_dir.map(PathBuf::from),
+                output_dir: req
+                    .output_dir
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from(cur_settings.default_download_dir))),
                 filename: req.filename,
-                connections: req.connections,
+                connections: req.connections.or(Some(cur_settings.default_connections)),
                 conflict_mode: map_conflict_mode(req.overwrite_mode),
                 priority: 0,
                 expected_checksum: None,
@@ -520,6 +671,39 @@ async fn process_envelope(
                 Err(err) => Some(map_core_err(id, err)),
             }
         }
+        Command::GetDaemonStatus => Some(Envelope::response_ok(
+            id,
+            ResponsePayload::DaemonStatus(DaemonStatus {
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+                session_only_auth: engine.is_session_only_auth(),
+                key_corrupt: engine.is_key_corrupt(),
+                session_only_notice: engine.session_only_notice().map(str::to_string),
+                proxy_restart_required: settings.restart_required(),
+            }),
+        )),
+        Command::GetSettings => Some(Envelope::response_ok(
+            id,
+            ResponsePayload::Settings(settings.snapshot()),
+        )),
+        Command::UpdateSettings(next) => match settings.save(next) {
+            Ok(saved) => {
+                engine.set_global_speed_limit(saved.global_speed_limit_bps);
+                Some(Envelope::response_ok(id, ResponsePayload::Settings(saved)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    format!("invalid settings: {err}"),
+                ))
+            }
+            Err(err) => Some(Envelope::response_err(
+                id,
+                ErrorCode::Internal,
+                format!("failed saving settings: {err}"),
+            )),
+        },
         Command::SubscribeEvents => {
             *event_rx = Some(engine.subscribe());
             Some(Envelope::response_ok(id, ResponsePayload::Ok))

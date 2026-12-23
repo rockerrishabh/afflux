@@ -1,0 +1,813 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct DownloadRow {
+    // Download IDs are u64; carrying them as string avoids Slint `int` (i32)
+    // truncation for very large IDs.
+    id: string,
+    filename: string,
+    host: string,
+    status_label: string,
+    state_key: string,
+    progress_percent: float,
+    progress_text: string,
+    size_text: string,
+    speed_text: string,
+    error_text: string,
+    selected: bool,
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> dark: true;
+    callback clicked();
+
+    height: 28px;
+    horizontal-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: !root.enabled
+        ? (root.dark ? #2d333d : #d8dee6)
+        : root.primary
+            ? #2f81f7
+            : root.danger
+                ? #f85149
+                : (root.dark ? #3d4450 : #c9d1da);
+    background: !root.enabled
+        ? (root.dark ? #1b1f26 : #eef1f4)
+        : root.primary
+            ? (ta.pressed ? #1f6feb : ta.has-hover ? #388bfd : #238636)
+            : root.danger
+                ? (ta.pressed ? #b62324 : ta.has-hover ? #da3633 : (root.dark ? #2a1d20 : #ffebe9))
+                : (ta.pressed
+                    ? (root.dark ? #323945 : #d8dee6)
+                    : ta.has-hover
+                        ? (root.dark ? #2b313c : #e6ebf1)
+                        : (root.dark ? #21262e : #ffffff));
+
+    Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.primary ? 600 : 500;
+        color: !root.enabled
+            ? (root.dark ? #5b6574 : #9aa4b2)
+            : root.primary
+                ? #ffffff
+                : root.danger
+                    ? (ta.has-hover ? #ffffff : #f85149)
+                    : (root.dark ? #e6edf3 : #1f2328);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    min-width: label-measure.preferred-width + 20px;
+    label-measure := Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.primary ? 600 : 500;
+        visible: false;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component FilterTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> dark: true;
+    callback clicked();
+
+    height: 26px;
+    min-width: txt.preferred-width + 18px;
+    border-radius: 4px;
+    background: root.active
+        ? (root.dark ? #243447 : #ddf4ff)
+        : ta.has-hover
+            ? (root.dark ? #1f242c : #eaeef2)
+            : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: root.dark ? #388bfd : #0969da;
+
+    txt := Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active
+            ? (root.dark ? #79c0ff : #0969da)
+            : (root.dark ? #9aa6b8 : #57606a);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component SortHeader inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> ascending: true;
+    in property <bool> dark: true;
+    callback clicked();
+
+    height: 26px;
+    background: ta.has-hover ? (root.dark ? #1f242c : #eaeef2) : transparent;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 4px;
+        alignment: start;
+        Text {
+            text: root.active ? (root.ascending ? root.label + " ▲" : root.label + " ▼") : root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.active
+                ? (root.dark ? #79c0ff : #0969da)
+                : (root.dark ? #8b949e : #57606a);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Afflux Download Manager";
+    preferred-width: 1024px;
+    preferred-height: 640px;
+    min-width: 780px;
+    min-height: 480px;
+    background: root.dark-mode ? #0d1117 : #f6f8fa;
+
+    // Theme & connection state
+    in-out property <bool> dark-mode: true;
+    in property <bool> connected: false;
+    in property <bool> version-mismatch: false;
+    in property <string> status-banner: "";
+    in property <string> keyring-warning: "";
+    in property <string> connection-label: "Connecting...";
+    in property <string> aggregate-speed-text: "0 B/s";
+    in property <string> counts-text: "0 downloads";
+    in property <[float]> speed-bars: [];
+
+    // Filter & sort state
+    in-out property <string> active-filter: "all";
+    in-out property <string> sort-column: "id";
+    in-out property <bool> sort-ascending: false;
+
+    // Add bar
+    in-out property <string> add-url: "";
+    in-out property <string> add-filename: "";
+
+    // Selection & table data
+    in-out property <string> selected-id: "";
+    in property <bool> has-selection: root.selected-id != "";
+    in property <[DownloadRow]> rows: [];
+
+    // Refresh Expired Link modal
+    in-out property <bool> show-refresh-dialog: false;
+    in-out property <string> refresh-url: "";
+    in-out property <string> refresh-cookie: "";
+    in-out property <string> refresh-referer: "";
+    in-out property <string> refresh-user-agent: "";
+    in-out property <string> refresh-error: "";
+
+    // Settings modal
+    in-out property <bool> show-settings-dialog: false;
+    in-out property <string> settings-download-dir: "";
+    in-out property <string> settings-speed-kbps: "0";
+    in-out property <string> settings-proxy: "";
+    in-out property <string> settings-max-concurrent: "3";
+    in-out property <string> settings-connections: "4";
+    in property <string> settings-keyring-status: "";
+    in property <string> settings-note: "";
+
+    // Callbacks handled by Rust controller
+    callback toggle-theme();
+    callback retry-connect();
+    callback filter-changed(string);
+    callback sort-changed(string);
+    callback select-row(string);
+    callback add-download(string, string);
+    callback pause-selected();
+    callback resume-selected();
+    callback cancel-selected();
+    callback pause-all();
+    callback resume-all();
+    callback open-refresh-dialog();
+    callback submit-refresh(string, string, string, string);
+    callback open-settings-dialog();
+    callback save-settings(string, string, string, string, string);
+
+    // Colors
+    property <color> surface: root.dark-mode ? #161b22 : #ffffff;
+    property <color> surface-alt: root.dark-mode ? #12171e : #f0f3f6;
+    property <color> border: root.dark-mode ? #2b323d : #d0d7de;
+    property <color> fg: root.dark-mode ? #e6edf3 : #1f2328;
+    property <color> fg-muted: root.dark-mode ? #8b949e : #57606a;
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.show-refresh-dialog = false;
+                root.show-settings-dialog = false;
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "n" || event.text == "N") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+                url-input.focus();
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "p" || event.text == "P") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+                if (root.has-selection) { root.pause-selected(); }
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "r" || event.text == "R") && !root.show-refresh-dialog && !root.show-settings-dialog) {
+                if (root.has-selection) { root.resume-selected(); }
+                return accept;
+            }
+            if (event.text == Key.Delete && !root.show-refresh-dialog && !root.show-settings-dialog) {
+                if (root.has-selection) { root.cancel-selected(); }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            // Top Toolbar
+            Rectangle {
+                height: 44px;
+                background: root.surface;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: "AFFLUX";
+                        font-size: 13px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                        color: #2f81f7;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { width: 1px; height: 20px; background: root.border; }
+
+                    ActionButton {
+                        label: "Resume";
+                        dark: root.dark-mode;
+                        enabled: root.connected && root.has-selection;
+                        clicked => { root.resume-selected(); }
+                    }
+                    ActionButton {
+                        label: "Pause";
+                        dark: root.dark-mode;
+                        enabled: root.connected && root.has-selection;
+                        clicked => { root.pause-selected(); }
+                    }
+                    ActionButton {
+                        label: "Refresh Link";
+                        dark: root.dark-mode;
+                        enabled: root.connected && root.has-selection;
+                        clicked => { root.open-refresh-dialog(); }
+                    }
+                    ActionButton {
+                        label: "Cancel";
+                        dark: root.dark-mode;
+                        danger: true;
+                        enabled: root.connected && root.has-selection;
+                        clicked => { root.cancel-selected(); }
+                    }
+
+                    Rectangle { width: 1px; height: 20px; background: root.border; }
+
+                    ActionButton {
+                        label: "Pause All";
+                        dark: root.dark-mode;
+                        enabled: root.connected;
+                        clicked => { root.pause-all(); }
+                    }
+                    ActionButton {
+                        label: "Resume All";
+                        dark: root.dark-mode;
+                        enabled: root.connected;
+                        clicked => { root.resume-all(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ActionButton {
+                        label: "Settings";
+                        dark: root.dark-mode;
+                        clicked => { root.open-settings-dialog(); }
+                    }
+                    ActionButton {
+                        label: root.dark-mode ? "Light" : "Dark";
+                        dark: root.dark-mode;
+                        clicked => { root.toggle-theme(); }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: root.border; }
+
+            // Error / VersionMismatch / Disconnected Banner
+            if root.status-banner != "" : Rectangle {
+                height: 34px;
+                background: root.version-mismatch ? #5a1e23 : (root.dark-mode ? #3b2322 : #ffebe9);
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Text {
+                        text: root.status-banner;
+                        color: root.dark-mode ? #ffb3b3 : #82071e;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if !root.connected : ActionButton {
+                        label: "Retry";
+                        dark: root.dark-mode;
+                        clicked => { root.retry-connect(); }
+                    }
+                }
+            }
+
+            // Keyring / Session-only Warning Banner
+            if root.keyring-warning != "" : Rectangle {
+                height: 30px;
+                background: root.dark-mode ? #342914 : #fff8c5;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: "⚠ " + root.keyring-warning;
+                        color: root.dark-mode ? #e3b341 : #633c01;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Inline Quick Add-URL Bar
+            Rectangle {
+                height: 44px;
+                background: root.surface-alt;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+                    spacing: 8px;
+
+                    url-input := LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Paste HTTP/HTTPS URL to download (Ctrl+N)...";
+                        text <=> root.add-url;
+                        accepted => {
+                            if (root.add-url != "") {
+                                root.add-download(root.add-url, root.add-filename);
+                            }
+                        }
+                    }
+
+                    LineEdit {
+                        width: 180px;
+                        placeholder-text: "Filename (optional)";
+                        text <=> root.add-filename;
+                        accepted => {
+                            if (root.add-url != "") {
+                                root.add-download(root.add-url, root.add-filename);
+                            }
+                        }
+                    }
+
+                    ActionButton {
+                        label: "Download";
+                        primary: true;
+                        dark: root.dark-mode;
+                        enabled: root.connected && root.add-url != "";
+                        clicked => { root.add-download(root.add-url, root.add-filename); }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: root.border; }
+
+            // Filter Tab Bar
+            Rectangle {
+                height: 34px;
+                background: root.surface;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    FilterTab { label: "All"; dark: root.dark-mode; active: root.active-filter == "all"; clicked => { root.filter-changed("all"); } }
+                    FilterTab { label: "Downloading"; dark: root.dark-mode; active: root.active-filter == "downloading"; clicked => { root.filter-changed("downloading"); } }
+                    FilterTab { label: "Queued"; dark: root.dark-mode; active: root.active-filter == "queued"; clicked => { root.filter-changed("queued"); } }
+                    FilterTab { label: "Paused"; dark: root.dark-mode; active: root.active-filter == "paused"; clicked => { root.filter-changed("paused"); } }
+                    FilterTab { label: "Completed"; dark: root.dark-mode; active: root.active-filter == "completed"; clicked => { root.filter-changed("completed"); } }
+                    FilterTab { label: "Failed"; dark: root.dark-mode; active: root.active-filter == "failed"; clicked => { root.filter-changed("failed"); } }
+                }
+            }
+            Rectangle { height: 1px; background: root.border; }
+
+            // Sortable Table Header
+            Rectangle {
+                height: 26px;
+                background: root.surface-alt;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 12px;
+                    SortHeader { width: 52px; label: "ID"; dark: root.dark-mode; active: root.sort-column == "id"; ascending: root.sort-ascending; clicked => { root.sort-changed("id"); } }
+                    SortHeader { horizontal-stretch: 2; label: "File Name"; dark: root.dark-mode; active: root.sort-column == "filename"; ascending: root.sort-ascending; clicked => { root.sort-changed("filename"); } }
+                    SortHeader { horizontal-stretch: 1; label: "Host"; dark: root.dark-mode; active: root.sort-column == "host"; ascending: root.sort-ascending; clicked => { root.sort-changed("host"); } }
+                    SortHeader { width: 108px; label: "Status"; dark: root.dark-mode; active: root.sort-column == "state"; ascending: root.sort-ascending; clicked => { root.sort-changed("state"); } }
+                    SortHeader { width: 132px; label: "Progress"; dark: root.dark-mode; active: root.sort-column == "progress"; ascending: root.sort-ascending; clicked => { root.sort-changed("progress"); } }
+                    SortHeader { width: 96px; label: "Size"; dark: root.dark-mode; active: root.sort-column == "size"; ascending: root.sort-ascending; clicked => { root.sort-changed("size"); } }
+                    SortHeader { width: 96px; label: "Speed"; dark: root.dark-mode; active: root.sort-column == "speed"; ascending: root.sort-ascending; clicked => { root.sort-changed("speed"); } }
+                }
+            }
+            Rectangle { height: 1px; background: root.border; }
+
+            // Queue Table Body
+            Rectangle {
+                vertical-stretch: 1;
+                background: root.dark-mode ? #0d1117 : #ffffff;
+
+                if root.rows.length == 0 : Text {
+                    text: root.connected ? "No downloads match the current filter." : "Waiting for affluxd...";
+                    color: root.fg-muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if root.rows.length > 0 : ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        for row[idx] in root.rows : Rectangle {
+                            height: 29px;
+                            background: row.selected
+                                ? (root.dark-mode ? #1f334d : #ddf4ff)
+                                : row-ta.has-hover
+                                    ? (root.dark-mode ? #181e27 : #f3f6f9)
+                                    : (Math.mod(idx, 2) == 1
+                                        ? (root.dark-mode ? #10151c : #f8fafc)
+                                        : transparent);
+
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                padding-right: 12px;
+
+                                Text {
+                                    width: 52px;
+                                    text: "#" + row.id;
+                                    font-size: 11px;
+                                    color: root.fg-muted;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 2;
+                                    text: row.filename;
+                                    font-size: 12px;
+                                    font-weight: row.selected ? 600 : 400;
+                                    color: root.fg;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.host;
+                                    font-size: 11px;
+                                    color: root.fg-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    width: 108px;
+                                    text: row.status_label;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    color: row.state_key == "completed"
+                                        ? #3fb950
+                                        : row.state_key == "downloading"
+                                            ? #58a6ff
+                                            : (row.state_key == "failed" || row.state_key == "remote_changed")
+                                                ? #f85149
+                                                : row.state_key == "paused"
+                                                    ? #d29922
+                                                    : root.fg-muted;
+                                    vertical-alignment: center;
+                                }
+                                // Compact inline progress bar
+                                VerticalLayout {
+                                    width: 132px;
+                                    padding-right: 10px;
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 12px;
+                                        border-radius: 3px;
+                                        background: root.dark-mode ? #21262e : #eaeef2;
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            width: parent.width * Math.clamp(row.progress_percent, 0.0, 1.0);
+                                            border-radius: 3px;
+                                            background: row.state_key == "completed"
+                                                ? #2ea043
+                                                : (row.state_key == "failed" || row.state_key == "remote_changed")
+                                                    ? #da3633
+                                                    : #2f81f7;
+                                        }
+                                        Text {
+                                            text: row.progress_text;
+                                            font-size: 9px;
+                                            color: root.dark-mode ? #ffffff : #1f2328;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    width: 96px;
+                                    text: row.size_text;
+                                    font-size: 11px;
+                                    color: root.fg-muted;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 96px;
+                                    text: row.speed_text;
+                                    font-size: 11px;
+                                    color: row.state_key == "downloading" ? #58a6ff : root.fg-muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: root.dark-mode ? #1c222b : #eef1f4;
+                            }
+
+                            row-ta := TouchArea {
+                                clicked => { root.select-row(row.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: root.border; }
+
+            // Bottom Status Bar + Live Speed Sparkline
+            Rectangle {
+                height: 36px;
+                background: root.surface;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - 8px) / 2;
+                        border-radius: 4px;
+                        background: root.connected ? #3fb950 : #f85149;
+                    }
+                    Text {
+                        text: root.connection-label;
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.counts-text;
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    // Software-renderer-friendly 40-bar sparkline
+                    Rectangle {
+                        width: 160px;
+                        height: 22px;
+                        y: (parent.height - 22px) / 2;
+                        border-radius: 3px;
+                        border-width: 1px;
+                        border-color: root.border;
+                        background: root.dark-mode ? #0d1117 : #f6f8fa;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 1px;
+                            alignment: end;
+                            for val in root.speed-bars : Rectangle {
+                                width: 3px;
+                                height: Math.max(1px, (parent.height - 4px) * Math.clamp(val, 0.0, 1.0));
+                                y: parent.height - 2px - self.height;
+                                background: #2f81f7;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.aggregate-speed-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #58a6ff;
+                        min-width: 72px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Refresh Expired Link Modal
+        if root.show-refresh-dialog : Rectangle {
+            background: #00000099;
+            TouchArea {}
+            Rectangle {
+                width: 480px;
+                height: 290px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.border;
+                background: root.surface;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Text {
+                        text: "Refresh Expired Link (#" + root.selected-id + ")";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+                    Text {
+                        text: "Verifies total size and 64 KiB overlap bytes before saving new validators and resuming.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+                    LineEdit { placeholder-text: "New HTTP/HTTPS URL"; text <=> root.refresh-url; }
+                    LineEdit { placeholder-text: "Cookie header (optional)"; text <=> root.refresh-cookie; }
+                    LineEdit { placeholder-text: "Referer (optional)"; text <=> root.refresh-referer; }
+                    LineEdit { placeholder-text: "User-Agent (optional)"; text <=> root.refresh-user-agent; }
+                    if root.refresh-error != "" : Text {
+                        text: root.refresh-error;
+                        font-size: 11px;
+                        color: #f85149;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        ActionButton {
+                            label: "Cancel";
+                            dark: root.dark-mode;
+                            clicked => { root.show-refresh-dialog = false; }
+                        }
+                        ActionButton {
+                            label: "Verify & Resume";
+                            primary: true;
+                            dark: root.dark-mode;
+                            enabled: root.refresh-url != "";
+                            clicked => {
+                                root.submit-refresh(
+                                    root.refresh-url,
+                                    root.refresh-cookie,
+                                    root.refresh-referer,
+                                    root.refresh-user-agent,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Settings Modal
+        if root.show-settings-dialog : Rectangle {
+            background: #00000099;
+            TouchArea {}
+            Rectangle {
+                width: 500px;
+                height: 360px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.border;
+                background: root.surface;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 9px;
+                    Text {
+                        text: "Afflux Settings";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+                    Text { text: "Default download directory"; font-size: 11px; color: root.fg-muted; }
+                    LineEdit { text <=> root.settings-download-dir; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Global speed limit (KB/s, 0 = unlimited)"; font-size: 11px; color: root.fg-muted; }
+                            LineEdit { text <=> root.settings-speed-kbps; }
+                        }
+                        VerticalLayout {
+                            width: 100px;
+                            spacing: 4px;
+                            Text { text: "Max concurrent"; font-size: 11px; color: root.fg-muted; }
+                            LineEdit { text <=> root.settings-max-concurrent; }
+                        }
+                        VerticalLayout {
+                            width: 90px;
+                            spacing: 4px;
+                            Text { text: "Connections"; font-size: 11px; color: root.fg-muted; }
+                            LineEdit { text <=> root.settings-connections; }
+                        }
+                    }
+
+                    Text { text: "Proxy URL (http://, https://, or socks5:// — leave empty for system proxy)"; font-size: 11px; color: root.fg-muted; }
+                    LineEdit { placeholder-text: "socks5://127.0.0.1:1080"; text <=> root.settings-proxy; }
+
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 4px;
+                        background: root.dark-mode ? #12171e : #f0f3f6;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "Keyring: " + root.settings-keyring-status;
+                                font-size: 11px;
+                                color: root.fg-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    if root.settings-note != "" : Text {
+                        text: root.settings-note;
+                        font-size: 11px;
+                        color: #d29922;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        ActionButton {
+                            label: "Close";
+                            dark: root.dark-mode;
+                            clicked => { root.show-settings-dialog = false; }
+                        }
+                        ActionButton {
+                            label: "Save";
+                            primary: true;
+                            dark: root.dark-mode;
+                            enabled: root.connected;
+                            clicked => {
+                                root.save-settings(
+                                    root.settings-download-dir,
+                                    root.settings-speed-kbps,
+                                    root.settings-proxy,
+                                    root.settings-max-concurrent,
+                                    root.settings-connections,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

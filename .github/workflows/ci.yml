@@ -36,6 +36,14 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Slint/winit on Linux need fontconfig (fontique) and xkbcommon .pc files,
+      # which the ubuntu-26.04 runner image does not ship.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
+
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

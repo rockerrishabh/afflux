@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped to 2 when `GetDaemonStatus`/`GetSettings`/`UpdateSettings` were
+/// added (Chapter 4): a v1 daemon must reject the handshake with
+/// `VersionMismatch` instead of accepting it and then failing to decode
+/// request variants it does not know.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -139,8 +143,34 @@ pub enum Command {
     ResumeAll,
     GetDownload { id: u64 },
     ListDownloads(ListDownloadsRequest),
+    GetDaemonStatus,
+    GetSettings,
+    UpdateSettings(DaemonSettings),
     SubscribeEvents,
     Shutdown,
+}
+
+/// Runtime status reported by `affluxd` to trusted desktop/CLI clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub session_only_auth: bool,
+    pub key_corrupt: bool,
+    #[serde(default)]
+    pub session_only_notice: Option<String>,
+    pub proxy_restart_required: bool,
+}
+
+/// Persisted daemon settings editable from desktop/CLI (never allowed from NMH).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettings {
+    pub default_download_dir: String,
+    pub global_speed_limit_bps: u64,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    pub max_concurrent: u32,
+    pub default_connections: u8,
 }
 
 /// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
@@ -436,6 +466,8 @@ pub enum ResponsePayload {
         downloads: Vec<DownloadInfo>,
         next_cursor: Option<u64>,
     },
+    DaemonStatus(DaemonStatus),
+    Settings(DaemonSettings),
     Ok,
     Error(ErrorPayload),
 }
@@ -485,6 +517,9 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
                 downloads: downloads.iter().map(BrowserDownloadView::from).collect(),
                 next_cursor: *next_cursor,
             },
+            ResponsePayload::DaemonStatus(_) | ResponsePayload::Settings(_) => {
+                Self::Error(BrowserErrorPayload::from(ErrorCode::Forbidden))
+            }
             ResponsePayload::Ok => Self::Ok,
             ResponsePayload::Error(err) => Self::Error(BrowserErrorPayload::from(err.code)),
         }
@@ -577,6 +612,10 @@ mod tests {
         assert!(is_allowed_for_nmh(&Command::SubscribeEvents));
 
         assert!(!is_allowed_for_nmh(&Command::Shutdown));
+        assert!(!is_allowed_for_nmh(&Command::GetDaemonStatus));
+        assert!(!is_allowed_for_nmh(&Command::GetSettings));
+        assert!(!is_allowed_for_nmh(&Command::PauseAll));
+        assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::CancelDownload { id: 1 }));
