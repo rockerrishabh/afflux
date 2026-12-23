@@ -331,7 +331,8 @@ mod tests {
 
     #[test]
     fn roundtrip_encrypted_auth_blob_and_aad_binding() {
-        let provider = MemoryKeyProvider::from_bytes([0x42u8; 32]);
+        let provider = MemoryKeyProvider::random().unwrap();
+        let raw_key = provider.load_or_create_key().unwrap();
         let store = AuthStore::from_provider(&provider);
         assert!(!store.is_session_only());
 
@@ -365,7 +366,7 @@ mod tests {
         assert!(fresh.load(7, Some(&tampered)).is_none());
 
         // Wrong field tag fails AAD verification.
-        let cipher = XChaCha20Poly1305::new((&[0x42u8; 32]).into());
+        let cipher = XChaCha20Poly1305::new((&raw_key).into());
         let nonce = XNonce::try_from(&encrypted[1..1 + NONCE_LEN]).unwrap();
         let wrong_aad = build_aad(7, b"other_field", AUTH_BLOB_VERSION);
         assert!(
