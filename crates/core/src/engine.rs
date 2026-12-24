@@ -712,6 +712,13 @@ impl DownloadEngine {
             .await?
             .ok_or(CoreError::NotFound(id))?;
 
+        // A pause() or cancel() called in the gap between DB insert and task
+        // registration in `active` persists Paused/Canceled directly to the DB.
+        // Respect that state instead of starting the download anyway.
+        if matches!(rec.state, DownloadState::Paused | DownloadState::Canceled) {
+            return Ok(());
+        }
+
         // Crash-between-rename-and-DB recovery: only when an in-progress download has
         // known total size matching the final file and its `.part` file is already gone.
         if rec.state == DownloadState::Downloading
