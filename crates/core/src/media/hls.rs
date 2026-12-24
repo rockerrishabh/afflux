@@ -12,8 +12,8 @@ use crate::error::CoreError;
 use crate::media::{
     ByteRange, FetchSegment, MAX_MANIFEST_BYTES, MediaDownloaderConfig, MediaInfo, MediaProtocol,
     MediaStreamKind, MediaTrack, QualitySelector, SegmentDownloadProgress, SubtitleTrack,
-    download_and_assemble_segments, fetch_bytes, is_drm_key_system, resolve_http_ref,
-    validate_http_url,
+    compute_segment_fingerprint, download_and_assemble_segments, fetch_bytes, is_drm_key_system,
+    resolve_http_ref, validate_http_url,
 };
 use aes::Aes128;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
@@ -439,12 +439,17 @@ pub fn decrypt_aes_128_cbc(
 
 /// Downloads an HLS media playlist (including optional `#EXT-X-MAP` init segment and
 /// AES-128-CBC decryption) concurrently with per-segment caching for resume.
+///
+/// `credential_origin` should be the parsed URL of the manifest so cookies/`Referer`/custom
+/// headers are never leaked to cross-origin segments or keys referenced directly in the playlist.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_hls_playlist<P>(
     client: &Client,
     cfg: &MediaDownloaderConfig,
     playlist: &HlsMediaPlaylist,
     work_dir: &Path,
     dest_path: &Path,
+    credential_origin: Option<&Url>,
     on_progress: Option<Arc<P>>,
 ) -> Result<u64, CoreError>
 where
@@ -471,16 +476,35 @@ where
         key_specs.push(seg.key.clone().map(|k| (k, seg.sequence)));
     }
 
+    let mut key_fp = String::from("hls\0");
+    for ks in &key_specs {
+        if let Some((k, seq)) = ks {
+            key_fp.push_str(&k.uri);
+            key_fp.push(':');
+            if let Some(iv) = k.iv {
+                for b in iv {
+                    key_fp.push_str(&format!("{b:02x}"));
+                }
+            } else {
+                key_fp.push_str(&seq.to_string());
+            }
+        }
+        key_fp.push('|');
+    }
+    let fingerprint = compute_segment_fingerprint(&fetch_segments, &key_fp);
+
     let key_cache: Arc<Mutex<HashMap<String, [u8; 16]>>> = Arc::new(Mutex::new(HashMap::new()));
     let key_specs = Arc::new(key_specs);
     let client_for_keys = client.clone();
     let cfg_for_keys = cfg.clone();
+    let origin_for_keys = credential_origin.cloned();
 
     let transform = Arc::new(move |idx: usize, data: Vec<u8>| {
         let key_cache = key_cache.clone();
         let key_specs = key_specs.clone();
         let client = client_for_keys.clone();
         let cfg = cfg_for_keys.clone();
+        let origin = origin_for_keys.clone();
         async move {
             let Some(Some((key_meta, seq))) = key_specs.get(idx).cloned() else {
                 return Ok(data);
@@ -491,7 +515,8 @@ where
                     *k
                 } else {
                     let (fetched, _) =
-                        fetch_bytes(&client, &cfg, &key_meta.uri, None, 1024).await?;
+                        fetch_bytes(&client, &cfg, &key_meta.uri, None, 1024, origin.as_ref())
+                            .await?;
                     if fetched.len() != AES128_KEY_BYTES {
                         return Err(CoreError::InvalidRequest(format!(
                             "HLS AES-128 key must be 16 bytes, got {}",
@@ -515,6 +540,8 @@ where
         fetch_segments,
         work_dir,
         dest_path,
+        credential_origin,
+        &fingerprint,
         transform,
         on_progress,
     )
@@ -530,10 +557,9 @@ fn parse_key_tag(attrs: &[(String, String)], base: &Url) -> Result<Option<HlsKey
     }
     if let Some(key_format) = attr_get(attrs, "KEYFORMAT")
         && !key_format.eq_ignore_ascii_case("identity")
-        && is_drm_key_system(key_format)
     {
         return Err(CoreError::DrmUnsupported(format!(
-            "HLS DRM KEYFORMAT '{key_format}' is not supported"
+            "HLS KEYFORMAT '{key_format}' is not supported (only identity AES-128)"
         )));
     }
     if method != "AES-128" {
@@ -790,6 +816,15 @@ seg0.ts
 ";
         let err2 = parse_m3u8(widevine, "https://example.com/drm2.m3u8").unwrap_err();
         assert_eq!(err2.code(), crate::error::ErrorCode::DrmUnsupported);
+
+        let unknown_fmt = "\
+#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/k\",KEYFORMAT=\"com.vendor.custom-drm\"
+#EXTINF:6.0,
+seg0.ts
+";
+        let err3 = parse_m3u8(unknown_fmt, "https://example.com/drm3.m3u8").unwrap_err();
+        assert_eq!(err3.code(), crate::error::ErrorCode::DrmUnsupported);
     }
 
     #[test]

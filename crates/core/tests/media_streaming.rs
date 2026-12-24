@@ -104,16 +104,41 @@ seg0.ts
 seg1.ts
 #EXT-X-ENDLIST
 ";
-    let HlsPlaylist::Media(media) = parse_m3u8(m3u8, &format!("{base}/list.m3u8")).unwrap() else {
+    let manifest_url = format!("{base}/list.m3u8");
+    let HlsPlaylist::Media(media) = parse_m3u8(m3u8, &manifest_url).unwrap() else {
         panic!("expected media playlist");
     };
+    let origin = url::Url::parse(&manifest_url).unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
     let work_dir = tmp.path().join("work");
     let dest = tmp.path().join("output.mp4");
 
-    // Pre-populate cached init segment (index 0) and seg0 (index 1) to verify resume skips them.
+    // Pre-populate cached init segment (index 0) and seg0 (index 1) plus matching cache
+    // fingerprint to verify resume skips them.
+    let fp = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("hls\0|{base}/key.bin:1|{base}/key.bin:2|\0"));
+        for (i, u) in [
+            (0usize, format!("{base}/init.mp4")),
+            (1usize, format!("{base}/seg0.ts")),
+            (2usize, format!("{base}/seg1.ts")),
+        ] {
+            h.update(i.to_le_bytes());
+            h.update(b":");
+            h.update(u.as_bytes());
+            h.update(b":\n");
+        }
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    tokio::fs::write(work_dir.join(".cache_fingerprint"), fp.as_bytes())
+        .await
+        .unwrap();
     tokio::fs::write(work_dir.join("000000.seg"), init)
         .await
         .unwrap();
@@ -123,9 +148,17 @@ seg1.ts
 
     let cfg = MediaDownloaderConfig::default();
     let client = build_media_http_client(&cfg).unwrap();
-    let assembled = download_hls_playlist::<fn(_)>(&client, &cfg, &media, &work_dir, &dest, None)
-        .await
-        .unwrap();
+    let assembled = download_hls_playlist::<fn(_)>(
+        &client,
+        &cfg,
+        &media,
+        &work_dir,
+        &dest,
+        Some(&origin),
+        None,
+    )
+    .await
+    .unwrap();
 
     let mut expected = Vec::new();
     expected.extend_from_slice(init);
@@ -159,7 +192,9 @@ async fn dash_segment_template_download_assembles_correctly() {
     </AdaptationSet>
   </Period>
 </MPD>"#;
-    let parsed = parse_mpd(mpd, &format!("{base}/manifest.mpd")).unwrap();
+    let manifest_url = format!("{base}/manifest.mpd");
+    let parsed = parse_mpd(mpd, &manifest_url).unwrap();
+    let origin = url::Url::parse(&manifest_url).unwrap();
     let rep = &parsed.video_representations[0];
 
     let tmp = tempfile::tempdir().unwrap();
@@ -168,9 +203,17 @@ async fn dash_segment_template_download_assembles_correctly() {
     let cfg = MediaDownloaderConfig::default();
     let client = build_media_http_client(&cfg).unwrap();
 
-    download_dash_representation::<fn(_)>(&client, &cfg, rep, &work_dir, &dest, None)
-        .await
-        .unwrap();
+    download_dash_representation::<fn(_)>(
+        &client,
+        &cfg,
+        rep,
+        &work_dir,
+        &dest,
+        Some(&origin),
+        None,
+    )
+    .await
+    .unwrap();
 
     let mut expected = Vec::new();
     expected.extend_from_slice(init);
@@ -199,4 +242,88 @@ fn drm_error_code_is_consistent() {
             .code(),
         ErrorCode::DrmUnsupported
     );
+}
+
+#[tokio::test]
+async fn fetch_bytes_rejects_mismatched_content_range_and_cross_origin_leaks() {
+    use afflux_core::media::{ByteRange, fetch_bytes};
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_cookie = Arc::new(Mutex::new(false));
+    let saw_cookie_bg = saw_cookie.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("cookie:") {
+                *saw_cookie_bg.lock().unwrap() = true;
+            }
+            let body = if req.contains("bad-range") {
+                b"WRONG" as &[u8]
+            } else {
+                b"OK"
+            };
+            let resp = if req.contains("bad-range") {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/10\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
+
+    let cfg = MediaDownloaderConfig {
+        cookies: Some("sid=SECRET".into()),
+        referer: Some("https://manifest.example.com/list.m3u8".into()),
+        ..MediaDownloaderConfig::default()
+    };
+    let client = build_media_http_client(&cfg).unwrap();
+    let foreign_origin = url::Url::parse("https://manifest.example.com/list.m3u8").unwrap();
+
+    // Cross-origin direct segment request must NOT send Cookie.
+    let (data, _) = fetch_bytes(
+        &client,
+        &cfg,
+        &format!("http://{addr}/ok"),
+        None,
+        1024,
+        Some(&foreign_origin),
+    )
+    .await
+    .unwrap();
+    assert_eq!(data, b"OK");
+    assert!(!*saw_cookie.lock().unwrap());
+
+    // Mismatched Content-Range (requested 5..=9, got 0..=4) must fail.
+    let err = fetch_bytes(
+        &client,
+        &cfg,
+        &format!("http://{addr}/bad-range"),
+        Some(ByteRange {
+            offset: 5,
+            length: 5,
+        }),
+        1024,
+        Some(&foreign_origin),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RemoteChanged);
+
+    server.abort();
 }

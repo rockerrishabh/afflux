@@ -12,7 +12,8 @@ use crate::error::CoreError;
 use crate::media::{
     ByteRange, FetchSegment, MAX_MANIFEST_BYTES, MediaDownloaderConfig, MediaInfo, MediaProtocol,
     MediaStreamKind, MediaTrack, QualitySelector, SegmentDownloadProgress,
-    download_and_assemble_segments, is_drm_key_system, resolve_http_ref, validate_http_url,
+    compute_segment_fingerprint, download_and_assemble_segments, resolve_http_ref,
+    validate_http_url,
 };
 use reqwest::Client;
 use roxmltree::{Document, Node};
@@ -56,11 +57,21 @@ pub struct DashSegment {
 }
 
 /// Inherited segment addressing context across Period -> AdaptationSet -> Representation.
+/// Tracks the closest addressing kind level and merges `SegmentTemplate` attributes individually
+/// per ISO/IEC 23009-1 §5.3.9.
 #[derive(Clone, Default)]
 struct SegmentContext<'a> {
     segment_base: Option<Node<'a, 'a>>,
     segment_list: Option<Node<'a, 'a>>,
-    segment_template: Option<Node<'a, 'a>>,
+    template_chain: Vec<Node<'a, 'a>>,
+    primary_kind: Option<AddressingKind>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressingKind {
+    Template,
+    List,
+    Base,
 }
 
 impl<'a> SegmentContext<'a> {
@@ -68,13 +79,36 @@ impl<'a> SegmentContext<'a> {
         let mut next = self.clone();
         for child in node.children().filter(Node::is_element) {
             match child.tag_name().name() {
-                "SegmentBase" => next.segment_base = Some(child),
-                "SegmentList" => next.segment_list = Some(child),
-                "SegmentTemplate" => next.segment_template = Some(child),
+                "SegmentBase" => {
+                    next.segment_base = Some(child);
+                    next.primary_kind = Some(AddressingKind::Base);
+                }
+                "SegmentList" => {
+                    next.segment_list = Some(child);
+                    next.primary_kind = Some(AddressingKind::List);
+                }
+                "SegmentTemplate" => {
+                    next.template_chain.push(child);
+                    next.primary_kind = Some(AddressingKind::Template);
+                }
                 _ => {}
             }
         }
         next
+    }
+
+    fn template_attr(&self, name: &str) -> Option<&'a str> {
+        self.template_chain
+            .iter()
+            .rev()
+            .find_map(|n| n.attribute(name))
+    }
+
+    fn template_timeline(&self) -> Option<Node<'a, 'a>> {
+        self.template_chain.iter().rev().find_map(|n| {
+            n.children()
+                .find(|c| c.is_element() && c.tag_name().name() == "SegmentTimeline")
+        })
     }
 }
 
@@ -105,6 +139,7 @@ pub fn parse_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreError> {
 
     let mut video_representations = Vec::new();
     let mut audio_representations = Vec::new();
+    let mut remaining_segments = MAX_TIMELINE_SEGMENTS;
 
     for period in root
         .children()
@@ -161,8 +196,15 @@ pub fn parse_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreError> {
                     .or_else(|| aset.attribute("frameRate"))
                     .and_then(parse_frame_rate);
 
-                let (initialization, segments) =
-                    resolve_segments(&rep_ctx, &rep_base, &id, bandwidth_bps, period_dur_ms)?;
+                let (initialization, segments) = resolve_segments(
+                    &rep_ctx,
+                    &rep_base,
+                    &id,
+                    bandwidth_bps,
+                    period_dur_ms,
+                    is_dynamic,
+                    &mut remaining_segments,
+                )?;
 
                 let repr = DashRepresentation {
                     id,
@@ -290,12 +332,17 @@ pub fn select_dash_tracks<'a>(
 }
 
 /// Downloads a single DASH representation (init + all segments) concurrently with resume.
+///
+/// `credential_origin` should be the parsed URL of the manifest so cookies/`Referer`/custom
+/// headers are never leaked to cross-origin segments referenced directly in the MPD.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_dash_representation<P>(
     client: &Client,
     cfg: &MediaDownloaderConfig,
     rep: &DashRepresentation,
     work_dir: &Path,
     dest_path: &Path,
+    credential_origin: Option<&Url>,
     on_progress: Option<Arc<P>>,
 ) -> Result<u64, CoreError>
 where
@@ -316,6 +363,7 @@ where
             range: seg.byte_range,
         });
     }
+    let fingerprint = compute_segment_fingerprint(&fetch_segments, &format!("dash\0{}", rep.id));
     let noop = Arc::new(|_idx: usize, data: Vec<u8>| async move { Ok::<_, CoreError>(data) });
     download_and_assemble_segments(
         client,
@@ -323,6 +371,8 @@ where
         fetch_segments,
         work_dir,
         dest_path,
+        credential_origin,
+        &fingerprint,
         noop,
         on_progress,
     )
@@ -330,16 +380,14 @@ where
 }
 
 fn reject_content_protection(node: Node<'_, '_>) -> Result<(), CoreError> {
-    for cp in node
+    if let Some(cp) = node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "ContentProtection")
+        .find(|n| n.is_element() && n.tag_name().name() == "ContentProtection")
     {
         let scheme = cp.attribute("schemeIdUri").unwrap_or("unknown");
-        if is_drm_key_system(scheme) || !scheme.is_empty() {
-            return Err(CoreError::DrmUnsupported(format!(
-                "DASH ContentProtection scheme '{scheme}' is not supported"
-            )));
-        }
+        return Err(CoreError::DrmUnsupported(format!(
+            "DASH ContentProtection scheme '{scheme}' is not supported"
+        )));
     }
     Ok(())
 }
@@ -379,47 +427,62 @@ fn resolve_segments(
     rep_id: &str,
     bandwidth_bps: u64,
     period_dur_ms: Option<u64>,
+    is_dynamic: bool,
+    remaining_segments: &mut usize,
 ) -> Result<(Option<DashSegment>, Vec<DashSegment>), CoreError> {
-    if let Some(tmpl) = ctx.segment_template {
-        return resolve_segment_template(tmpl, base, rep_id, bandwidth_bps, period_dur_ms);
-    }
-    if let Some(list) = ctx.segment_list {
-        return resolve_segment_list(list, base);
-    }
-    if let Some(sb) = ctx.segment_base {
-        let init = sb
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "Initialization")
-            .and_then(|n| {
-                let range = n.attribute("range").and_then(parse_dash_range);
-                let url = match n.attribute("sourceURL") {
-                    Some(s) => resolve_http_ref(base, s).ok()?,
-                    None => base.to_string(),
-                };
-                Some(DashSegment {
-                    url,
-                    byte_range: range,
-                })
-            });
-        // Single-file SegmentBase: if an init range exists, request the remainder or the whole resource.
-        let media = DashSegment {
-            url: base.to_string(),
-            byte_range: None,
-        };
-        return Ok((init, vec![media]));
-    }
-    Ok((
-        None,
-        vec![DashSegment {
-            url: base.to_string(),
-            byte_range: None,
-        }],
-    ))
+    let result = match ctx.primary_kind {
+        Some(AddressingKind::Template) => resolve_segment_template(
+            ctx,
+            base,
+            rep_id,
+            bandwidth_bps,
+            period_dur_ms,
+            is_dynamic,
+            *remaining_segments,
+        )?,
+        Some(AddressingKind::List) if ctx.segment_list.is_some() => {
+            resolve_segment_list(ctx.segment_list.unwrap(), base, *remaining_segments)?
+        }
+        Some(AddressingKind::Base) => {
+            // Single-file progressive SegmentBase: fetch the complete resource once instead of
+            // prepending `<Initialization range="0-N"/>` in front of the full file (which would
+            // duplicate the header bytes).
+            if *remaining_segments == 0 {
+                return Err(CoreError::InvalidRequest(
+                    "DASH manifest exceeds maximum total segment count".into(),
+                ));
+            }
+            (
+                None,
+                vec![DashSegment {
+                    url: base.to_string(),
+                    byte_range: None,
+                }],
+            )
+        }
+        _ => {
+            if *remaining_segments == 0 {
+                return Err(CoreError::InvalidRequest(
+                    "DASH manifest exceeds maximum total segment count".into(),
+                ));
+            }
+            (
+                None,
+                vec![DashSegment {
+                    url: base.to_string(),
+                    byte_range: None,
+                }],
+            )
+        }
+    };
+    *remaining_segments = remaining_segments.saturating_sub(result.1.len());
+    Ok(result)
 }
 
 fn resolve_segment_list(
     list: Node<'_, '_>,
     base: &Url,
+    max_segments: usize,
 ) -> Result<(Option<DashSegment>, Vec<DashSegment>), CoreError> {
     let init = list
         .children()
@@ -440,39 +503,41 @@ fn resolve_segment_list(
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "SegmentURL")
     {
+        if segments.len() >= max_segments {
+            return Err(CoreError::InvalidRequest(
+                "DASH manifest exceeds maximum total segment count".into(),
+            ));
+        }
         let byte_range = seg.attribute("mediaRange").and_then(parse_dash_range);
         let url = match seg.attribute("media") {
             Some(m) => resolve_http_ref(base, m)?,
             None => base.to_string(),
         };
         segments.push(DashSegment { url, byte_range });
-        if segments.len() >= MAX_TIMELINE_SEGMENTS {
-            return Err(CoreError::InvalidRequest(
-                "DASH SegmentList exceeds maximum segment count".into(),
-            ));
-        }
     }
     Ok((init, segments))
 }
 
 fn resolve_segment_template(
-    tmpl: Node<'_, '_>,
+    ctx: &SegmentContext<'_>,
     base: &Url,
     rep_id: &str,
     bandwidth_bps: u64,
     period_dur_ms: Option<u64>,
+    is_dynamic: bool,
+    max_segments: usize,
 ) -> Result<(Option<DashSegment>, Vec<DashSegment>), CoreError> {
-    let start_number = tmpl
-        .attribute("startNumber")
+    let start_number = ctx
+        .template_attr("startNumber")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(1);
-    let timescale = tmpl
-        .attribute("timescale")
+    let timescale = ctx
+        .template_attr("timescale")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(1)
         .max(1);
 
-    let init = match tmpl.attribute("initialization") {
+    let init = match ctx.template_attr("initialization") {
         Some(pattern) => {
             let expanded = expand_template(pattern, rep_id, bandwidth_bps, start_number, 0);
             Some(DashSegment {
@@ -483,17 +548,19 @@ fn resolve_segment_template(
         None => None,
     };
 
-    let Some(media_pattern) = tmpl.attribute("media") else {
+    let Some(media_pattern) = ctx.template_attr("media") else {
         return Ok((init, Vec::new()));
     };
 
     let mut segments = Vec::new();
-    if let Some(timeline) = tmpl
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "SegmentTimeline")
-    {
+    if let Some(timeline) = ctx.template_timeline() {
         let mut current_time: u64 = 0;
         let mut number = start_number;
+        let period_end_ticks = period_dur_ms.map(|ms| {
+            (ms as u128)
+                .saturating_mul(timescale as u128)
+                .div_ceil(1000)
+        });
         for s_node in timeline
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "S")
@@ -509,16 +576,31 @@ fn resolve_segment_template(
                 .attribute("r")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
-            if r_raw < 0 {
-                // Negative `r` means repeat until end of period; cap defensively.
+            let repeats: usize = if r_raw < 0 {
+                if is_dynamic || d == 0 {
+                    return Err(CoreError::InvalidRequest(
+                        "DASH SegmentTimeline negative repeat requires static period duration"
+                            .into(),
+                    ));
+                }
+                let Some(end_ticks) = period_end_ticks else {
+                    return Err(CoreError::InvalidRequest(
+                        "DASH SegmentTimeline negative repeat requires period duration".into(),
+                    ));
+                };
+                if (current_time as u128) >= end_ticks {
+                    0
+                } else {
+                    let span = end_ticks - (current_time as u128);
+                    let count = span.div_ceil(d as u128);
+                    usize::try_from(count).unwrap_or(max_segments.saturating_add(1))
+                }
+            } else {
+                (r_raw as usize).saturating_add(1)
+            };
+            if segments.len().saturating_add(repeats) > max_segments {
                 return Err(CoreError::InvalidRequest(
-                    "DASH SegmentTimeline negative repeat requires live window handling".into(),
-                ));
-            }
-            let repeats = (r_raw as usize).saturating_add(1);
-            if segments.len().saturating_add(repeats) > MAX_TIMELINE_SEGMENTS {
-                return Err(CoreError::InvalidRequest(
-                    "DASH SegmentTimeline exceeds maximum segment count".into(),
+                    "DASH manifest exceeds maximum total segment count".into(),
                 ));
             }
             for _ in 0..repeats {
@@ -533,7 +615,7 @@ fn resolve_segment_template(
             }
         }
     } else if let (Some(duration), Some(period_ms)) = (
-        tmpl.attribute("duration")
+        ctx.template_attr("duration")
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&d| d > 0),
         period_dur_ms,
@@ -542,9 +624,9 @@ fn resolve_segment_template(
             .saturating_mul(timescale as u128)
             .div_ceil(1000);
         let count = total_ticks.div_ceil(duration as u128);
-        if count > MAX_TIMELINE_SEGMENTS as u128 {
+        if count > max_segments as u128 {
             return Err(CoreError::InvalidRequest(
-                "DASH SegmentTemplate duration exceeds maximum segment count".into(),
+                "DASH manifest exceeds maximum total segment count".into(),
             ));
         }
         for idx in 0..(count as usize) {
@@ -750,17 +832,38 @@ mod tests {
                 length: 1024
             })
         );
+        assert!(parsed.video_representations[1].initialization.is_none());
+        assert_eq!(parsed.video_representations[1].segments.len(), 1);
         assert_eq!(
-            parsed.video_representations[1]
-                .initialization
-                .as_ref()
-                .unwrap()
-                .byte_range,
-            Some(ByteRange {
-                offset: 0,
-                length: 1000
-            })
+            parsed.video_representations[1].segments[0].url,
+            "https://example.com/v/progressive.mp4"
         );
+    }
+
+    #[test]
+    fn expands_static_negative_repeat_and_inherits_template_attrs() {
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT12S">
+  <Period>
+    <SegmentTemplate timescale="1000" startNumber="5" initialization="$RepresentationID$/init.mp4"/>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate media="$RepresentationID$/seg-$Number$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="4000" r="-1"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let parsed = parse_mpd(mpd, "https://example.com/m.mpd").unwrap();
+        let v1 = &parsed.video_representations[0];
+        assert_eq!(
+            v1.initialization.as_ref().unwrap().url,
+            "https://example.com/v1/init.mp4"
+        );
+        assert_eq!(v1.segments.len(), 3);
+        assert_eq!(v1.segments[0].url, "https://example.com/v1/seg-5.m4s");
+        assert_eq!(v1.segments[2].url, "https://example.com/v1/seg-7.m4s");
     }
 
     #[test]

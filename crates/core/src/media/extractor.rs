@@ -89,9 +89,16 @@ impl SidecarManifest {
     /// Verifies that the manifest contains valid SHA-256 digests, safe relative paths,
     /// and a matched `yt-dlp` + `yt-dlp-ejs` pair.
     pub fn validate(&self) -> Result<(), CoreError> {
+        let mut seen = std::collections::BTreeSet::new();
         let mut yt_dlp: Option<&SidecarEntry> = None;
         let mut yt_dlp_ejs: Option<&SidecarEntry> = None;
         for entry in &self.entries {
+            if !seen.insert(entry.kind) {
+                return Err(CoreError::InvalidRequest(format!(
+                    "duplicate sidecar entry for {:?}",
+                    entry.kind
+                )));
+            }
             if !is_safe_rel_path(&entry.rel_path) {
                 return Err(CoreError::InvalidRequest(format!(
                     "unsafe sidecar relative path for {:?}",
@@ -178,9 +185,9 @@ pub fn build_yt_dlp_info_args(
 ) -> Result<Vec<String>, CoreError> {
     let validated = validate_http_url(url)?;
     let mut args = vec![
+        "--ignore-config".to_string(),
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
-        "--no-call-home".to_string(),
         "--no-exec".to_string(),
         "--skip-download".to_string(),
     ];
@@ -503,10 +510,11 @@ pub fn parse_yt_dlp_playlist_json(raw_json: &str) -> Result<PlaylistInfo, CoreEr
                 .iter()
                 .enumerate()
                 .filter_map(|(i, e)| {
-                    let url = e
-                        .get("url")
-                        .or_else(|| e.get("webpage_url"))
+                    let raw_url = e
+                        .get("webpage_url")
+                        .or_else(|| e.get("url"))
                         .and_then(Value::as_str)?;
+                    let validated = validate_http_url(raw_url).ok()?;
                     Some(PlaylistItem {
                         index: i as u32,
                         id: e
@@ -515,7 +523,7 @@ pub fn parse_yt_dlp_playlist_json(raw_json: &str) -> Result<PlaylistInfo, CoreEr
                             .unwrap_or("")
                             .to_string(),
                         title: e.get("title").and_then(Value::as_str).map(str::to_string),
-                        url: url.to_string(),
+                        url: validated.into(),
                         duration_ms: e
                             .get("duration")
                             .and_then(Value::as_f64)
@@ -583,16 +591,17 @@ fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Ensures an `ffmpeg` path argument cannot be interpreted as a CLI option (e.g. `-foo`).
+/// Forces ffmpeg's `file:` protocol so filenames like `concat:a|b`, `pipe:1`, `http://...`,
+/// or leading `-` can never be parsed as CLI flags or remote/special protocols.
 fn safe_ffmpeg_path(path: &Path) -> Result<String, CoreError> {
     let s = path.to_string_lossy();
     if s.is_empty() {
         return Err(CoreError::InvalidRequest("empty ffmpeg path".into()));
     }
-    if s.starts_with('-') {
-        Ok(format!("./{s}"))
+    if path.is_absolute() || s.starts_with("./") || s.starts_with(".\\") {
+        Ok(format!("file:{s}"))
     } else {
-        Ok(s.into_owned())
+        Ok(format!("file:./{s}"))
     }
 }
 
@@ -683,12 +692,14 @@ mod tests {
         .unwrap();
         let sep = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[sep + 1], "https://www.youtube.com/watch?v=abc123");
+        assert!(args.contains(&"--ignore-config".to_string()));
+        assert!(!args.contains(&"--no-call-home".to_string()));
         assert!(args.contains(&"--no-exec".to_string()));
         assert!(args.contains(&"quickjs:/opt/afflux/qjs".to_string()));
 
         let mux = build_ffmpeg_mux_args(&MuxRequest {
             video_path: PathBuf::from("-evil-video.mp4"),
-            audio_path: Some(PathBuf::from("audio.m4a")),
+            audio_path: Some(PathBuf::from("concat:a|b")),
             subtitles: vec![(PathBuf::from("en.vtt"), Some("eng".into()))],
             thumbnail_path: Some(PathBuf::from("cover.jpg")),
             title: Some("Sample".into()),
@@ -697,7 +708,8 @@ mod tests {
             overwrite: false,
         })
         .unwrap();
-        assert!(mux.contains(&"./-evil-video.mp4".to_string()));
+        assert!(mux.contains(&"file:./-evil-video.mp4".to_string()));
+        assert!(mux.contains(&"file:./concat:a|b".to_string()));
         assert!(mux.contains(&"-c".to_string()));
         assert!(mux.contains(&"copy".to_string()));
     }
@@ -734,5 +746,43 @@ mod tests {
         assert!(is_youtube_url("https://music.youtube.com/watch?v=abc"));
         assert!(!is_youtube_url("https://evil-youtube.com/watch?v=abc"));
         assert!(!is_youtube_url("javascript:youtube.com"));
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_kinds_and_playlist_filters_non_http() {
+        let digest = "b".repeat(64);
+        let dup = SidecarManifest {
+            bundle_version: "1".into(),
+            yt_dlp_pair_tag: "2026.12.01".into(),
+            entries: vec![
+                SidecarEntry {
+                    kind: SidecarKind::QuickJs,
+                    version: "1".into(),
+                    rel_path: "qjs1".into(),
+                    sha256_hex: digest.clone(),
+                },
+                SidecarEntry {
+                    kind: SidecarKind::QuickJs,
+                    version: "2".into(),
+                    rel_path: "qjs2".into(),
+                    sha256_hex: digest,
+                },
+            ],
+        };
+        assert!(dup.validate().is_err());
+
+        let pl = parse_yt_dlp_playlist_json(
+            r#"{
+                "webpage_url": "https://www.youtube.com/playlist?list=PL1",
+                "title": "PL",
+                "entries": [
+                    {"id": "1", "url": "abc123", "title": "bare id"},
+                    {"id": "2", "url": "https://www.youtube.com/watch?v=real", "title": "ok"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(pl.items.len(), 1);
+        assert_eq!(pl.items[0].url, "https://www.youtube.com/watch?v=real");
     }
 }

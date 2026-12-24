@@ -9,13 +9,16 @@ pub mod extractor;
 pub mod hls;
 
 use crate::error::CoreError;
+use crate::http_parse::{ContentRange, parse_content_range};
 use crate::redact::{is_sensitive_header, redact_url_for_log};
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, HeaderMap, HeaderName, HeaderValue, RANGE, REFERER, USER_AGENT,
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE,
+    REFERER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,7 @@ use std::time::Duration;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use url::Url;
 
 /// Maximum manifest body size accepted by the HLS/DASH parsers (guards against OOM on hostile input).
@@ -364,18 +368,23 @@ fn origins_match(a: &Url, b: &Url) -> bool {
 }
 
 /// Fetches a bounded response body (HTTP/1.1, manual redirects stripping sensitive headers cross-origin).
+///
+/// `credential_origin` restricts cookies, `Referer`, and custom headers strictly to the
+/// trusted manifest origin even when a manifest directly references a cross-origin segment or key.
 pub async fn fetch_bytes(
     client: &Client,
     cfg: &MediaDownloaderConfig,
     url_str: &str,
     range: Option<ByteRange>,
     max_bytes: usize,
+    credential_origin: Option<&Url>,
 ) -> Result<(Vec<u8>, Url), CoreError> {
     let initial = validate_http_url(url_str)?;
+    let trusted_origin = credential_origin.unwrap_or(&initial);
     let mut current = initial.clone();
 
     for _hop in 0..=MAX_REDIRECT_HOPS {
-        let same_origin = origins_match(&initial, &current);
+        let same_origin = origins_match(trusted_origin, &current);
         let headers = build_request_headers(cfg, range, same_origin);
         let resp = client
             .get(current.clone())
@@ -414,6 +423,51 @@ pub async fn fetch_bytes(
             )));
         }
 
+        if range.is_some()
+            && let Some(ce) = resp
+                .headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+            && !ce.trim().is_empty()
+            && !ce.trim().eq_ignore_ascii_case("identity")
+        {
+            return Err(CoreError::RemoteChanged(
+                "server returned non-identity Content-Encoding for ranged media request".into(),
+            ));
+        }
+
+        // Validate Content-Range on 206 Partial Content before accepting any ranged bytes.
+        if let Some(br) = range
+            && status == StatusCode::PARTIAL_CONTENT
+        {
+            let expected_end = br
+                .end_inclusive()
+                .ok_or_else(|| CoreError::InvalidRequest("empty byte range requested".into()))?;
+            let cr_header = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoreError::RemoteChanged(
+                        "server returned HTTP 206 without Content-Range header".into(),
+                    )
+                })?;
+            let (start, end) = match parse_content_range(cr_header) {
+                Some(ContentRange::Range { start, end, .. }) => (start, end),
+                _ => {
+                    return Err(CoreError::RemoteChanged(
+                        "server returned invalid Content-Range header".into(),
+                    ));
+                }
+            };
+            if start != br.offset || end != expected_end {
+                return Err(CoreError::RemoteChanged(format!(
+                    "Content-Range mismatch: requested {}-{expected_end}, got {start}-{end}",
+                    br.offset
+                )));
+            }
+        }
+
         // If we explicitly requested a byte range and the server returned 200 OK instead of
         // 206 Partial Content, slice locally only if within max_bytes.
         let got_full_for_range = range.is_some() && status == StatusCode::OK;
@@ -430,20 +484,28 @@ pub async fn fetch_bytes(
             buf.extend_from_slice(&bytes);
         }
 
-        if got_full_for_range && let Some(br) = range {
-            let start = usize::try_from(br.offset)
-                .map_err(|_| CoreError::InvalidRequest("byte range offset overflow".into()))?;
-            let end = br
-                .offset
-                .checked_add(br.length)
-                .and_then(|e| usize::try_from(e).ok())
-                .ok_or_else(|| CoreError::InvalidRequest("byte range end overflow".into()))?;
-            if end > buf.len() {
-                return Err(CoreError::RemoteChanged(
-                    "server ignored Range and returned shorter body".into(),
-                ));
+        if let Some(br) = range {
+            if got_full_for_range {
+                let start = usize::try_from(br.offset)
+                    .map_err(|_| CoreError::InvalidRequest("byte range offset overflow".into()))?;
+                let end = br
+                    .offset
+                    .checked_add(br.length)
+                    .and_then(|e| usize::try_from(e).ok())
+                    .ok_or_else(|| CoreError::InvalidRequest("byte range end overflow".into()))?;
+                if end > buf.len() {
+                    return Err(CoreError::RemoteChanged(
+                        "server ignored Range and returned shorter body".into(),
+                    ));
+                }
+                buf = buf[start..end].to_vec();
+            } else if status == StatusCode::PARTIAL_CONTENT && buf.len() as u64 != br.length {
+                return Err(CoreError::RemoteChanged(format!(
+                    "partial body length mismatch: expected {} bytes, got {}",
+                    br.length,
+                    buf.len()
+                )));
             }
-            buf = buf[start..end].to_vec();
         }
 
         return Ok((buf, current));
@@ -458,10 +520,44 @@ pub async fn fetch_manifest_text(
     cfg: &MediaDownloaderConfig,
     url_str: &str,
 ) -> Result<(String, Url), CoreError> {
-    let (bytes, final_url) = fetch_bytes(client, cfg, url_str, None, MAX_MANIFEST_BYTES).await?;
+    let origin = validate_http_url(url_str)?;
+    let (bytes, final_url) = fetch_bytes(
+        client,
+        cfg,
+        url_str,
+        None,
+        MAX_MANIFEST_BYTES,
+        Some(&origin),
+    )
+    .await?;
     let text = String::from_utf8(bytes)
         .map_err(|_| CoreError::InvalidRequest("media manifest is not valid UTF-8".into()))?;
     Ok((text, final_url))
+}
+
+/// Computes a stable SHA-256 fingerprint for a segment list (plus optional salt/key metadata)
+/// so stale cached `.seg` files from a different playlist are never spliced into a download.
+pub(crate) fn compute_segment_fingerprint(segments: &[FetchSegment], extra: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(extra.as_bytes());
+    hasher.update(b"\0");
+    for seg in segments {
+        hasher.update(seg.index.to_le_bytes());
+        hasher.update(b":");
+        hasher.update(seg.url.as_bytes());
+        hasher.update(b":");
+        if let Some(br) = seg.range {
+            hasher.update(br.offset.to_le_bytes());
+            hasher.update(b"-");
+            hasher.update(br.length.to_le_bytes());
+        }
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Internal descriptor for a single fetchable media segment (init or chunk).
@@ -479,17 +575,22 @@ fn is_retryable(err: &CoreError) -> bool {
     matches!(err, CoreError::NetworkTimeout(_) | CoreError::Internal(_))
 }
 
-/// Downloads `segments` concurrently with retry/backoff and durable per-segment caching,
-/// then concatenates them atomically into `dest_path`.
+/// Downloads `segments` concurrently with retry/backoff, exclusive work-dir locking,
+/// cache fingerprinting, and durable per-segment caching, then assembles them atomically
+/// into `dest_path`.
 ///
-/// Resumability: any segment whose `.seg` file already exists in `work_dir` is reused without
-/// re-downloading. Call `work_dir` cleanup only after successful final assembly.
+/// Resumability: any segment whose `.seg` file already exists in `work_dir` is reused only
+/// when the stored cache fingerprint matches `cache_fingerprint`. On first task failure all
+/// sibling tasks are aborted immediately via `JoinSet::abort_all()`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_and_assemble_segments<F, Fut, P>(
     client: &Client,
     cfg: &MediaDownloaderConfig,
     segments: Vec<FetchSegment>,
     work_dir: &Path,
     dest_path: &Path,
+    credential_origin: Option<&Url>,
+    cache_fingerprint: &str,
     transform: Arc<F>,
     on_progress: Option<Arc<P>>,
 ) -> Result<u64, CoreError>
@@ -508,23 +609,65 @@ where
         fs::create_dir_all(parent).await?;
     }
 
+    // Acquire an exclusive lock on `work_dir` so two downloads never race on shared `.seg` paths.
+    let lock_path = work_dir.join(".afflux.seg.lock");
+    let _lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .and_then(|f| {
+            f.try_lock().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "work directory is locked by another active media download",
+                )
+            })?;
+            Ok(f)
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                CoreError::EngineLocked(lock_path.to_string_lossy().into_owned())
+            } else {
+                CoreError::from_io(e)
+            }
+        })?;
+
+    // Validate cache fingerprint: wipe stale `.seg`/`.tmp` files if manifest changed.
+    let fp_path = work_dir.join(".cache_fingerprint");
+    let existing_fp = fs::read_to_string(&fp_path).await.ok();
+    if existing_fp.as_deref().map(str::trim) != Some(cache_fingerprint) {
+        let mut entries = fs::read_dir(work_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.ends_with(".seg") || name_s.ends_with(".seg.tmp") {
+                let _ = fs::remove_file(entry.path()).await;
+            }
+        }
+        fs::write(&fp_path, cache_fingerprint.as_bytes()).await?;
+    }
+
     let total_segments = segments.len();
     let sem = Arc::new(Semaphore::new(cfg.concurrency.clamp(1, 16)));
     let completed = Arc::new(AtomicUsize::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
+    let owned_origin = credential_origin.cloned();
 
-    let mut handles = Vec::with_capacity(total_segments);
+    let mut join_set = JoinSet::new();
     for seg in segments {
         let client = client.clone();
         let cfg = cfg.clone();
         let sem = sem.clone();
         let work_dir = work_dir.to_path_buf();
+        let origin = owned_origin.clone();
         let transform = transform.clone();
         let completed = completed.clone();
         let total_bytes = total_bytes.clone();
         let on_progress = on_progress.clone();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = sem
                 .acquire()
                 .await
@@ -547,7 +690,16 @@ where
 
             let mut attempt: u32 = 0;
             let raw = loop {
-                match fetch_bytes(&client, &cfg, &seg.url, seg.range, MAX_SEGMENT_BYTES).await {
+                match fetch_bytes(
+                    &client,
+                    &cfg,
+                    &seg.url,
+                    seg.range,
+                    MAX_SEGMENT_BYTES,
+                    origin.as_ref(),
+                )
+                .await
+                {
                     Ok((data, _)) => break data,
                     Err(err) if attempt < cfg.max_retries && is_retryable(&err) => {
                         attempt += 1;
@@ -578,13 +730,25 @@ where
                 });
             }
             Ok(())
-        }));
+        });
     }
 
-    for handle in handles {
-        handle
-            .await
-            .map_err(|e| CoreError::Internal(format!("segment task panicked: {e}")))??;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(CoreError::Internal(format!(
+                    "segment task panicked: {join_err}"
+                )));
+            }
+        }
     }
 
     // Assemble segments sequentially into a temporary file, sync, then rename atomically.
@@ -623,6 +787,7 @@ where
         let _ = dir.sync_all();
     }
 
+    drop(_lock_file);
     let _ = fs::remove_dir_all(work_dir).await;
     Ok(assembled_bytes)
 }
