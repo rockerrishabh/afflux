@@ -8,12 +8,27 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+bindgen = ["uniffi/bindgen", "uniffi/cli"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 name = "afflux_android"
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
 [dependencies]
 afflux-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+uniffi.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+rustls-platform-verifier.workspace = true
 
 [lints]
 workspace = true

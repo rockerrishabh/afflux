@@ -3,8 +3,15 @@ name: CodeQL (Advisory)
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+    paths:
+      - "**.rs"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - ".github/workflows/codeql.yml"
+      - ".github/codeql-config.yml"
+  # No pull_request trigger by decision (2026-12-24 grill): per-PR CodeQL
+  # cost ~13 min for advisory-only signal; push-to-main + weekly schedule
+  # catch alerts within a day. Revisit if a cached PR run ever lands <6 min.
   schedule:
     - cron: "0 7 * * 1"
   workflow_dispatch:
@@ -13,15 +20,27 @@ permissions:
   contents: read
   security-events: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: CodeQL (rust)
     runs-on: ubuntu-26.04
     timeout-minutes: 25
+    env:
+      # Rust extraction is dominated by recompiling proc-macros/deps from
+      # scratch; point the extractor at the workspace target dir so the
+      # rust-cache below actually speeds up subsequent runs.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -32,6 +51,8 @@ jobs:
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: rust
+          build-mode: none
+          config-file: ./.github/codeql-config.yml
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

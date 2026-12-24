@@ -80,6 +80,11 @@ tempfile = "3.27.0"
 windows-sys = "0.61.2"
 libc = "0.2.192"
 
+# Android bridge dependencies (apps/android/rust only; core stays Android-free)
+uniffi = { version = "0.33.0", features = ["tokio"] }
+jni = "0.22.5"
+rustls-platform-verifier = "0.7.1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

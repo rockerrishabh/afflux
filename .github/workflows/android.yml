@@ -1,0 +1,86 @@
+name: Android (Advisory)
+
+# The desktop CI only host-compiles apps/android/rust; the Android-only code
+# (JNI entry points behind cfg(target_os = "android")), the cargo-ndk cross
+# builds, and the Gradle app otherwise never build in CI. This job covers
+# them: NDK debug build (arm64) -> Kotlin binding drift check -> assembleDebug.
+# Advisory for now (not in the Protect main ruleset); promote once green.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/android/**"
+      - "crates/core/**"
+      - "crates/ipc/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/android/**"
+      - "crates/core/**"
+      - "crates/ipc/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  android:
+    name: Android (cargo-ndk + Gradle)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: "aarch64-linux-android,x86_64-linux-android"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-ndk
+
+      - name: Build Android libraries (debug, arm64-v8a)
+        run: cargo ndk -t arm64-v8a build -p afflux-android --locked
+
+      - name: Check generated Kotlin bindings are up to date
+        run: |
+          cargo run -p afflux-android --features bindgen --bin uniffi-bindgen --locked -- generate \
+            --library target/aarch64-linux-android/debug/libafflux_android.so \
+            --language kotlin --out-dir /tmp/bindings
+          diff -u apps/android/app/src/main/java/uniffi/afflux_android/afflux_android.kt \
+            /tmp/bindings/uniffi/afflux_android/afflux_android.kt
+
+      - name: Stage native library
+        run: |
+          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/debug/libafflux_android.so \
+            apps/android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Assemble debug APK
+        working-directory: apps/android
+        run: ./gradlew assembleDebug --stacktrace
