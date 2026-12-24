@@ -1,0 +1,127 @@
+{
+  "bundle_version": "2026.12.24",
+  "yt_dlp_pair_tag": "2026.12.12+ejs-0.9.0",
+  "artifacts": [
+    {
+      "platform": "windows-x86_64",
+      "kind": "yt_dlp",
+      "version": "2026.12.12",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+      "download_sha256_hex": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt-dlp.exe"
+    },
+    {
+      "platform": "windows-x86_64",
+      "kind": "yt_dlp_ejs",
+      "version": "0.9.0",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/ejs/releases/download/0.9.0/yt.solver.lib.min.js",
+      "download_sha256_hex": "e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt.solver.lib.min.js"
+    },
+    {
+      "platform": "windows-x86_64",
+      "kind": "quick_js",
+      "version": "0.19.0",
+      "license": "MIT",
+      "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-windows-x86_64.exe",
+      "download_sha256_hex": "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "qjs.exe"
+    },
+    {
+      "platform": "windows-x86_64",
+      "kind": "ffmpeg",
+      "version": "autobuild-2026-12-24-14-01",
+      "license": "GPL-3.0-or-later",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-win64-gpl.zip",
+      "download_sha256_hex": "8ce29810a646883ab2be9e8d13a920159f1164bb5a613307720eb238297362b6",
+      "archive_format": "zip",
+      "extract_bin_name": "ffmpeg.exe",
+      "install_rel_path": "ffmpeg.exe"
+    },
+    {
+      "platform": "linux-x86_64",
+      "kind": "yt_dlp",
+      "version": "2026.12.12",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux",
+      "download_sha256_hex": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt-dlp"
+    },
+    {
+      "platform": "linux-x86_64",
+      "kind": "yt_dlp_ejs",
+      "version": "0.9.0",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/ejs/releases/download/0.9.0/yt.solver.lib.min.js",
+      "download_sha256_hex": "e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt.solver.lib.min.js"
+    },
+    {
+      "platform": "linux-x86_64",
+      "kind": "quick_js",
+      "version": "0.19.0",
+      "license": "MIT",
+      "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-x86_64",
+      "download_sha256_hex": "a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "qjs"
+    },
+    {
+      "platform": "linux-x86_64",
+      "kind": "ffmpeg",
+      "version": "autobuild-2026-12-24-14-01",
+      "license": "GPL-3.0-or-later",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-linux64-gpl.tar.xz",
+      "download_sha256_hex": "dbd32e923aa6ff0b811efe31cf69afbf70b17ab41cf2586a4a422059a24b566d",
+      "archive_format": "tar_xz",
+      "extract_bin_name": "ffmpeg",
+      "install_rel_path": "ffmpeg"
+    },
+    {
+      "platform": "linux-aarch64",
+      "kind": "yt_dlp",
+      "version": "2026.12.12",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp",
+      "download_sha256_hex": "64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt-dlp"
+    },
+    {
+      "platform": "linux-aarch64",
+      "kind": "yt_dlp_ejs",
+      "version": "0.9.0",
+      "license": "Unlicense",
+      "url": "https://github.com/yt-dlp/ejs/releases/download/0.9.0/yt.solver.lib.min.js",
+      "download_sha256_hex": "e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "yt.solver.lib.min.js"
+    },
+    {
+      "platform": "linux-aarch64",
+      "kind": "quick_js",
+      "version": "0.19.0",
+      "license": "MIT",
+      "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-aarch64",
+      "download_sha256_hex": "c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12",
+      "archive_format": "none",
+      "extract_bin_name": null,
+      "install_rel_path": "qjs"
+    }
+  ]
+}

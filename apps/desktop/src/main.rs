@@ -480,6 +480,7 @@ fn main() {
                         proxy_url: non_empty(proxy.as_str()),
                         max_concurrent,
                         default_connections,
+                        check_updates_enabled: true,
                     }),
                     Some(&win),
                 ) {
@@ -877,7 +878,11 @@ async fn ipc_worker(
                                         });
                                     }
                                 }
-                                ResponsePayload::Handshake(_) | ResponsePayload::Pong => {}
+                                ResponsePayload::Handshake(_)
+                                | ResponsePayload::Pong
+                                | ResponsePayload::SidecarStatus(_)
+                                | ResponsePayload::UpdateCheck(_)
+                                | ResponsePayload::MediaInfo(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {

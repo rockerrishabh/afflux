@@ -7,6 +7,7 @@
 pub mod dash;
 pub mod extractor;
 pub mod hls;
+pub mod sidecar_provision;
 
 use crate::error::CoreError;
 use crate::http_parse::{ContentRange, parse_content_range};
