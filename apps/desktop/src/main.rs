@@ -177,10 +177,12 @@ fn main() {
     window.set_dark_mode(prefs.dark_mode);
 
     let view_state = Arc::new(Mutex::new(SharedViewState::default()));
+    let check_updates_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>(64);
 
     let weak = window.as_weak();
     let state_for_worker = view_state.clone();
+    let cu_for_worker = check_updates_flag.clone();
     std::thread::Builder::new()
         .name("afflux-desktop-ipc".into())
         .spawn(move || {
@@ -188,7 +190,7 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("build tokio current_thread runtime");
-            rt.block_on(ipc_worker(weak, state_for_worker, cmd_rx));
+            rt.block_on(ipc_worker(weak, state_for_worker, cu_for_worker, cmd_rx));
         })
         .expect("spawn IPC worker thread");
 
@@ -455,6 +457,7 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let cu = check_updates_flag.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns| {
             let kbps = match parse_speed_kbps(&speed_kbps) {
                 Some(v) => v,
@@ -480,6 +483,7 @@ fn main() {
                         proxy_url: non_empty(proxy.as_str()),
                         max_concurrent,
                         default_connections,
+                        check_updates_enabled: cu.load(std::sync::atomic::Ordering::Relaxed),
                     }),
                     Some(&win),
                 ) {
@@ -575,6 +579,7 @@ async fn connect_with_autostart(endpoint: &str, allow_spawn: bool) -> Result<Ipc
 async fn ipc_worker(
     weak: slint::Weak<MainWindow>,
     state: Arc<Mutex<SharedViewState>>,
+    check_updates_flag: Arc<std::sync::atomic::AtomicBool>,
     mut cmd_rx: mpsc::Receiver<UiCmd>,
 ) {
     let endpoint = default_endpoint();
@@ -831,6 +836,10 @@ async fn ipc_worker(
                                 ResponsePayload::Settings(cfg) => {
                                     let was_save = settings_save_pending;
                                     settings_save_pending = false;
+                                    check_updates_flag.store(
+                                        cfg.check_updates_enabled,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());
                                         win.set_settings_speed_kbps((cfg.global_speed_limit_bps / 1024).to_string().into());
@@ -877,7 +886,11 @@ async fn ipc_worker(
                                         });
                                     }
                                 }
-                                ResponsePayload::Handshake(_) | ResponsePayload::Pong => {}
+                                ResponsePayload::Handshake(_)
+                                | ResponsePayload::Pong
+                                | ResponsePayload::SidecarStatus(_)
+                                | ResponsePayload::UpdateCheck(_)
+                                | ResponsePayload::MediaInfo(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {

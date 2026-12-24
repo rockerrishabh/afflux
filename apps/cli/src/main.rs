@@ -82,6 +82,18 @@ enum Cmd {
     ResumeAll,
     /// Gracefully shut down affluxd.
     Shutdown,
+    /// Inspect or install SHA-256-verified media sidecars (yt-dlp + yt-dlp-ejs + QuickJS + ffmpeg).
+    Sidecars {
+        #[command(subcommand)]
+        action: SidecarAction,
+    },
+    /// Extract media metadata (formats, tracks, subtitles) via provisioned yt-dlp sidecar.
+    Extract { url: String },
+    /// Check GitHub Releases for a newer Afflux version (opt-outable, no telemetry).
+    CheckUpdate {
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate/register Native Messaging host manifests for Chrome, Edge, and Firefox.
     RegisterNmh {
         #[arg(long)]
@@ -95,6 +107,12 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SidecarAction {
+    Status,
+    Install,
 }
 
 fn absolutize_path(p: PathBuf) -> PathBuf {
@@ -370,6 +388,12 @@ async fn main() {
         Cmd::PauseAll => Command::PauseAll,
         Cmd::ResumeAll => Command::ResumeAll,
         Cmd::Shutdown => Command::Shutdown,
+        Cmd::Sidecars { action } => match action {
+            SidecarAction::Status => Command::GetSidecarStatus,
+            SidecarAction::Install => Command::InstallSidecars,
+        },
+        Cmd::Extract { url } => Command::ExtractMedia { url },
+        Cmd::CheckUpdate { force } => Command::CheckForUpdates { force },
         Cmd::RegisterNmh {
             nmh_bin,
             chrome_id,
@@ -456,6 +480,38 @@ async fn main() {
         }
         ResponsePayload::Settings(cfg) => {
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        }
+        ResponsePayload::SidecarStatus(st) => {
+            println!(
+                "sidecars ready={} (platform={}, pair={})",
+                st.ready,
+                st.platform.as_deref().unwrap_or("unsupported"),
+                st.yt_dlp_pair_tag
+            );
+            for item in st.items {
+                println!(
+                    "  - {} {} installed={} verified={}",
+                    item.kind, item.version, item.installed, item.verified
+                );
+            }
+        }
+        ResponsePayload::UpdateCheck(info) => {
+            if info.skipped {
+                println!("update check skipped (disabled in settings)");
+            } else if info.update_available {
+                println!(
+                    "update available: {} -> {} ({})",
+                    info.current_version, info.latest_version, info.release_url
+                );
+            } else {
+                println!("up to date ({})", info.current_version);
+            }
+        }
+        ResponsePayload::MediaInfo(info) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&info).unwrap_or_default()
+            );
         }
         ResponsePayload::Error(err) => {
             eprintln!("error ({:?}): {}", err.code, err.message);

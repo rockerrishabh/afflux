@@ -321,6 +321,7 @@ pub fn master_to_media_info(source_url: &str, master: &HlsMasterPlaylist) -> Med
             height: v.height,
             frame_rate: v.frame_rate,
             url: v.uri.clone(),
+            headers: std::collections::BTreeMap::new(),
             is_default: i == 0,
             encrypted: false,
         })
@@ -344,6 +345,7 @@ pub fn master_to_media_info(source_url: &str, master: &HlsMasterPlaylist) -> Med
                         height: None,
                         frame_rate: None,
                         url: uri.clone(),
+                        headers: std::collections::BTreeMap::new(),
                         is_default: r.is_default,
                         encrypted: false,
                     });

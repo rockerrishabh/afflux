@@ -258,6 +258,7 @@ pub fn dash_to_media_info(source_url: &str, manifest: &DashManifest) -> MediaInf
             .or(r.initialization.as_ref())
             .map(|s| s.url.clone())
             .unwrap_or_else(|| source_url.to_string()),
+        headers: std::collections::BTreeMap::new(),
         is_default: idx == 0,
         encrypted: false,
     };

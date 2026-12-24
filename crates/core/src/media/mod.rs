@@ -7,6 +7,7 @@
 pub mod dash;
 pub mod extractor;
 pub mod hls;
+pub mod sidecar_provision;
 
 use crate::error::CoreError;
 use crate::http_parse::{ContentRange, parse_content_range};
@@ -98,6 +99,8 @@ pub struct MediaTrack {
     #[serde(default)]
     pub frame_rate: Option<f64>,
     pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub is_default: bool,
     /// True when the stream uses standard AES-128-CBC (non-DRM) segment encryption.

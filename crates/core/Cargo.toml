@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = []
-media = ["dep:aes", "dep:cbc", "dep:roxmltree"]
+media = ["dep:aes", "dep:cbc", "dep:roxmltree", "tokio/process"]
 torrent = []
 ftp = []
 

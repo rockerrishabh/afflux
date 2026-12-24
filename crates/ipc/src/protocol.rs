@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 3 when `EnqueueMedia` and DRM/extractor error codes were added
-/// (Chapter 7): a v2 daemon must reject the handshake with `VersionMismatch`.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Bumped to 4 when sidecar provisioning, update checking, and metadata extraction
+/// commands/responses were added (PR #11): a v3 daemon must reject the handshake
+/// with `VersionMismatch`.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -145,13 +146,30 @@ pub enum Command {
     Ping,
     AddDownload(AddDownloadRequest),
     EnqueueMedia(EnqueueMediaRequest),
+    ExtractMedia {
+        url: String,
+    },
+    GetSidecarStatus,
+    InstallSidecars,
+    CheckForUpdates {
+        #[serde(default)]
+        force: bool,
+    },
     RefreshDownloadUrl(RefreshDownloadUrlRequest),
-    PauseDownload { id: u64 },
-    ResumeDownload { id: u64 },
-    CancelDownload { id: u64 },
+    PauseDownload {
+        id: u64,
+    },
+    ResumeDownload {
+        id: u64,
+    },
+    CancelDownload {
+        id: u64,
+    },
     PauseAll,
     ResumeAll,
-    GetDownload { id: u64 },
+    GetDownload {
+        id: u64,
+    },
     ListDownloads(ListDownloadsRequest),
     GetDaemonStatus,
     GetSettings,
@@ -172,6 +190,10 @@ pub struct DaemonStatus {
     pub proxy_restart_required: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted daemon settings editable from desktop/CLI (never allowed from NMH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonSettings {
@@ -181,6 +203,71 @@ pub struct DaemonSettings {
     pub proxy_url: Option<String>,
     pub max_concurrent: u32,
     pub default_connections: u8,
+    #[serde(default = "default_true")]
+    pub check_updates_enabled: bool,
+}
+
+/// Verification status for one desktop media sidecar (`yt-dlp`, `yt-dlp-ejs`, `quick_js`, `ffmpeg`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSidecarItem {
+    pub kind: String,
+    pub version: String,
+    pub installed: bool,
+    pub verified: bool,
+}
+
+/// Aggregate desktop sidecar status returned by `GetSidecarStatus` / `InstallSidecars`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSidecarStatus {
+    pub platform: Option<String>,
+    pub bundle_version: String,
+    pub yt_dlp_pair_tag: String,
+    pub ready: bool,
+    pub items: Vec<MediaSidecarItem>,
+}
+
+/// Result of an opt-outable GitHub Releases update check (no telemetry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+/// Selectable media track summary returned to desktop/CLI by `ExtractMedia`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTrackView {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub codecs: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub bandwidth_bps: Option<u64>,
+    pub url: String,
+}
+
+/// Media metadata summary returned to desktop/CLI by `ExtractMedia` (never NMH).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfoView {
+    pub source_url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    pub is_live: bool,
+    pub video_tracks: Vec<MediaTrackView>,
+    pub audio_tracks: Vec<MediaTrackView>,
+    pub subtitle_languages: Vec<String>,
 }
 
 /// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
@@ -479,6 +566,9 @@ pub enum ResponsePayload {
     },
     DaemonStatus(DaemonStatus),
     Settings(DaemonSettings),
+    SidecarStatus(MediaSidecarStatus),
+    UpdateCheck(UpdateCheckInfo),
+    MediaInfo(MediaInfoView),
     Ok,
     Error(ErrorPayload),
 }
@@ -528,7 +618,11 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
                 downloads: downloads.iter().map(BrowserDownloadView::from).collect(),
                 next_cursor: *next_cursor,
             },
-            ResponsePayload::DaemonStatus(_) | ResponsePayload::Settings(_) => {
+            ResponsePayload::DaemonStatus(_)
+            | ResponsePayload::Settings(_)
+            | ResponsePayload::SidecarStatus(_)
+            | ResponsePayload::UpdateCheck(_)
+            | ResponsePayload::MediaInfo(_) => {
                 Self::Error(BrowserErrorPayload::from(ErrorCode::Forbidden))
             }
             ResponsePayload::Ok => Self::Ok,
@@ -636,6 +730,14 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::Shutdown));
         assert!(!is_allowed_for_nmh(&Command::GetDaemonStatus));
         assert!(!is_allowed_for_nmh(&Command::GetSettings));
+        assert!(!is_allowed_for_nmh(&Command::GetSidecarStatus));
+        assert!(!is_allowed_for_nmh(&Command::InstallSidecars));
+        assert!(!is_allowed_for_nmh(&Command::CheckForUpdates {
+            force: false
+        }));
+        assert!(!is_allowed_for_nmh(&Command::ExtractMedia {
+            url: "https://www.youtube.com/watch?v=abc".into()
+        }));
         assert!(!is_allowed_for_nmh(&Command::PauseAll));
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));

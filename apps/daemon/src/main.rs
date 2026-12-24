@@ -1,3 +1,10 @@
+use afflux_core::media::extractor::ExtractOptions;
+use afflux_core::media::sidecar_provision::{
+    SidecarStatusReport, UpstreamSidecarManifest, check_github_release_update,
+    current_platform_key, inspect_sidecar_status, install_sidecars, open_local_sidecar_manager,
+    run_yt_dlp_extract,
+};
+use afflux_core::media::{MediaDownloaderConfig, MediaInfo, build_media_http_client};
 use afflux_core::{
     AddDownloadOptions, CoreError, DbDurability, DownloadEngine, DownloadRecord,
     DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
@@ -6,9 +13,12 @@ use afflux_core::{
 use afflux_ipc::{
     ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus, DownloadEvent,
     DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream,
-    PROTOCOL_VERSION, ResponsePayload, SegmentInfo, default_endpoint, is_allowed_for_nmh,
-    read_json, sanitize_browser_add_request, write_json,
+    MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView, PROTOCOL_VERSION,
+    ResponsePayload, SegmentInfo, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh, read_json,
+    sanitize_browser_add_request, write_json,
 };
+
+const UPDATE_REPO: &str = "rockerrishabh/afflux";
 use clap::Parser;
 use directories::{ProjectDirs, UserDirs};
 use std::fs::{self, File, OpenOptions};
@@ -248,6 +258,7 @@ impl SettingsState {
             // Preserve the range the CLI historically allowed (no silent 16 cap).
             max_concurrent: next.max_concurrent.max(1),
             default_connections: next.default_connections.clamp(1, 16),
+            check_updates_enabled: next.check_updates_enabled,
         };
         // Reject before persisting: an invalid proxy or download dir saved now
         // would otherwise fail engine construction on the next daemon start.
@@ -311,9 +322,11 @@ async fn main() {
             proxy_url: None,
             max_concurrent: args.max_concurrent.unwrap_or(3).max(1) as u32,
             default_connections: 4,
+            check_updates_enabled: true,
         },
     );
     let active_settings = settings_state.snapshot();
+    let sidecar_dir = data_dir.join("sidecars");
 
     // Precedence: explicit CLI flags win over saved settings.json values.
     let mut config = EngineConfig::new(
@@ -405,7 +418,8 @@ async fn main() {
                         let eng = engine.clone();
                         let stx = shutdown_tx.clone();
                         let sst = settings_state.clone();
-                        tokio::spawn(handle_client(stream, eng, sst, stx));
+                        let scd = sidecar_dir.clone();
+                        tokio::spawn(handle_client(stream, eng, sst, scd, stx));
                     }
                     Err(err) => {
                         tracing::warn!("IPC accept error: {err}");
@@ -447,6 +461,7 @@ async fn handle_client(
     stream: IpcStream,
     engine: DownloadEngine,
     settings: SettingsState,
+    sidecar_dir: PathBuf,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -499,6 +514,7 @@ async fn handle_client(
                                 &mut event_rx,
                                 &engine,
                                 &settings,
+                                &sidecar_dir,
                                 &shutdown_tx,
                             ).await else {
                                 continue;
@@ -520,6 +536,7 @@ async fn handle_client(
                         &mut event_rx,
                         &engine,
                         &settings,
+                        &sidecar_dir,
                         &shutdown_tx,
                     )
                     .await
@@ -544,6 +561,7 @@ async fn process_envelope(
     event_rx: &mut Option<broadcast::Receiver<EngineEvent>>,
     engine: &DownloadEngine,
     settings: &SettingsState,
+    sidecar_dir: &Path,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
     let Envelope::Request { v, id, command } = env else {
@@ -642,14 +660,178 @@ async fn process_envelope(
             if let Err(err) = afflux_core::media::validate_http_url(&req.url) {
                 return Some(map_core_err(id, err));
             }
-            // Sidecar auto-provisioning ships with the desktop installer (Part III).
-            // Report honestly rather than claiming extraction succeeded.
-            let _ = (req.referer, req.user_agent);
-            Some(Envelope::response_err(
+            let mgr = match open_local_sidecar_manager(sidecar_dir) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "Media extractor (yt-dlp + yt-dlp-ejs + QuickJS) is not installed yet",
+                    ));
+                }
+            };
+            let opts = ExtractOptions {
+                referer: req.referer.clone(),
+                user_agent: req.user_agent.clone(),
+                ..ExtractOptions::default()
+            };
+            let info = match run_yt_dlp_extract(&mgr, &req.url, &opts).await {
+                Ok(i) => i,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            // Only directly enqueue progressive muxed HTTP/HTTPS formats here (never
+            // adaptive HLS/DASH manifest URLs or silent video-only streams).
+            let is_manifest_url = |u: &str| {
+                let lower = u.to_ascii_lowercase();
+                let path = lower.split('?').next().unwrap_or(&lower);
+                path.ends_with(".m3u8") || path.ends_with(".mpd")
+            };
+            let picked = info
+                .video_tracks
+                .iter()
+                .filter(|t| {
+                    t.kind == afflux_core::media::MediaStreamKind::Muxed && !is_manifest_url(&t.url)
+                })
+                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)))
+                .or_else(|| info.audio_tracks.iter().find(|t| !is_manifest_url(&t.url)));
+            let Some(track) = picked else {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::NotFound,
+                    "no progressive muxed non-DRM format available (use desktop picker for adaptive streams)",
+                ));
+            };
+            let cur_settings = settings.snapshot();
+            let dl_opts = AddDownloadOptions {
+                url: track.url.clone(),
+                output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
+                // Leave filename unset so the engine derives the real extension from the probe.
+                filename: None,
+                connections: Some(cur_settings.default_connections),
+                conflict_mode: afflux_core::ConflictMode::AutoRename,
+                priority: 0,
+                expected_checksum: None,
+                speed_limit_bps: 0,
+                headers: track.headers.clone(),
+                cookies: None,
+                referer: req.referer,
+                user_agent: req.user_agent,
+            };
+            match engine.add_download(dl_opts).await {
+                Ok(dl_id) => match engine.get(dl_id).await {
+                    Ok(Some(rec)) => Some(Envelope::response_ok(
+                        id,
+                        ResponsePayload::Download(map_record(rec)),
+                    )),
+                    _ => Some(Envelope::response_err(
+                        id,
+                        ErrorCode::Internal,
+                        "media download created but could not be loaded",
+                    )),
+                },
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::ExtractMedia { url } => {
+            if let Err(err) = afflux_core::media::validate_http_url(&url) {
+                return Some(map_core_err(id, err));
+            }
+            let mgr = match open_local_sidecar_manager(sidecar_dir) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "Media extractor (yt-dlp + yt-dlp-ejs + QuickJS) is not installed yet",
+                    ));
+                }
+            };
+            match run_yt_dlp_extract(&mgr, &url, &ExtractOptions::default()).await {
+                Ok(info) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::MediaInfo(map_media_info(info)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::GetSidecarStatus => {
+            let upstream = match UpstreamSidecarManifest::embedded() {
+                Ok(u) => u,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let report = inspect_sidecar_status(sidecar_dir, &upstream, current_platform_key());
+            Some(Envelope::response_ok(
                 id,
-                ErrorCode::ExtractorUnavailable,
-                "Media extractor (yt-dlp + yt-dlp-ejs + QuickJS) is not installed yet",
+                ResponsePayload::SidecarStatus(map_sidecar_status(report)),
             ))
+        }
+        Command::InstallSidecars => {
+            let Some(plat) = current_platform_key() else {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::ExtractorUnavailable,
+                    "no pinned media sidecars for this platform",
+                ));
+            };
+            let upstream = match UpstreamSidecarManifest::embedded() {
+                Ok(u) => u,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let cur_settings = settings.snapshot();
+            let cfg = MediaDownloaderConfig {
+                proxy_url: cur_settings.proxy_url,
+                timeout: std::time::Duration::from_secs(120),
+                ..MediaDownloaderConfig::default()
+            };
+            let client = match build_media_http_client(&cfg) {
+                Ok(c) => c,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            match install_sidecars(&client, &cfg, sidecar_dir, &upstream, plat).await {
+                Ok(report) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::SidecarStatus(map_sidecar_status(report)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::CheckForUpdates { force } => {
+            let cur_settings = settings.snapshot();
+            if !force && !cur_settings.check_updates_enabled {
+                return Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::UpdateCheck(UpdateCheckInfo {
+                        current_version: env!("CARGO_PKG_VERSION").into(),
+                        latest_version: env!("CARGO_PKG_VERSION").into(),
+                        update_available: false,
+                        release_url: format!("https://github.com/{UPDATE_REPO}/releases"),
+                        skipped: true,
+                    }),
+                ));
+            }
+            let cfg = MediaDownloaderConfig {
+                proxy_url: cur_settings.proxy_url,
+                timeout: std::time::Duration::from_secs(15),
+                ..MediaDownloaderConfig::default()
+            };
+            let client = match build_media_http_client(&cfg) {
+                Ok(c) => c,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            match check_github_release_update(&client, UPDATE_REPO, env!("CARGO_PKG_VERSION")).await
+            {
+                Ok(res) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::UpdateCheck(UpdateCheckInfo {
+                        current_version: res.current_version,
+                        latest_version: res.latest_version,
+                        update_available: res.update_available,
+                        release_url: res.release_url,
+                        skipped: false,
+                    }),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
         }
         Command::RefreshDownloadUrl(req) => {
             match engine
@@ -808,6 +990,52 @@ fn map_err_code(code: CoreErrorCode) -> ErrorCode {
 
 fn map_core_err(id: u64, err: CoreError) -> Envelope {
     Envelope::response_err(id, map_err_code(err.code()), err.to_string())
+}
+
+fn map_sidecar_status(report: SidecarStatusReport) -> MediaSidecarStatus {
+    MediaSidecarStatus {
+        platform: report.platform,
+        bundle_version: report.bundle_version,
+        yt_dlp_pair_tag: report.yt_dlp_pair_tag,
+        ready: report.ready,
+        items: report
+            .items
+            .into_iter()
+            .map(|i| MediaSidecarItem {
+                kind: format!("{:?}", i.kind).to_ascii_lowercase(),
+                version: i.version,
+                installed: i.installed,
+                verified: i.verified,
+            })
+            .collect(),
+    }
+}
+
+fn map_media_info(info: MediaInfo) -> MediaInfoView {
+    let map_track = |t: afflux_core::media::MediaTrack| MediaTrackView {
+        id: t.id,
+        kind: format!("{:?}", t.kind).to_ascii_lowercase(),
+        label: t.label.unwrap_or_else(|| {
+            t.height
+                .map(|h| format!("{h}p"))
+                .unwrap_or_else(|| "track".into())
+        }),
+        codecs: t.codecs,
+        width: t.width,
+        height: t.height,
+        bandwidth_bps: t.bandwidth_bps,
+        url: t.url,
+    };
+    MediaInfoView {
+        source_url: info.source_url,
+        title: info.title,
+        uploader: info.uploader,
+        duration_ms: info.duration_ms,
+        is_live: info.is_live,
+        video_tracks: info.video_tracks.into_iter().map(map_track).collect(),
+        audio_tracks: info.audio_tracks.into_iter().map(map_track).collect(),
+        subtitle_languages: info.subtitles.into_iter().map(|s| s.language).collect(),
+    }
 }
 
 fn map_record(rec: DownloadRecord) -> DownloadInfo {
