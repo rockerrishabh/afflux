@@ -1,0 +1,6 @@
+# CodeQL extractor config: test trees expand large proc-macro surfaces
+# (tokio::test, mock servers) that dominate Rust extraction time while
+# adding little security signal over the production sources. The weekly
+# scheduled scan uses this same config; production code stays fully scanned.
+paths-ignore:
+  - "**/tests/**"
