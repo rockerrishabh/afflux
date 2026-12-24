@@ -455,6 +455,28 @@ class AffluxBackgroundImpl {
         });
         return { bypassHosts: [...this.bypassHosts] };
       }
+      case "afflux:enqueueMedia": {
+        const url = typeof msg.url === "string" ? msg.url.trim() : "";
+        if (!url) return { ok: false, code: "invalid_request", message: "Missing page URL" };
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return { ok: false, code: "invalid_request", message: "Only http/https URLs are supported" };
+          }
+          await this.bridge.enqueueMedia({
+            url: parsed.href,
+            referer: msg.referer || null,
+            userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+          });
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            code: (err && err.code) || "internal",
+            message: (err && err.message) || "Failed to send page to Afflux",
+          };
+        }
+      }
       default:
         return undefined;
     }

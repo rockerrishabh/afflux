@@ -125,6 +125,8 @@ fn error_code_str(code: CoreErrorCode) -> String {
         CoreErrorCode::SchemaTooNew => "schema_too_new",
         CoreErrorCode::EngineLocked => "engine_locked",
         CoreErrorCode::ChecksumMismatch => "checksum_mismatch",
+        CoreErrorCode::DrmUnsupported => "drm_unsupported",
+        CoreErrorCode::ExtractorUnavailable => "extractor_unavailable",
         CoreErrorCode::Internal => "internal",
     }
     .to_string()

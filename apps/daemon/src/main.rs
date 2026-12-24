@@ -638,6 +638,19 @@ async fn process_envelope(
                 Err(err) => Some(map_core_err(id, err)),
             }
         }
+        Command::EnqueueMedia(req) => {
+            if let Err(err) = afflux_core::media::validate_http_url(&req.url) {
+                return Some(map_core_err(id, err));
+            }
+            // Sidecar auto-provisioning ships with the desktop installer (Part III).
+            // Report honestly rather than claiming extraction succeeded.
+            let _ = (req.referer, req.user_agent);
+            Some(Envelope::response_err(
+                id,
+                ErrorCode::ExtractorUnavailable,
+                "Media extractor (yt-dlp + yt-dlp-ejs + QuickJS) is not installed yet",
+            ))
+        }
         Command::RefreshDownloadUrl(req) => {
             match engine
                 .refresh_link(RefreshLinkRequest {
@@ -787,6 +800,8 @@ fn map_err_code(code: CoreErrorCode) -> ErrorCode {
         CoreErrorCode::NetworkTimeout => ErrorCode::NetworkTimeout,
         CoreErrorCode::NotFound => ErrorCode::NotFound,
         CoreErrorCode::InvalidRequest => ErrorCode::InvalidRequest,
+        CoreErrorCode::DrmUnsupported => ErrorCode::DrmUnsupported,
+        CoreErrorCode::ExtractorUnavailable => ErrorCode::ExtractorUnavailable,
         _ => ErrorCode::Internal,
     }
 }

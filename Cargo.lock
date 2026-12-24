@@ -71,6 +71,8 @@ dependencies = [
 name = "afflux-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "cbc",
  "chacha20poly1305",
  "futures-util",
  "getrandom 0.4.4",
@@ -81,6 +83,7 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "reqwest",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

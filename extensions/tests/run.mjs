@@ -39,21 +39,28 @@ async function testBridgeWire() {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(JSON.parse(JSON.stringify(msg)));
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 2, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 3, id: msg.id, payload }), 0);
       const cmd = msg.command || {};
       switch (cmd.op) {
         case "handshake":
           assert.equal(msg.kind, "request");
-          assert.equal(msg.v, 2);
-          assert.equal(cmd.protocol_version, 2);
+          assert.equal(msg.v, 3);
+          assert.equal(cmd.protocol_version, 3);
           assert.equal(cmd.client, "nmh");
-          respond({ status: "handshake", protocol_version: 2, daemon_version: "0.1.0" });
+          respond({ status: "handshake", protocol_version: 3, daemon_version: "0.1.0" });
           break;
         case "add_download":
           assert.equal(cmd.url, "https://example.com/a.bin?token=SECRET");
           assert.equal(cmd.filename, "a.bin");
           assert.equal(cmd.cookies, "sid=abc");
           respond({ status: "download", ...page1[0] });
+          break;
+        case "enqueue_media":
+          assert.equal(cmd.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+          assert.equal("output_dir" in cmd, false);
+          assert.equal("overwrite_mode" in cmd, false);
+          assert.equal("post_action" in cmd, false);
+          respond({ status: "error", code: "extractor_unavailable", message: "Media extractor is not installed on this device" });
           break;
         case "list_downloads":
           if (cmd.cursor === null) respond({ status: "download_list", downloads: page1, next_cursor: 1 });
@@ -84,10 +91,15 @@ async function testBridgeWire() {
 
   assert.equal((await bridge.ping()).status, "pong");
 
-  messageListener({ kind: "event", v: 2, event: { type: "completed", id: 1, total_bytes: 10 } });
+  messageListener({ kind: "event", v: 3, event: { type: "completed", id: 1, total_bytes: 10 } });
   assert.equal(
     JSON.stringify(events),
     JSON.stringify([{ type: "completed", id: 1, total_bytes: 10 }]),
+  );
+
+  await assert.rejects(
+    bridge.enqueueMedia({ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", referer: null, userAgent: "TestUA" }),
+    /not installed/,
   );
 
   await assert.rejects(bridge.request({ op: "shutdown" }), /nope/);
@@ -104,10 +116,10 @@ async function testBridgeHandshakeRecovery() {
       onDisconnect: { addListener: (fn) => { port.discFn = fn; } },
       disconnect: () => { port.disconnected = true; },
       postMessage: (msg) => {
-        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 2, id: msg.id, payload }), 0);
+        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 3, id: msg.id, payload }), 0);
         if (msg.command.op === "handshake") {
           if (behavior === "fail") respond({ status: "error", code: "version_mismatch", message: "Protocol version mismatch" });
-          else respond({ status: "handshake", protocol_version: 2, daemon_version: "0.1.0" });
+          else respond({ status: "handshake", protocol_version: 3, daemon_version: "0.1.0" });
         } else if (msg.command.op === "ping") {
           respond({ status: "pong" });
         } else {
@@ -160,9 +172,9 @@ async function makeBackgroundEnv(probeState) {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(msg);
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 2, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 3, id: msg.id, payload }), 0);
       switch (msg.command.op) {
-        case "handshake": respond({ status: "handshake", protocol_version: 2, daemon_version: "0.1.0" }); break;
+        case "handshake": respond({ status: "handshake", protocol_version: 3, daemon_version: "0.1.0" }); break;
         case "ping": respond({ status: "pong" }); break;
         case "subscribe_events": respond({ status: "ok" }); break;
         case "add_download": respond({ status: "download", ...queuedView }); break;
