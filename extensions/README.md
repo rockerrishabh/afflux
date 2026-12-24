@@ -11,10 +11,11 @@ Windows). No browser store listings are planned:
   `gecko.id = io.afflux.extension` (submission to AMO is for signing only).
 - **Transport:** persistent `connectNative` port to `afflux-nmh` (no TCP port).
 - **Security boundary:** `afflux-nmh` enforces a strict command allowlist
-  (handshake/ping/add/get/list/subscribe only), strips target path/overwrite/
-  post-action fields from `AddDownload`, keeps responses under `< 1 MiB`, and
-  sends only a redacted `BrowserDownloadView` (host + filename only; no cookies,
-  headers, or URL query/path tokens). The popup is therefore read-only.
+  (handshake/ping/add/enqueue_media/get/list/subscribe only), strips target path/overwrite/
+  post-action fields from `AddDownload`, keeps `EnqueueMedia` to `{url, referer, user_agent}`,
+  keeps responses under `< 1 MiB`, and sends only a redacted `BrowserDownloadView`
+  (host + filename only; no cookies, headers, or URL query/path tokens). The popup is
+  therefore read-only.
 - **Interception:** enabled by default, per-site bypass list in the popup.
   Chromium hooks `downloads.onDeterminingFilename`; Firefox (no such hook)
   cancels via `downloads.onCreated`. The browser copy is cancelled only
@@ -22,7 +23,11 @@ Windows). No browser store listings are planned:
   queued/probing); if the handoff or probe fails, the browser download
   proceeds untouched.
 - **Versioning:** numeric-only `X.Y.Z` (extension manifests reject `-alpha.1` suffixes).
-- **Scope note:** YouTube support is **not in v0.1**; basic YouTube page handoff arrives in **v0.2** alongside `yt-dlp` + `yt-dlp-ejs` + QuickJS.
+- **YouTube handoff (v0.2):** the popup shows a **Send YouTube page to Afflux**
+  button on YouTube tabs that forwards the page URL via `enqueue_media` (protocol v3);
+  YouTube is never downloaded inside browser JS. `affluxd` currently returns
+  `extractor_unavailable` until auto-managed SHA-256-verified sidecars (`yt-dlp` +
+  `yt-dlp-ejs` + QuickJS + `ffmpeg`) are wired up.
 
 ## Layout
 
