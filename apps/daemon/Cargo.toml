@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-afflux-core.workspace = true
+afflux-core = { workspace = true, features = ["media"] }
 afflux-ipc.workspace = true
 clap.workspace = true
 directories.workspace = true

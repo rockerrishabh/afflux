@@ -8,11 +8,32 @@ const els = {
   currentHost: document.getElementById("current-host"),
   addBypass: document.getElementById("add-bypass"),
   bypassList: document.getElementById("bypass-list"),
+  mediaHandoff: document.getElementById("media-handoff"),
+  sendMedia: document.getElementById("send-media"),
+  mediaStatus: document.getElementById("media-status"),
   empty: document.getElementById("empty"),
   downloads: document.getElementById("downloads"),
 };
 
 let currentHostname = null;
+let currentTabUrl = null;
+
+function isYouTubePageUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h === "youtube.com" ||
+      h === "www.youtube.com" ||
+      h === "m.youtube.com" ||
+      h === "music.youtube.com" ||
+      h === "youtu.be"
+    );
+  } catch {
+    return false;
+  }
+}
 
 function formatBytes(n) {
   if (n === null || n === undefined) return "?";
@@ -128,6 +149,29 @@ els.addBypass.addEventListener("click", async () => {
   if (res) renderBypass(res.bypassHosts || []);
 });
 
+els.sendMedia.addEventListener("click", async () => {
+  if (!currentTabUrl) return;
+  els.sendMedia.disabled = true;
+  els.mediaStatus.hidden = false;
+  els.mediaStatus.textContent = "Sending to Afflux…";
+  try {
+    const res = await api.runtime.sendMessage({
+      type: "afflux:enqueueMedia",
+      url: currentTabUrl,
+    });
+    if (res && res.ok) {
+      els.mediaStatus.textContent = "Sent to Afflux.";
+    } else {
+      els.mediaStatus.textContent =
+        (res && res.message) || "Media extractor is not available yet.";
+    }
+  } catch {
+    els.mediaStatus.textContent = "Could not reach Afflux daemon.";
+  } finally {
+    els.sendMedia.disabled = false;
+  }
+});
+
 api.runtime.onMessage.addListener((msg) => {
   if (msg && msg.type === "afflux:downloads_changed") void refresh();
 });
@@ -136,11 +180,16 @@ api.runtime.onMessage.addListener((msg) => {
   try {
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
     const url = tabs && tabs[0] && tabs[0].url;
-    if (url) currentHostname = new URL(url).hostname || null;
+    if (url) {
+      currentTabUrl = url;
+      currentHostname = new URL(url).hostname || null;
+    }
   } catch {
+    currentTabUrl = null;
     currentHostname = null;
   }
   els.currentHost.textContent = currentHostname || "";
   els.addBypass.disabled = !currentHostname;
+  els.mediaHandoff.hidden = !currentTabUrl || !isYouTubePageUrl(currentTabUrl);
   await refresh();
 })();

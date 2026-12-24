@@ -17,6 +17,8 @@ pub enum ErrorCode {
     SchemaTooNew,
     EngineLocked,
     ChecksumMismatch,
+    DrmUnsupported,
+    ExtractorUnavailable,
     Internal,
 }
 
@@ -58,6 +60,12 @@ pub enum CoreError {
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 
+    #[error("DRM-protected media is not supported: {0}")]
+    DrmUnsupported(String),
+
+    #[error("media extractor unavailable: {0}")]
+    ExtractorUnavailable(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -77,6 +85,8 @@ impl CoreError {
             Self::SchemaTooNew { .. } => ErrorCode::SchemaTooNew,
             Self::EngineLocked(_) => ErrorCode::EngineLocked,
             Self::ChecksumMismatch { .. } => ErrorCode::ChecksumMismatch,
+            Self::DrmUnsupported(_) => ErrorCode::DrmUnsupported,
+            Self::ExtractorUnavailable(_) => ErrorCode::ExtractorUnavailable,
             Self::Internal(_) => ErrorCode::Internal,
         }
     }

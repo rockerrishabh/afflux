@@ -8,7 +8,7 @@
 //   event:    {"kind":"event","v":2,"event":{"type":"progress",...}}  (BrowserEvent)
 "use strict";
 
-const AFFLUX_PROTOCOL_VERSION = 2;
+const AFFLUX_PROTOCOL_VERSION = 3;
 const AFFLUX_NMH_HOST = "io.afflux.nmh";
 const AFFLUX_EXTENSION_VERSION = "0.1.0";
 
@@ -169,6 +169,15 @@ class AffluxNativeBridge {
       filename: filename ?? null,
       headers: {},
       cookies: cookies ?? null,
+      referer: referer ?? null,
+      user_agent: userAgent ?? null,
+    });
+  }
+
+  enqueueMedia({ url, referer, userAgent }) {
+    return this.request({
+      op: "enqueue_media",
+      url,
       referer: referer ?? null,
       user_agent: userAgent ?? null,
     });

@@ -16,9 +16,9 @@ pub use codec::{
 pub use protocol::{
     AddDownloadRequest, BrowserDownloadView, BrowserErrorPayload, BrowserEvent,
     BrowserResponsePayload, ClientKind, Command, DEFAULT_LIST_LIMIT, DaemonSettings, DaemonStatus,
-    DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode, ErrorPayload,
-    HandshakeRequest, HandshakeResponse, ListDownloadsRequest, MAX_LIST_LIMIT, OverwriteMode,
-    PROTOCOL_VERSION, RefreshDownloadUrlRequest, ResponsePayload, SegmentInfo, is_allowed_for_nmh,
-    sanitize_browser_add_request,
+    DownloadEvent, DownloadInfo, DownloadState, EnqueueMediaRequest, Envelope, ErrorCode,
+    ErrorPayload, HandshakeRequest, HandshakeResponse, ListDownloadsRequest, MAX_LIST_LIMIT,
+    OverwriteMode, PROTOCOL_VERSION, RefreshDownloadUrlRequest, ResponsePayload, SegmentInfo,
+    is_allowed_for_nmh, sanitize_browser_add_request,
 };
 pub use transport::{IpcListener, IpcStream, default_endpoint};

@@ -68,6 +68,11 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 tray-icon = { version = "0.29.0", default-features = false }
 zeroize = "1.9.2"
 
+# Optional media feature dependencies (HLS AES-128-CBC & DASH MPD XML)
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
+roxmltree = "0.21.3"
+
 # Desktop UI dependencies (software renderer only for low RAM & fast cold start)
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
 slint-build = "1.19.1"

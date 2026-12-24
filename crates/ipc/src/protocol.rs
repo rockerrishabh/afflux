@@ -3,11 +3,9 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 2 when `GetDaemonStatus`/`GetSettings`/`UpdateSettings` were
-/// added (Chapter 4): a v1 daemon must reject the handshake with
-/// `VersionMismatch` instead of accepting it and then failing to decode
-/// request variants it does not know.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Bumped to 3 when `EnqueueMedia` and DRM/extractor error codes were added
+/// (Chapter 7): a v2 daemon must reject the handshake with `VersionMismatch`.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -107,6 +105,17 @@ pub struct RefreshDownloadUrlRequest {
     pub user_agent: Option<String>,
 }
 
+/// Hands a media page URL (e.g. YouTube) to `affluxd`'s extractor pipeline.
+/// Deliberately carries no output directory, overwrite mode, or post-download action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnqueueMediaRequest {
+    pub url: String,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
 /// Paginated query for `ListDownloads` so responses stay bounded under frame size limits.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListDownloadsRequest {
@@ -135,6 +144,7 @@ pub enum Command {
     Handshake(HandshakeRequest),
     Ping,
     AddDownload(AddDownloadRequest),
+    EnqueueMedia(EnqueueMediaRequest),
     RefreshDownloadUrl(RefreshDownloadUrlRequest),
     PauseDownload { id: u64 },
     ResumeDownload { id: u64 },
@@ -182,6 +192,7 @@ pub fn is_allowed_for_nmh(cmd: &Command) -> bool {
         Command::Handshake(_)
             | Command::Ping
             | Command::AddDownload(_)
+            | Command::EnqueueMedia(_)
             | Command::GetDownload { .. }
             | Command::ListDownloads(_)
             | Command::SubscribeEvents
@@ -541,6 +552,8 @@ pub enum ErrorCode {
     TlsError,
     RemoteChanged,
     NetworkTimeout,
+    DrmUnsupported,
+    ExtractorUnavailable,
     Internal,
 }
 
@@ -559,6 +572,8 @@ impl ErrorCode {
             Self::TlsError => "TLS connection failed",
             Self::RemoteChanged => "Remote file changed",
             Self::NetworkTimeout => "Network timeout",
+            Self::DrmUnsupported => "DRM-protected media is not supported",
+            Self::ExtractorUnavailable => "Media extractor is not installed on this device",
             Self::Internal => "Internal error",
         }
     }
@@ -605,6 +620,13 @@ mod tests {
     #[test]
     fn nmh_allowlist_blocks_privileged_commands() {
         assert!(is_allowed_for_nmh(&Command::Ping));
+        assert!(is_allowed_for_nmh(&Command::EnqueueMedia(
+            EnqueueMediaRequest {
+                url: "https://www.youtube.com/watch?v=abc123".into(),
+                referer: None,
+                user_agent: None,
+            }
+        )));
         assert!(is_allowed_for_nmh(&Command::GetDownload { id: 1 }));
         assert!(is_allowed_for_nmh(&Command::ListDownloads(
             ListDownloadsRequest::default()

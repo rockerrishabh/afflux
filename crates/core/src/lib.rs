@@ -7,6 +7,8 @@ pub mod engine;
 pub mod error;
 pub mod http_parse;
 pub mod limiter;
+#[cfg(feature = "media")]
+pub mod media;
 pub mod redact;
 pub mod segments;
 
