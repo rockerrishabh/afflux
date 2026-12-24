@@ -679,35 +679,40 @@ async fn process_envelope(
                 Ok(i) => i,
                 Err(err) => return Some(map_core_err(id, err)),
             };
+            // Only directly enqueue progressive muxed HTTP/HTTPS formats here (never
+            // adaptive HLS/DASH manifest URLs or silent video-only streams).
+            let is_manifest_url = |u: &str| {
+                let lower = u.to_ascii_lowercase();
+                let path = lower.split('?').next().unwrap_or(&lower);
+                path.ends_with(".m3u8") || path.ends_with(".mpd")
+            };
             let picked = info
                 .video_tracks
                 .iter()
-                .filter(|t| t.kind == afflux_core::media::MediaStreamKind::Muxed)
-                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)))
-                .or_else(|| {
-                    info.video_tracks
-                        .iter()
-                        .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)))
+                .filter(|t| {
+                    t.kind == afflux_core::media::MediaStreamKind::Muxed && !is_manifest_url(&t.url)
                 })
-                .or_else(|| info.audio_tracks.first());
+                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)))
+                .or_else(|| info.audio_tracks.iter().find(|t| !is_manifest_url(&t.url)));
             let Some(track) = picked else {
                 return Some(Envelope::response_err(
                     id,
                     ErrorCode::NotFound,
-                    "no downloadable non-DRM media tracks found",
+                    "no progressive muxed non-DRM format available (use desktop picker for adaptive streams)",
                 ));
             };
             let cur_settings = settings.snapshot();
             let dl_opts = AddDownloadOptions {
                 url: track.url.clone(),
                 output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                filename: info.title.clone(),
+                // Leave filename unset so the engine derives the real extension from the probe.
+                filename: None,
                 connections: Some(cur_settings.default_connections),
                 conflict_mode: afflux_core::ConflictMode::AutoRename,
                 priority: 0,
                 expected_checksum: None,
                 speed_limit_bps: 0,
-                headers: std::collections::BTreeMap::new(),
+                headers: track.headers.clone(),
                 cookies: None,
                 referer: req.referer,
                 user_agent: req.user_agent,

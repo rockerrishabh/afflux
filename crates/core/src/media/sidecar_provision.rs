@@ -182,19 +182,25 @@ pub fn inspect_sidecar_status(
         };
     };
     let local_manifest = load_local_manifest(sidecar_dir).ok();
+    let manifest_matches = local_manifest.as_ref().is_some_and(|lm| {
+        lm.bundle_version == upstream.bundle_version
+            && lm.yt_dlp_pair_tag == upstream.yt_dlp_pair_tag
+    });
     let artifacts = upstream.artifacts_for_platform(plat);
     let mut items = Vec::with_capacity(artifacts.len());
-    let mut all_ready = !artifacts.is_empty();
+    let mut all_ready = !artifacts.is_empty() && manifest_matches;
 
     for art in artifacts {
         let path = sidecar_dir.join(&art.install_rel_path);
         let installed = path.is_file();
         let verified = installed
+            && manifest_matches
             && local_manifest
                 .as_ref()
                 .and_then(|lm| lm.entry(art.kind))
                 .is_some_and(|e| {
-                    e.rel_path == art.install_rel_path
+                    e.version == art.version
+                        && e.rel_path == art.install_rel_path
                         && file_sha256_hex(&path)
                             .is_ok_and(|actual| actual.eq_ignore_ascii_case(&e.sha256_hex))
                 });
@@ -253,12 +259,44 @@ pub async fn install_sidecars(
     }
 
     fs::create_dir_all(sidecar_dir).await?;
+    // Serialize concurrent installs so two requests never share/delete `.staging`
+    // or interleave writes against the live bundle.
+    let lock_path = sidecar_dir.join(".afflux.sidecar.lock");
+    let _lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .and_then(|f| {
+            f.try_lock().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another sidecar install is already running",
+                )
+            })?;
+            Ok(f)
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                CoreError::EngineLocked(lock_path.to_string_lossy().into_owned())
+            } else {
+                CoreError::from_io(e)
+            }
+        })?;
+
     let staging = sidecar_dir.join(".staging");
+    let ready_dir = staging.join("ready");
+    let backup_dir = staging.join("backup");
     let _ = fs::remove_dir_all(&staging).await;
-    fs::create_dir_all(&staging).await?;
+    fs::create_dir_all(&ready_dir).await?;
+    fs::create_dir_all(&backup_dir).await?;
 
     let result = async {
+        // Phase 1: download, verify SHA-256, extract, and stage EVERY artifact before
+        // touching any file in the live `sidecar_dir`.
         let mut entries = Vec::with_capacity(artifacts.len());
+        let mut staged_moves: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         for art in &artifacts {
             let (bytes, _) = fetch_bytes(
                 client,
@@ -278,19 +316,20 @@ pub async fn install_sidecars(
                 });
             }
 
+            let staged_path = ready_dir.join(&art.install_rel_path);
             let target_path = sidecar_dir.join(&art.install_rel_path);
+            let backup_path = backup_dir.join(&art.install_rel_path);
+            if let Some(p) = staged_path.parent() {
+                fs::create_dir_all(p).await?;
+            }
+            if let Some(p) = backup_path.parent() {
+                fs::create_dir_all(p).await?;
+            }
+
             let final_hash = match art.archive_format {
                 ArchiveFormat::None => {
-                    let tmp = staging.join(&art.install_rel_path);
-                    if let Some(p) = tmp.parent() {
-                        fs::create_dir_all(p).await?;
-                    }
-                    fs::write(&tmp, &bytes).await?;
-                    set_executable_if_unix(&tmp)?;
-                    if let Some(p) = target_path.parent() {
-                        fs::create_dir_all(p).await?;
-                    }
-                    fs::rename(&tmp, &target_path).await?;
+                    fs::write(&staged_path, &bytes).await?;
+                    set_executable_if_unix(&staged_path)?;
                     actual_dl_hash
                 }
                 ArchiveFormat::Zip | ArchiveFormat::TarXz => {
@@ -316,14 +355,12 @@ pub async fn install_sidecars(
                         })?;
                     set_executable_if_unix(&extracted_bin)?;
                     let bin_hash = file_sha256_hex(&extracted_bin)?;
-                    if let Some(p) = target_path.parent() {
-                        fs::create_dir_all(p).await?;
-                    }
-                    fs::rename(&extracted_bin, &target_path).await?;
+                    fs::rename(&extracted_bin, &staged_path).await?;
                     bin_hash
                 }
             };
 
+            staged_moves.push((staged_path, target_path, backup_path));
             entries.push(SidecarEntry {
                 kind: art.kind,
                 version: art.version.clone(),
@@ -340,14 +377,41 @@ pub async fn install_sidecars(
         local_manifest.validate()?;
         let json = serde_json::to_string_pretty(&local_manifest)
             .map_err(|e| CoreError::Internal(format!("serialize local manifest failed: {e}")))?;
-        let manifest_tmp = staging.join(LOCAL_MANIFEST_FILENAME);
-        fs::write(&manifest_tmp, json.as_bytes()).await?;
-        fs::rename(&manifest_tmp, sidecar_dir.join(LOCAL_MANIFEST_FILENAME)).await?;
+        let manifest_staged = ready_dir.join(LOCAL_MANIFEST_FILENAME);
+        let manifest_target = sidecar_dir.join(LOCAL_MANIFEST_FILENAME);
+        let manifest_backup = backup_dir.join(LOCAL_MANIFEST_FILENAME);
+        fs::write(&manifest_staged, json.as_bytes()).await?;
+        staged_moves.push((manifest_staged, manifest_target, manifest_backup));
+
+        // Phase 2: swap all staged files + manifest into place with rollback on any error.
+        let mut applied: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(staged_moves.len());
+        for (staged, target, backup) in staged_moves {
+            if let Some(p) = target.parent()
+                && let Err(err) = fs::create_dir_all(p).await
+            {
+                rollback_moves(&applied).await;
+                return Err(CoreError::from_io(err));
+            }
+            let had_existing = target.exists();
+            if had_existing && let Err(err) = replace_file(&target, &backup).await {
+                rollback_moves(&applied).await;
+                return Err(err);
+            }
+            if let Err(err) = replace_file(&staged, &target).await {
+                if had_existing {
+                    let _ = replace_file(&backup, &target).await;
+                }
+                rollback_moves(&applied).await;
+                return Err(err);
+            }
+            applied.push((target, backup, had_existing));
+        }
         Ok::<_, CoreError>(())
     }
     .await;
 
     let _ = fs::remove_dir_all(&staging).await;
+    drop(_lock_file);
     result?;
     Ok(inspect_sidecar_status(
         sidecar_dir,
@@ -395,10 +459,13 @@ async fn run_yt_dlp_json(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| CoreError::ExtractorUnavailable(format!("failed to start yt-dlp: {e}")))?;
+    let child_pid = child.id();
 
     let stdout = child
         .stdout
@@ -412,10 +479,18 @@ async fn run_yt_dlp_json(
     let out_task = tokio::spawn(read_bounded(stdout, MAX_MANIFEST_BYTES));
     let err_task = tokio::spawn(read_bounded(stderr, 64 * 1024));
 
-    let status = tokio::time::timeout(YT_DLP_TIMEOUT, child.wait())
-        .await
-        .map_err(|_| CoreError::NetworkTimeout("yt-dlp metadata lookup timed out".into()))?
-        .map_err(|e| CoreError::Internal(format!("yt-dlp wait failed: {e}")))?;
+    let status = match tokio::time::timeout(YT_DLP_TIMEOUT, child.wait()).await {
+        Ok(res) => res.map_err(|e| CoreError::Internal(format!("yt-dlp wait failed: {e}")))?,
+        Err(_) => {
+            terminate_process_tree(child_pid).await;
+            let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
+            return Err(CoreError::NetworkTimeout(
+                "yt-dlp metadata lookup timed out".into(),
+            ));
+        }
+    };
 
     let out_bytes = out_task
         .await
@@ -536,8 +611,32 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
     match (c_pre, cur_pre) {
         (None, Some(_)) => true,  // stable beats pre-release of same version
         (Some(_), None) => false, // pre-release does not beat stable
-        (Some(a), Some(b)) => a > b,
+        (Some(a), Some(b)) => compare_prerelease(&a, &b) == std::cmp::Ordering::Greater,
         (None, None) => false,
+    }
+}
+
+/// SemVer 2.0.0 §11.4 dot-separated pre-release comparison (numeric identifiers sort numerically).
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                if ap == bp {
+                    continue;
+                }
+                match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => return an.cmp(&bn),
+                    (Ok(_), Err(_)) => return std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => return std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => return ap.cmp(bp),
+                }
+            }
+        }
     }
 }
 
@@ -562,8 +661,82 @@ async fn read_bounded(
     Ok(out)
 }
 
+async fn replace_file(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    #[cfg(windows)]
+    if dst.exists() {
+        fs::remove_file(dst).await?;
+    }
+    fs::rename(src, dst).await?;
+    Ok(())
+}
+
+async fn rollback_moves(applied: &[(PathBuf, PathBuf, bool)]) {
+    for (target, backup, had_existing) in applied.iter().rev() {
+        if *had_existing {
+            let _ = replace_file(backup, target).await;
+        } else {
+            let _ = fs::remove_file(target).await;
+        }
+    }
+}
+
+fn system_tar_path() -> Result<PathBuf, CoreError> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let p = PathBuf::from(root).join("System32").join("tar.exe");
+        if p.is_file() {
+            return Ok(p);
+        }
+        Err(CoreError::Internal(
+            "system tar.exe not found in System32".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        for candidate in ["/usr/bin/tar", "/bin/tar"] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        Err(CoreError::Internal(
+            "system tar not found in /usr/bin/tar or /bin/tar".into(),
+        ))
+    }
+}
+
+async fn terminate_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let taskkill = PathBuf::from(root).join("System32").join("taskkill.exe");
+        if taskkill.is_file() {
+            let _ = Command::new(taskkill)
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: sends SIGKILL to the dedicated process group created via `process_group(0)`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
 async fn extract_with_os_tar(archive: &Path, dest: &Path) -> Result<(), CoreError> {
-    let status = Command::new("tar")
+    let tar_path = system_tar_path()?;
+    let status = Command::new(tar_path)
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -640,7 +813,7 @@ mod tests {
     #[test]
     fn embedded_upstream_manifest_is_valid_and_paired() {
         let manifest = UpstreamSidecarManifest::embedded().unwrap();
-        for plat in ["windows-x86_64", "linux-x86_64"] {
+        for plat in ["windows-x86_64", "linux-x86_64", "linux-aarch64"] {
             let arts = manifest.artifacts_for_platform(plat);
             assert!(arts.iter().any(|a| a.kind == SidecarKind::YtDlp));
             assert!(arts.iter().any(|a| a.kind == SidecarKind::YtDlpEjs));
@@ -656,6 +829,8 @@ mod tests {
         assert!(!is_newer_semver("0.2.0-alpha.1", "0.2.0"));
         assert!(!is_newer_semver("0.1.0", "0.1.0"));
         assert!(is_newer_semver("0.2.0-alpha.2", "0.2.0-alpha.1"));
+        assert!(is_newer_semver("0.2.0-alpha.10", "0.2.0-alpha.9"));
+        assert!(is_newer_semver("0.2.0-rc.10", "0.2.0-rc.2"));
         assert!(!is_newer_semver("invalid", "0.1.0"));
     }
 

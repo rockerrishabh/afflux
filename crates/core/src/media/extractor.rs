@@ -415,6 +415,15 @@ pub fn parse_yt_dlp_json(raw_json: &str) -> Result<MediaInfo, CoreError> {
                 height,
                 frame_rate: fmt.get("fps").and_then(Value::as_f64),
                 url: url.to_string(),
+                headers: fmt
+                    .get("http_headers")
+                    .and_then(Value::as_object)
+                    .map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 is_default: false,
                 encrypted: false,
             };

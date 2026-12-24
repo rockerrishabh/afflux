@@ -1,5 +1,5 @@
 {
-  "bundle_version": "2026.12.24",
+  "bundle_version": "2026.12.24.1",
   "yt_dlp_pair_tag": "2026.12.12+ejs-0.9.0",
   "artifacts": [
     {
@@ -38,10 +38,10 @@
     {
       "platform": "windows-x86_64",
       "kind": "ffmpeg",
-      "version": "autobuild-2026-12-24-14-01",
+      "version": "autobuild-2026-11-29-21-54",
       "license": "GPL-3.0-or-later",
-      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-win64-gpl.zip",
-      "download_sha256_hex": "8ce29810a646883ab2be9e8d13a920159f1164bb5a613307720eb238297362b6",
+      "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-29-21-54/ffmpeg-N-129398-gbfce5ca571-win64-gpl.zip",
+      "download_sha256_hex": "ce4085b082cc458feb9fd32770896261db385cc8e18058925502437ed26c8a6d",
       "archive_format": "zip",
       "extract_bin_name": "ffmpeg.exe",
       "install_rel_path": "ffmpeg.exe"
@@ -82,10 +82,10 @@
     {
       "platform": "linux-x86_64",
       "kind": "ffmpeg",
-      "version": "autobuild-2026-12-24-14-01",
+      "version": "autobuild-2026-11-29-21-54",
       "license": "GPL-3.0-or-later",
-      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-linux64-gpl.tar.xz",
-      "download_sha256_hex": "dbd32e923aa6ff0b811efe31cf69afbf70b17ab41cf2586a4a422059a24b566d",
+      "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-29-21-54/ffmpeg-N-129398-gbfce5ca571-linux64-gpl.tar.xz",
+      "download_sha256_hex": "8240b858d18ef9a725072d457fe9042e1aa7a9d87256759fb5f845c14b9d5acb",
       "archive_format": "tar_xz",
       "extract_bin_name": "ffmpeg",
       "install_rel_path": "ffmpeg"
@@ -95,8 +95,8 @@
       "kind": "yt_dlp",
       "version": "2026.12.12",
       "license": "Unlicense",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp",
-      "download_sha256_hex": "64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux_aarch64",
+      "download_sha256_hex": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a",
       "archive_format": "none",
       "extract_bin_name": null,
       "install_rel_path": "yt-dlp"
@@ -122,6 +122,17 @@
       "archive_format": "none",
       "extract_bin_name": null,
       "install_rel_path": "qjs"
+    },
+    {
+      "platform": "linux-aarch64",
+      "kind": "ffmpeg",
+      "version": "autobuild-2026-11-29-21-54",
+      "license": "GPL-3.0-or-later",
+      "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-29-21-54/ffmpeg-N-129398-gbfce5ca571-linuxarm64-gpl.tar.xz",
+      "download_sha256_hex": "e0d7d180d3dc3217f8ad353eac6026625ddc9aec1ecc7e85ee7d941c0adcaa64",
+      "archive_format": "tar_xz",
+      "extract_bin_name": "ffmpeg",
+      "install_rel_path": "ffmpeg"
     }
   ]
 }

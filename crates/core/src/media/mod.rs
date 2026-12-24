@@ -100,6 +100,8 @@ pub struct MediaTrack {
     pub frame_rate: Option<f64>,
     pub url: String,
     #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
     pub is_default: bool,
     /// True when the stream uses standard AES-128-CBC (non-DRM) segment encryption.
     #[serde(default)]
