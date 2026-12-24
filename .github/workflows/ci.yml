@@ -48,6 +48,14 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
+      - name: Check extension JavaScript
+        run: |
+          node --check extensions/shared/bridge.js
+          node --check extensions/shared/background.js
+          node --check extensions/shared/popup.js
+          node extensions/build.mjs
+          node extensions/tests/run.mjs
+
       - name: Clippy (afflux-core, no default features)
         run: cargo clippy -p afflux-core --no-default-features --all-targets --locked -- -D warnings
 
@@ -56,6 +64,14 @@ jobs:
 
       - name: Test workspace (all features)
         timeout-minutes: 20
+        # The hosted Windows runner places every step process in a job that
+        # denies CREATE_BREAKAWAY_FROM_JOB (verified: the strict breakaway
+        # test fails there), so on Windows CI the test verifies the safe
+        # refusal path only. Daemon survival after NMH close is proven by
+        # the Linux setsid path in this job and by the strict test anywhere
+        # outside a restrictive job (the local default remains strict).
+        env:
+          AFFLUX_ALLOW_BREAKAWAY_REFUSAL: ${{ runner.os == 'Windows' && '1' || '' }}
         run: cargo test --workspace --all-features --locked
 
   licenses:

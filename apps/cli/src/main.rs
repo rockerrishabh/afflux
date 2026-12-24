@@ -97,6 +97,14 @@ enum Cmd {
     },
 }
 
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+    }
+}
+
 fn parse_state(s: &str) -> Result<DownloadState, String> {
     match s.to_ascii_lowercase().as_str() {
         "queued" => Ok(DownloadState::Queued),
@@ -308,7 +316,9 @@ async fn main() {
             user_agent,
         } => Command::AddDownload(AddDownloadRequest {
             url,
-            output_dir: output_dir.map(|p| p.to_string_lossy().into_owned()),
+            // Resolve against the CLI's working directory, not the daemon's:
+            // the daemon would otherwise interpret "." relative to its own cwd.
+            output_dir: output_dir.map(|p| absolutize_path(p).to_string_lossy().into_owned()),
             filename,
             connections,
             overwrite_mode: None,

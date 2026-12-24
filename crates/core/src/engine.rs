@@ -405,7 +405,17 @@ impl DownloadEngine {
             .get_download(id)
             .await?
             .ok_or(CoreError::NotFound(id))?;
+        // Cancelling a completed download must not rewrite its terminal
+        // state. Failed is NOT terminal here: it is resumable and keeps a
+        // .part file + credentials, so cancelling it must still discard them.
+        if matches!(
+            rec.state,
+            DownloadState::Completed | DownloadState::Canceled
+        ) {
+            return Ok(());
+        }
         if let Some(part) = rec.part_path {
+            cleanup_recovery_files(Path::new(&part));
             let _ = std::fs::remove_file(part);
         }
         self.inner.auth.evict(id);
@@ -641,13 +651,47 @@ impl DownloadEngine {
         is_resume: bool,
         mut ctrl_rx: watch::Receiver<ControlSignal>,
     ) -> Result<(), CoreError> {
-        let _permit = self
-            .inner
-            .concurrency
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| CoreError::Internal("concurrency semaphore closed".into()))?;
+        // Wait for the concurrency slot AND the control signal together: a
+        // queued download only reads Pause/Cancel after acquiring the slot,
+        // so without this race a pause issued while queued exists only in
+        // the watch channel -- a daemon restart would resume it anyway.
+        let _permit = {
+            let acquire = self.inner.concurrency.clone().acquire_owned();
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    permit = acquire.as_mut() => {
+                        break permit.map_err(|_| {
+                            CoreError::Internal("concurrency semaphore closed".into())
+                        })?;
+                    }
+                    changed = ctrl_rx.changed() => {
+                        if changed.is_err() {
+                            // Sender dropped (engine shutting down): fall
+                            // through to the plain acquire below.
+                            break acquire.as_mut().await.map_err(|_| {
+                                CoreError::Internal("concurrency semaphore closed".into())
+                            })?;
+                        }
+                        let signal = *ctrl_rx.borrow();
+                        match signal {
+                            ControlSignal::Pause => {
+                                self.inner
+                                    .db
+                                    .set_state(id, DownloadState::Paused, None, None)
+                                    .await?;
+                                self.emit_state(id, DownloadState::Paused, None, None);
+                                return Ok(());
+                            }
+                            ControlSignal::Cancel => {
+                                return self.handle_cancel(id).await;
+                            }
+                            ControlSignal::Run => continue,
+                        }
+                    }
+                }
+            }
+        };
 
         if *ctrl_rx.borrow() == ControlSignal::Pause {
             self.inner
@@ -803,6 +847,43 @@ impl DownloadEngine {
                 return Ok(());
             }
 
+            // A leftover .part from an earlier attempt with 0 checkpointed
+            // bytes is stale: reserve_part_file creates exclusively, so left
+            // in place it would fail Overwrite/Skip outright and be orphaned
+            // forever by AutoRename. Remove it (the link itself, if it is a
+            // symlink, not its target) before reserving.
+            if rec.downloaded_bytes == 0
+                && let Some(stale_part) = &rec.part_path
+            {
+                // 0 checkpointed bytes does not prove the file is empty:
+                // bytes written before an uncheckpointed crash live here.
+                // Remove only a genuinely empty file (or a symlink, whose
+                // target we must not touch); preserve a nonempty file under
+                // a recovery name instead of destroying resumable data.
+                if let Ok(meta) = std::fs::symlink_metadata(stale_part) {
+                    if meta.file_type().is_symlink() || meta.len() == 0 {
+                        let _ = std::fs::remove_file(stale_part);
+                    } else {
+                        // Preserve under an UNUSED recovery name (never delete a
+                        // previous recovery artifact) and fail the reserve if
+                        // the rename does not succeed.
+                        let mut recovered = PathBuf::from(format!("{stale_part}.recovered"));
+                        let mut n = 1u32;
+                        while std::fs::symlink_metadata(&recovered).is_ok() {
+                            n += 1;
+                            recovered = PathBuf::from(format!("{stale_part}.recovered-{n}"));
+                            if n > 100 {
+                                return Err(CoreError::Internal(
+                                    "could not find a free recovery filename for stale .part file"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        std::fs::rename(stale_part, &recovered).map_err(CoreError::from_io)?;
+                    }
+                }
+            }
+
             let (final_path, part_path, _created) =
                 reserve_part_file(&out_dir, &final_path, &filename, rec.conflict_mode)?;
             let segments = if probe.supports_range
@@ -908,6 +989,7 @@ impl DownloadEngine {
             last_flush: Instant::now(),
             dirty_bytes: 0,
         }));
+        let checkpoint_lock = Arc::new(Mutex::new(()));
 
         let worker_count = if rec.supports_range {
             rec.connections.clamp(1, 16) as usize
@@ -942,6 +1024,7 @@ impl DownloadEngine {
                 next_seg_index: next_seg_index.clone(),
                 per_dl_limiter: per_dl_limiter.clone(),
                 checkpoint_gate: checkpoint_gate.clone(),
+                checkpoint_lock: checkpoint_lock.clone(),
                 progress_bytes: progress_bytes.clone(),
                 progress_clock: progress_clock.clone(),
                 ctrl_rx: ctrl_rx.clone(),
@@ -1011,6 +1094,7 @@ impl DownloadEngine {
         }
         std::fs::rename(&part_path, &final_path)?;
         sync_parent_dir(&final_path)?;
+        cleanup_recovery_files(&part_path);
 
         let final_s = final_path.to_string_lossy().into_owned();
         let final_total = rec.total_bytes.unwrap_or(downloaded);
@@ -1030,6 +1114,7 @@ impl DownloadEngine {
         if let Some(rec) = self.inner.db.get_download(id).await?
             && let Some(part) = rec.part_path
         {
+            cleanup_recovery_files(Path::new(&part));
             let _ = std::fs::remove_file(part);
         }
         self.inner.auth.evict(id);
@@ -1303,6 +1388,10 @@ struct WorkerContext {
     next_seg_index: Arc<StdMutex<u32>>,
     per_dl_limiter: SpeedLimiter,
     checkpoint_gate: Arc<Mutex<CheckpointState>>,
+    /// Serializes the whole snapshot -> sync -> DB-commit checkpoint sequence
+    /// across workers so a slower older checkpoint can never commit after (and
+    /// regress) a newer one.
+    checkpoint_lock: Arc<Mutex<()>>,
     progress_bytes: Arc<AtomicU64>,
     progress_clock: Arc<Mutex<Instant>>,
     ctrl_rx: watch::Receiver<ControlSignal>,
@@ -1335,7 +1424,7 @@ async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
                     attempt += 1;
                     is_retry = true;
                     let backoff = retry_backoff(attempt, None);
-                    tokio::time::sleep(backoff).await;
+                    sleep_unless_controlled(&ctx.ctrl_rx, backoff).await;
                 }
             }
         };
@@ -1351,8 +1440,10 @@ async fn run_worker(ctx: WorkerContext) -> Result<(), CoreError> {
 }
 
 async fn claim_segment(ctx: &WorkerContext) -> Option<(SegmentRecord, u64)> {
-    let mut segs = ctx.shared_segs.lock().await;
+    // Lock order must match the worker write path (in_flight -> shared_segs):
+    // the opposite order here could deadlock two workers against each other.
     let mut in_flight = ctx.in_flight.lock().await;
+    let mut segs = ctx.shared_segs.lock().await;
     if let Some(seg) = segs
         .iter()
         .find(|s| !s.is_done() && !in_flight.contains_key(&s.index))
@@ -1403,11 +1494,20 @@ async fn download_segment(
         }
     }
 
-    let has_validators = ctx.etag.is_some() || ctx.last_modified.is_some();
+    // The validator we can actually condition a resumed request on. A weak
+    // ETag selects nothing (RFC 9110: weak validators must not be used for
+    // If-Range), so "has an ETag header" is NOT sufficient protection: when
+    // select_if_range returns None we have no conditional-request safety net
+    // and must fall back to the byte-overlap check on in-session retries.
+    let if_range_value = select_if_range(
+        ctx.etag.as_deref(),
+        ctx.last_modified.as_deref(),
+        ctx.server_date.as_deref(),
+    );
     let mut overlap_to_verify: u64 = 0;
     let req_start = if !ctx.supports_range {
         0
-    } else if is_in_session_retry && !has_validators {
+    } else if is_in_session_retry && if_range_value.is_none() {
         if let Some((ov_start, ov_len)) =
             overlap_range(seg.start, seg.downloaded, IN_SESSION_OVERLAP_BYTES)
         {
@@ -1432,11 +1532,8 @@ async fn download_segment(
             HeaderValue::from_str(&range_val).map_err(|e| CoreError::Internal(e.to_string()))?,
         );
         // Strict RFC 9110 §13.1.5 If-Range.
-        if let Some(if_range) = select_if_range(
-            ctx.etag.as_deref(),
-            ctx.last_modified.as_deref(),
-            ctx.server_date.as_deref(),
-        ) && let Ok(hv) = HeaderValue::from_str(&if_range)
+        if let Some(if_range) = &if_range_value
+            && let Ok(hv) = HeaderValue::from_str(if_range)
         {
             extra.insert(IF_RANGE, hv);
         }
@@ -1455,7 +1552,7 @@ async fn download_segment(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| parse_retry_after(s, Duration::from_secs(60)));
         if let Some(d) = wait {
-            tokio::time::sleep(d).await;
+            sleep_unless_controlled(&ctx.ctrl_rx, d).await;
         }
         return Err(CoreError::NetworkTimeout("HTTP 429 rate limited".into()));
     }
@@ -1562,8 +1659,7 @@ async fn download_segment(
     while let Some(chunk_res) = stream.next().await {
         if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
             file.flush()?;
-            file.sync_data()?;
-            flush_checkpoint(ctx, true).await?;
+            flush_checkpoint(ctx, true, &file).await?;
             return Ok(());
         }
 
@@ -1657,10 +1753,11 @@ async fn download_segment(
             gate.dirty_bytes >= CHECKPOINT_BYTES || gate.last_flush.elapsed() >= CHECKPOINT_INTERVAL
         };
         if should_checkpoint {
-            // Durability invariant: flush() + sync_data() BEFORE SQLite checkpoint!
+            // Durability (snapshot -> sync -> commit) is enforced inside
+            // flush_checkpoint; the caller-side sync here was a redundant
+            // second fsync per checkpoint.
             file.flush()?;
-            file.sync_data()?;
-            flush_checkpoint(ctx, false).await?;
+            flush_checkpoint(ctx, false, &file).await?;
         }
 
         let maybe_emit = {
@@ -1704,13 +1801,52 @@ async fn download_segment(
     }
 
     file.flush()?;
-    file.sync_data()?;
-    flush_checkpoint(ctx, true).await?;
+    flush_checkpoint(ctx, true, &file).await?;
+
+    // A stream that ends cleanly (no reqwest error) before the segment range
+    // is complete must not be reported as success: run_worker would reclaim
+    // the same incomplete segment immediately, forever, with attempt reset
+    // and no delay (and a full restart from 0 without Range support). Surface
+    // a retryable error so the bounded retry/backoff path applies. The flush
+    // above already checkpointed the progress made.
+    if !seg.completed
+        && let Some(end) = seg.end
+        && seg.current_offset() <= end
+    {
+        return Err(CoreError::NetworkTimeout(
+            "server closed the stream before the segment range was complete".into(),
+        ));
+    }
     Ok(())
 }
 
-async fn flush_checkpoint(ctx: &WorkerContext, force: bool) -> Result<(), CoreError> {
+/// Sleeps unless the download's control signal leaves `Run` (pause/cancel),
+/// so long waits (429 Retry-After, retry backoff) stay responsive.
+async fn sleep_unless_controlled(ctrl_rx: &watch::Receiver<ControlSignal>, duration: Duration) {
+    let mut rx = ctrl_rx.clone();
+    if *rx.borrow() != ControlSignal::Run {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {}
+        _ = rx.changed() => {}
+    }
+}
+
+async fn flush_checkpoint(
+    ctx: &WorkerContext,
+    force: bool,
+    file: &std::fs::File,
+) -> Result<(), CoreError> {
+    // Serialize snapshot -> sync -> commit across workers: without this, a
+    // worker whose sync is slow could commit an older snapshot after a newer
+    // one, regressing checkpointed progress in the DB.
+    let _checkpoint_guard = ctx.checkpoint_lock.lock().await;
     {
+        // Claim the checkpoint slot up front (resetting the gate) so concurrent
+        // workers do not all stampede into redundant sync+commit cycles. The
+        // durability ordering below (snapshot -> sync -> DB commit) is
+        // unaffected by when the gate is claimed.
         let mut gate = ctx.checkpoint_gate.lock().await;
         if !force
             && gate.dirty_bytes < CHECKPOINT_BYTES
@@ -1721,7 +1857,20 @@ async fn flush_checkpoint(ctx: &WorkerContext, force: bool) -> Result<(), CoreEr
         gate.dirty_bytes = 0;
         gate.last_flush = Instant::now();
     }
+    // Durability ordering: snapshot FIRST, then sync the .part file, then
+    // commit the snapshot to SQLite. Syncing before the snapshot (the old
+    // order) lets other workers' post-sync writes/updates be snapshotted and
+    // checkpointed before their bytes are durable -- after a power cut the
+    // DB would claim bytes the file does not have. Snapshot-first is the
+    // safe direction: writes landing during the sync are durable but simply
+    // absent from the snapshot, and resume re-fetches from the DB offset.
     let snapshot = ctx.shared_segs.lock().await.clone();
+    // Sync via the worker's own open handle (the actual inode being written),
+    // never by reopening the pathname: a missing/replaced .part must fail the
+    // checkpoint instead of committing progress for bytes not on disk.
+    // sync_data flushes the inode's dirty pages regardless of which worker
+    // handle wrote them, so one sync covers every worker's writes.
+    file.sync_data()?;
     let dl = total_downloaded(&snapshot);
     ctx.engine
         .inner
@@ -1740,6 +1889,36 @@ fn retry_backoff(attempt: u32, _hint: Option<Duration>) -> Duration {
     let _ = getrandom::fill(&mut rnd);
     let jitter_ms = u64::from(u16::from_le_bytes(rnd)) % 250;
     Duration::from_millis((base_ms + jitter_ms).min(15_000))
+}
+
+/// Removes `{part}.recovered*` preservation artifacts for a download whose
+/// .part file is going away (cancel) or has completed (rename to final). A
+/// recovered file is only preserved while the download may still resume
+/// from it; terminal states must not leave orphaned copies behind.
+fn cleanup_recovery_files(part_path: &Path) {
+    let (Some(parent), Some(file_name)) = (part_path.parent(), part_path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.recovered", file_name.to_string_lossy());
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Exact recovery names only: ".recovered" or ".recovered-<digits>".
+            // A looser prefix match could delete unrelated user files that
+            // merely share the prefix.
+            let is_recovery = match name.strip_prefix(&prefix) {
+                Some("") => true,
+                Some(rest) => rest.strip_prefix('-').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }),
+                None => false,
+            };
+            if is_recovery {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn make_part_path(final_path: &Path) -> PathBuf {
@@ -1848,4 +2027,110 @@ fn build_http_client(config: &EngineConfig) -> Result<Client, CoreError> {
     builder
         .build()
         .map_err(|e| CoreError::Internal(format!("failed to build HTTP client: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::UnavailableKeyProvider;
+    use std::collections::HashMap;
+
+    /// Regression for the checkpoint durability race: flush_checkpoint must
+    /// sync the .part file BEFORE committing the snapshot to SQLite. With an
+    /// un-syncable part path (a directory), the checkpoint must fail and the
+    /// snapshot's segment progress must NOT reach the DB. The old order
+    /// (sync, then snapshot+commit) committed first and reported success.
+    #[tokio::test]
+    async fn flush_checkpoint_fails_without_committing_when_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(dir.path().join("data"), dir.path().join("downloads"));
+        let engine =
+            DownloadEngine::open_with_auth(cfg, AuthStore::from_provider(&UnavailableKeyProvider))
+                .unwrap();
+        // A real DB row (probe to a dead port fails fast and leaves it).
+        let id = engine
+            .add_download(AddDownloadOptions::simple(
+                "http://127.0.0.1:1/file.bin".to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let ctx = WorkerContext {
+            engine,
+            id,
+            base_url: Url::parse("http://127.0.0.1:1/file.bin").unwrap(),
+            auth: AuthBlob {
+                url: "http://127.0.0.1:1/file.bin".to_string(),
+                headers: BTreeMap::new(),
+                cookies: None,
+                referer: None,
+                user_agent: None,
+            },
+            // A directory: opening it read+write for sync must fail.
+            part_path: dir.path().to_path_buf(),
+            supports_range: true,
+            total_bytes: Some(100),
+            etag: None,
+            last_modified: None,
+            server_date: None,
+            shared_segs: Arc::new(Mutex::new(vec![SegmentRecord {
+                index: 0,
+                start: 0,
+                end: Some(99),
+                downloaded: 50,
+                completed: false,
+            }])),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            next_lease_gen: Arc::new(AtomicU64::new(1)),
+            next_seg_index: Arc::new(StdMutex::new(1)),
+            per_dl_limiter: SpeedLimiter::new(0),
+            checkpoint_gate: Arc::new(Mutex::new(CheckpointState {
+                last_flush: Instant::now(),
+                dirty_bytes: 0,
+            })),
+            checkpoint_lock: Arc::new(Mutex::new(())),
+            progress_bytes: Arc::new(AtomicU64::new(0)),
+            progress_clock: Arc::new(Mutex::new(Instant::now())),
+            ctrl_rx: watch::channel(ControlSignal::Run).1,
+            min_segment_size: 64 * 1024,
+        };
+
+        // Failure injection differs by platform: on Windows, syncing a
+        // directory handle fails; on Unix fsync(dir) succeeds, so there we
+        // assert the success/commit path with a real file handle instead.
+        #[cfg(windows)]
+        {
+            // Opening a directory fails on Windows; the NUL device opens fine
+            // but FlushFileBuffers on it fails, injecting the sync error.
+            let dir_handle = std::fs::File::open("NUL").unwrap();
+            let result = flush_checkpoint(&ctx, true, &dir_handle).await;
+            assert!(
+                result.is_err(),
+                "checkpoint must fail when the .part file cannot be synced, got {result:?}"
+            );
+            let rec = ctx.engine.get(id).await.unwrap().expect("download row");
+            assert!(
+                rec.segments.iter().all(|s| s.downloaded != 50),
+                "unsynced snapshot must not be committed to the DB, segments: {:?}",
+                rec.segments
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let part = dir.path().join("x.part");
+            std::fs::write(&part, vec![0u8; 100]).unwrap();
+            let handle = std::fs::File::open(&part).unwrap();
+            let result = flush_checkpoint(&ctx, true, &handle).await;
+            assert!(
+                result.is_ok(),
+                "checkpoint with a syncable handle must succeed, got {result:?}"
+            );
+            let rec = ctx.engine.get(id).await.unwrap().expect("download row");
+            assert!(
+                rec.segments.iter().any(|s| s.downloaded == 50),
+                "synced snapshot must be committed to the DB, segments: {:?}",
+                rec.segments
+            );
+        }
+    }
 }

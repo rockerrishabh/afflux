@@ -20,6 +20,9 @@ struct MockState {
     reject_403: AtomicBool,
     drop_once_at: Option<usize>,
     dropped_once: AtomicBool,
+    /// Replacement payload served after the one-time drop fires (simulates the
+    /// file changing on the server mid-download, same total length).
+    pending_swap: std::sync::Mutex<Option<Vec<u8>>>,
     redirect_to: Option<String>,
     seen_auth_headers: std::sync::Mutex<Vec<Option<String>>>,
     seen_cookie_headers: std::sync::Mutex<Vec<Option<String>>>,
@@ -29,6 +32,9 @@ struct MockState {
     seen_if_range: std::sync::Mutex<Vec<Option<String>>>,
     seen_range: std::sync::Mutex<Vec<Option<String>>>,
     request_count: AtomicUsize,
+    /// While true, every request is held before responding (test gate for
+    /// pause/cancel-while-in-flight scenarios).
+    hold_requests: AtomicBool,
 }
 
 impl MockState {
@@ -43,6 +49,7 @@ impl MockState {
             reject_403: AtomicBool::new(false),
             drop_once_at: None,
             dropped_once: AtomicBool::new(false),
+            pending_swap: std::sync::Mutex::new(None),
             redirect_to: None,
             seen_auth_headers: std::sync::Mutex::new(Vec::new()),
             seen_cookie_headers: std::sync::Mutex::new(Vec::new()),
@@ -52,6 +59,7 @@ impl MockState {
             seen_if_range: std::sync::Mutex::new(Vec::new()),
             seen_range: std::sync::Mutex::new(Vec::new()),
             request_count: AtomicUsize::new(0),
+            hold_requests: AtomicBool::new(false),
         })
     }
 }
@@ -131,6 +139,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockState>) -> std::io::R
         .unwrap()
         .push(headers.get("range").cloned());
 
+    while state.hold_requests.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     if let Some(ref target) = state.redirect_to {
         let resp = format!(
             "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -145,7 +157,18 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockState>) -> std::io::R
         return Ok(());
     }
 
-    let total = state.data.len();
+    // After the one-time drop, serve the swapped payload if the test set one.
+    let effective_data: Vec<u8> = if state.dropped_once.load(Ordering::SeqCst) {
+        state
+            .pending_swap
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| state.data.clone())
+    } else {
+        state.data.clone()
+    };
+    let total = effective_data.len();
     let range_hdr = headers.get("range").cloned();
     let mut extra_headers = String::new();
     if let Some(ref etag) = state.etag {
@@ -179,7 +202,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockState>) -> std::io::R
         } else {
             e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
         };
-        let slice = &state.data[start..=end];
+        let slice = &effective_data[start..=end];
         let resp = format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
             slice.len()
@@ -213,7 +236,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockState>) -> std::io::R
         "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{extra_headers}Connection: close\r\n\r\n"
     );
     stream.write_all(resp.as_bytes()).await?;
-    stream.write_all(&state.data).await?;
+    stream.write_all(&effective_data).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -699,5 +722,194 @@ async fn zero_byte_file_and_in_session_retry_overlap() {
             .any(|r| r.as_deref() == Some("bytes=32768-131071")),
         "expected overlap retry range bytes=32768-131071, got {ranges:?}"
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn weak_etag_in_session_retry_verifies_overlap_and_detects_change() {
+    // Regression: a weak ETag used to count as "has validator", which skipped
+    // BOTH the If-Range header (weak validators select nothing) and the
+    // in-session overlap check -- so a file changed on the server mid-download
+    // (same size) was silently stitched from two versions.
+    let v1 = test_payload(512 * 1024, 7);
+    let v2 = test_payload(512 * 1024, 99);
+    let mut raw_state = Arc::try_unwrap(MockState::new(v1.clone())).ok().unwrap();
+    raw_state.etag = Some("W/\"weak-v1\"".into());
+    raw_state.drop_once_at = Some(32 * 1024);
+    *raw_state.pending_swap.lock().unwrap() = Some(v2.clone());
+    let state = Arc::new(raw_state);
+    let addr = spawn_mock_server(state.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = AuthStore::from_provider(&MemoryKeyProvider::from_bytes([0x22; 32]));
+    let engine = test_engine(&tmp, auth);
+
+    let mut opts = AddDownloadOptions::simple(format!("http://{addr}/changing.bin"));
+    opts.connections = Some(1);
+    let id = engine.add_download(opts).await.unwrap();
+
+    let final_state = wait_for_terminal(&engine, id, Duration::from_secs(15)).await;
+    let rec = engine.get(id).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            final_state,
+            DownloadState::Failed | DownloadState::RemoteChanged
+        ),
+        "changed file must not complete, got {final_state:?}"
+    );
+    assert_eq!(
+        rec.error_code,
+        Some(ErrorCode::RemoteChanged),
+        "overlap mismatch must surface as RemoteChanged, got {:?} ({:?})",
+        rec.error_code,
+        rec.error_message
+    );
+    engine.shutdown().await;
+}
+
+async fn wait_for_state(
+    engine: &DownloadEngine,
+    id: u64,
+    want: DownloadState,
+    timeout: Duration,
+) -> DownloadState {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(rec) = engine.get(id).await.unwrap()
+            && rec.state == want
+        {
+            return rec.state;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for download {id} to reach {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn pause_while_queued_persists_before_slot_is_granted() {
+    // Regression: the lifecycle used to await the concurrency slot before
+    // reading the pause signal, and pause() returned without persisting
+    // state for active tasks -- so a queued download paused by the user was
+    // still `Queued` in the DB and a daemon restart would have run it.
+    let payload = test_payload(256 * 1024, 3);
+    let state = MockState::new(payload.clone());
+    state.hold_requests.store(true, Ordering::SeqCst);
+    let addr = spawn_mock_server(state.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = AuthStore::from_provider(&MemoryKeyProvider::from_bytes([0x33; 32]));
+    let mut cfg = EngineConfig::new(tmp.path().join("data"), tmp.path().join("downloads"));
+    cfg.max_concurrent = 1;
+    let engine = DownloadEngine::open_with_auth(cfg, auth).unwrap();
+
+    let mut opts_a = AddDownloadOptions::simple(format!("http://{addr}/a.bin"));
+    opts_a.connections = Some(1);
+    let id_a = engine.add_download(opts_a).await.unwrap();
+    // A occupies the only slot, held in its probe request.
+    wait_for_state(
+        &engine,
+        id_a,
+        DownloadState::Probing,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut opts_b = AddDownloadOptions::simple(format!("http://{addr}/b.bin"));
+    opts_b.connections = Some(1);
+    let id_b = engine.add_download(opts_b).await.unwrap();
+    wait_for_state(&engine, id_b, DownloadState::Queued, Duration::from_secs(5)).await;
+
+    engine.pause(id_b).await.unwrap();
+    // Must reach Paused in the DB while still waiting for the slot.
+    wait_for_state(&engine, id_b, DownloadState::Paused, Duration::from_secs(5)).await;
+
+    state.hold_requests.store(false, Ordering::SeqCst);
+    assert_eq!(
+        wait_for_terminal(&engine, id_a, Duration::from_secs(10)).await,
+        DownloadState::Completed
+    );
+    // B stays paused after the slot frees: it must not have started.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rec_b = engine.get(id_b).await.unwrap().unwrap();
+    assert_eq!(rec_b.state, DownloadState::Paused);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn pause_resume_cancel_and_cancel_completed_through_engine() {
+    let payload = test_payload(256 * 1024, 5);
+    let state = MockState::new(payload.clone());
+    let addr = spawn_mock_server(state.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = AuthStore::from_provider(&MemoryKeyProvider::from_bytes([0x44; 32]));
+    let engine = test_engine(&tmp, auth);
+
+    // Pause a downloading item, then resume it to a verified completion.
+    state.hold_requests.store(true, Ordering::SeqCst);
+    let mut opts = AddDownloadOptions::simple(format!("http://{addr}/pr.bin"));
+    opts.connections = Some(1);
+    let id = engine.add_download(opts).await.unwrap();
+    wait_for_state(&engine, id, DownloadState::Probing, Duration::from_secs(5)).await;
+    engine.pause(id).await.unwrap();
+    state.hold_requests.store(false, Ordering::SeqCst);
+    wait_for_state(&engine, id, DownloadState::Paused, Duration::from_secs(10)).await;
+
+    engine.resume(id).await.unwrap();
+    assert_eq!(
+        wait_for_terminal(&engine, id, Duration::from_secs(10)).await,
+        DownloadState::Completed
+    );
+    let rec = engine.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(rec.final_path.clone().unwrap()).unwrap(),
+        payload
+    );
+
+    // Cancelling a completed download is a no-op (state must not be rewritten).
+    engine.cancel(id).await.unwrap();
+    let rec = engine.get(id).await.unwrap().unwrap();
+    assert_eq!(rec.state, DownloadState::Completed);
+
+    // Cancelling a FAILED download discards it (unlike Completed): state
+    // becomes Canceled so the part file/credentials can be dropped.
+    state.reject_403.store(true, Ordering::SeqCst);
+    let mut opts_failed = AddDownloadOptions::simple(format!("http://{addr}/failed.bin"));
+    opts_failed.connections = Some(1);
+    let id_failed = engine.add_download(opts_failed).await.unwrap();
+    assert_eq!(
+        wait_for_terminal(&engine, id_failed, Duration::from_secs(10)).await,
+        DownloadState::Failed
+    );
+    state.reject_403.store(false, Ordering::SeqCst);
+    engine.cancel(id_failed).await.unwrap();
+    let rec_failed = engine.get(id_failed).await.unwrap().unwrap();
+    assert_eq!(rec_failed.state, DownloadState::Canceled);
+
+    // Cancel a downloading item: terminal Canceled, no final file left.
+    state.hold_requests.store(true, Ordering::SeqCst);
+    let mut opts2 = AddDownloadOptions::simple(format!("http://{addr}/cancel.bin"));
+    opts2.connections = Some(1);
+    let id2 = engine.add_download(opts2).await.unwrap();
+    wait_for_state(&engine, id2, DownloadState::Probing, Duration::from_secs(5)).await;
+    engine.cancel(id2).await.unwrap();
+    state.hold_requests.store(false, Ordering::SeqCst);
+    wait_for_state(
+        &engine,
+        id2,
+        DownloadState::Canceled,
+        Duration::from_secs(10),
+    )
+    .await;
+    let rec2 = engine.get(id2).await.unwrap().unwrap();
+    if let Some(final_path) = &rec2.final_path {
+        assert!(
+            !std::path::Path::new(final_path).exists(),
+            "cancelled download must not leave a final file"
+        );
+    }
     engine.shutdown().await;
 }

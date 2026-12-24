@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use afflux_ipc::{
     ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, Envelope, HandshakeRequest, IpcStream,
     PROTOCOL_VERSION, default_endpoint, read_json, write_json,
@@ -37,9 +39,11 @@ fn detect_capabilities() -> TrayCapabilities {
         TrayCapabilities {
             session_type: "win32".into(),
             desktop: "windows".into(),
-            clipboard_monitor_supported: true,
-            drop_target_supported: true,
-            tray_note: "Using native Windows tray-icon.",
+            // Not implemented yet on any platform; --check-env must not claim
+            // capabilities the tray does not actually have.
+            clipboard_monitor_supported: false,
+            drop_target_supported: false,
+            tray_note: "Using native Windows tray-icon. Clipboard monitor and drop target are not implemented yet.",
         }
     }
     #[cfg(target_os = "linux")]
@@ -49,17 +53,17 @@ fn detect_capabilities() -> TrayCapabilities {
         let is_wayland = session_type.eq_ignore_ascii_case("wayland");
         let is_gnome = desktop.to_ascii_lowercase().contains("gnome");
         let tray_note = if is_wayland && is_gnome {
-            "GNOME Wayland: background clipboard monitor & always-on-top drop target are disabled; use tray menu or global hotkey. Tray icon requires AppIndicator/StatusNotifier extension."
+            "GNOME Wayland: clipboard monitor and drop target are not implemented yet on any platform. Tray icon requires AppIndicator/StatusNotifier extension."
         } else if is_wayland {
-            "Wayland: background clipboard monitor & always-on-top drop target degrade gracefully; use tray menu."
+            "Wayland: clipboard monitor and drop target are not implemented yet; use tray menu."
         } else {
-            "Using pure-Rust ksni (StatusNotifierItem DBus)."
+            "Using pure-Rust ksni (StatusNotifierItem DBus). Clipboard monitor and drop target are not implemented yet."
         };
         TrayCapabilities {
             session_type,
             desktop,
-            clipboard_monitor_supported: !is_wayland,
-            drop_target_supported: !is_wayland,
+            clipboard_monitor_supported: false,
+            drop_target_supported: false,
             tray_note,
         }
     }
@@ -280,8 +284,28 @@ mod win_tray {
     }
 }
 
+/// With the GUI subsystem, a release tray launched from a terminal has no
+/// console of its own: `--check-env`/`--help`/errors would print nowhere.
+/// Attach to the parent console when there is one (no-op when launched
+/// without one, e.g. from Explorer or an autostart entry).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attach_parent_console() {
+    // SAFETY: AttachConsole only links this process to the parent console;
+    // failure (no parent console) is harmless and ignored.
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::AttachConsole(
+            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    attach_parent_console();
     let args = Args::parse();
     let caps = detect_capabilities();
     if args.check_env {

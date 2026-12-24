@@ -284,6 +284,17 @@ fn main() {
                 (!t.is_empty()).then(|| t.to_string())
             };
             if let Some(win) = w.upgrade() {
+                // While disconnected the worker would discard this command:
+                // keep the typed URL in the field and say so, instead of
+                // clearing it and silently losing the download.
+                if !win.get_connected() {
+                    win.set_status_banner(
+                        "Not connected to affluxd — download not started. \
+                         Use Retry to reconnect, then press Enter again."
+                            .into(),
+                    );
+                    return;
+                }
                 // Only clear the input when the command was actually queued.
                 if enqueue(
                     &tx,
@@ -325,12 +336,50 @@ fn main() {
     }
     {
         let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_cancel_selected(move || {
+        let st = view_state.clone();
+        window.on_open_cancel_dialog(move || {
             if let Some(win) = w.upgrade()
                 && let Some(id) = parse_selected_id(&win)
             {
-                enqueue(&tx, UiCmd::Cancel(id), Some(&win));
+                let label = st.lock().ok().and_then(|g| {
+                    g.downloads
+                        .get(&id)
+                        .map(|info| format!("{} (#{id})", info.filename))
+                });
+                win.set_cancel_target_label(
+                    label.unwrap_or_else(|| format!("download #{id}")).into(),
+                );
+                // Remember the target independently of the (filter-sensitive)
+                // selection, so confirmation still hits the dialog's download
+                // even if the filter changes while it is open.
+                win.set_cancel_target_id(id.to_string().into());
+                win.set_show_cancel_dialog(true);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_confirm_cancel(move || {
+            if let Some(win) = w.upgrade() {
+                if !win.get_connected() {
+                    // Keep the dialog open with an explicit failure instead of
+                    // closing it as if the cancel had been sent.
+                    win.set_status_banner(
+                        "Not connected to affluxd — cancel not sent. Reconnect and try again."
+                            .into(),
+                    );
+                    return;
+                }
+                let target = win.get_cancel_target_id().trim().parse::<u64>().ok();
+                if let Some(id) = target {
+                    // Close only once the command is actually queued; a full
+                    // channel keeps the dialog (and the failure banner from
+                    // enqueue) visible for a retry.
+                    if enqueue(&tx, UiCmd::Cancel(id), Some(&win)) {
+                        win.set_show_cancel_dialog(false);
+                    }
+                }
             }
         });
     }
@@ -407,7 +456,18 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns| {
-            let kbps = speed_kbps.trim().parse::<u64>().unwrap_or(0);
+            let kbps = match parse_speed_kbps(&speed_kbps) {
+                Some(v) => v,
+                None => {
+                    if let Some(win) = w.upgrade() {
+                        win.set_settings_note(format!(
+                            "Invalid speed limit \"{}\": use a number like 500, 500k or 2m (KB/s), or leave empty for unlimited.",
+                            speed_kbps.trim()
+                        ).into());
+                    }
+                    return;
+                }
+            };
             let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).max(1);
             let default_connections = conns.trim().parse::<u8>().unwrap_or(4).clamp(1, 16);
             if let Some(win) = w.upgrade() {
@@ -450,14 +510,49 @@ fn parse_selected_id(win: &MainWindow) -> Option<u64> {
     win.get_selected_id().trim().parse::<u64>().ok()
 }
 
+/// Parses the settings speed-limit field (KB/s) into KB/s. Accepts a plain
+/// number ("500"), suffixed forms ("500k", "2m", "1gb" — multipliers are
+/// KB-based), and empty as 0 (unlimited). Anything else is `None` so the
+/// caller can refuse the save instead of silently treating garbage as 0
+/// (which would remove the limit the user meant to set).
+fn parse_speed_kbps(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Some(0);
+    }
+    let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
+    let (digits, suffix) = t.split_at(split);
+    let multiplier: u64 = match suffix {
+        "" | "k" | "kb" | "kbps" | "kib" | "kibps" => 1,
+        "m" | "mb" | "mbps" | "mib" | "mibps" => 1024,
+        "g" | "gb" | "gbps" | "gib" | "gibps" => 1024 * 1024,
+        _ => return None,
+    };
+    // Checked multiplication (suffix conversion AND the later KB/s -> B/s
+    // conversion by the caller): an overflowing value is rejected as invalid
+    // input instead of saturating into an enormous effective limit.
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(multiplier))
+        .filter(|kbps| kbps.checked_mul(1024).is_some())
+}
+
 fn non_empty(s: &str) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
 }
 
-async fn connect_with_autostart(endpoint: &str) -> Result<IpcStream, String> {
+async fn connect_with_autostart(endpoint: &str, allow_spawn: bool) -> Result<IpcStream, String> {
     if let Ok(s) = IpcStream::connect(endpoint).await {
         return Ok(s);
+    }
+    if !allow_spawn {
+        return Err(
+            "affluxd is not running (auto-start paused after the daemon was \
+             shut down; press Retry to start it again)"
+                .to_string(),
+        );
     }
     let bin = default_daemon_bin();
     spawn_daemon_detached(&bin, endpoint)
@@ -485,6 +580,11 @@ async fn ipc_worker(
     let endpoint = default_endpoint();
     let mut next_id: u64 = 1;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    // Auto-start affluxd on first connect and on explicit Retry only. After a
+    // successful connection, a later daemon exit (e.g. an explicit Shutdown)
+    // must stick while this window stays open: reconnect attempts then only
+    // try to connect, and the Retry button re-arms auto-start.
+    let mut autostart_allowed = true;
 
     loop {
         update_ui(&weak, |win| {
@@ -492,7 +592,7 @@ async fn ipc_worker(
             win.set_connection_label("Connecting...".into());
         });
 
-        let stream = match connect_with_autostart(&endpoint).await {
+        let stream = match connect_with_autostart(&endpoint, autostart_allowed).await {
             Ok(s) => s,
             Err(err) => {
                 update_ui(&weak, move |win| {
@@ -503,6 +603,7 @@ async fn ipc_worker(
                 // Wait for explicit Retry button click or exit.
                 while let Some(cmd) = cmd_rx.recv().await {
                     if matches!(cmd, UiCmd::Reconnect) {
+                        autostart_allowed = true;
                         break;
                     }
                 }
@@ -546,7 +647,9 @@ async fn ipc_worker(
             Ok(Some(Envelope::Response {
                 payload: ResponsePayload::Handshake(_),
                 ..
-            })) => {}
+            })) => {
+                autostart_allowed = false;
+            }
             Ok(Some(Envelope::Response {
                 payload: ResponsePayload::Error(err),
                 ..
@@ -875,7 +978,10 @@ async fn ipc_worker(
                         return;
                     };
                     match cmd {
-                        UiCmd::Reconnect => break,
+                        UiCmd::Reconnect => {
+                            autostart_allowed = true;
+                            break;
+                        }
                         UiCmd::AddDownload { url, filename } => {
                             let _ = send_req(&mut writer, &mut next_id, Command::AddDownload(AddDownloadRequest {
                                 url,
@@ -1182,6 +1288,23 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_speed(1024 * 1024), "1.0 MB/s");
+    }
+
+    #[test]
+    fn parse_speed_limit_accepts_suffixes_and_rejects_garbage() {
+        assert_eq!(parse_speed_kbps("500"), Some(500));
+        assert_eq!(parse_speed_kbps("500k"), Some(500));
+        assert_eq!(parse_speed_kbps("500KB"), Some(500));
+        assert_eq!(parse_speed_kbps("2m"), Some(2048));
+        assert_eq!(parse_speed_kbps("1gb"), Some(1024 * 1024));
+        assert_eq!(parse_speed_kbps(" 42 "), Some(42));
+        assert_eq!(parse_speed_kbps(""), Some(0));
+        assert_eq!(parse_speed_kbps("abc"), None);
+        assert_eq!(parse_speed_kbps("12x"), None);
+        assert_eq!(parse_speed_kbps("-5"), None);
+        assert_eq!(parse_speed_kbps("1.5m"), None);
+        assert_eq!(parse_speed_kbps("18446744073709551615g"), None);
+        assert_eq!(parse_speed_kbps("18446744073709551615"), None);
     }
 
     #[test]

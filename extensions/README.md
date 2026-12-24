@@ -17,8 +17,10 @@ Windows). No browser store listings are planned:
   headers, or URL query/path tokens). The popup is therefore read-only.
 - **Interception:** enabled by default, per-site bypass list in the popup.
   Chromium hooks `downloads.onDeterminingFilename`; Firefox (no such hook)
-  cancels via `downloads.onCreated`. If the handoff to Afflux fails, the
-  browser download proceeds untouched.
+  cancels via `downloads.onCreated`. The browser copy is cancelled only
+  after Afflux's probe of the server has succeeded (download leaves
+  queued/probing); if the handoff or probe fails, the browser download
+  proceeds untouched.
 - **Versioning:** numeric-only `X.Y.Z` (extension manifests reject `-alpha.1` suffixes).
 - **Scope note:** YouTube support is **not in v0.1**; basic YouTube page handoff arrives in **v0.2** alongside `yt-dlp` + `yt-dlp-ejs` + QuickJS.
 

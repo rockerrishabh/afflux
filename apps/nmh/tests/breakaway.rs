@@ -119,10 +119,21 @@ async fn daemon_launched_by_nmh_survives_port_close() {
         drop(nmh_in);
         drop(nmh_out);
         let _ = tokio::time::timeout(Duration::from_secs(5), nmh.wait()).await;
-        eprintln!(
-            "Host Windows job object denied CREATE_BREAKAWAY_FROM_JOB; verified safe refusal + allowlist"
+        // Safe refusal is correct product behavior, but a green test here
+        // proves nothing about daemon survival. Fail unless the environment
+        // explicitly opts into accepting refusal (AFFLUX_ALLOW_BREAKAWAY_REFUSAL=1).
+        if std::env::var("AFFLUX_ALLOW_BREAKAWAY_REFUSAL").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "Host Windows job object denied CREATE_BREAKAWAY_FROM_JOB; verified safe refusal + allowlist (opted in via AFFLUX_ALLOW_BREAKAWAY_REFUSAL)"
+            );
+            return;
+        }
+        panic!(
+            "CREATE_BREAKAWAY_FROM_JOB was refused by the host job object, so \
+             daemon survival after NMH close was NOT proven. Run the test \
+             outside a restrictive job, or set AFFLUX_ALLOW_BREAKAWAY_REFUSAL=1 \
+             to accept the safe-refusal path."
         );
-        return;
     }
 
     assert_eq!(resp["payload"]["status"], "pong");

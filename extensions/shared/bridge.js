@@ -174,8 +174,8 @@ class AffluxNativeBridge {
     });
   }
 
-  getDownload(id) {
-    return this.request({ op: "get_download", id });
+  getDownload(id, timeoutMs = 15000) {
+    return this.request({ op: "get_download", id }, timeoutMs);
   }
 
   async listAllDownloads(pageLimit = 50, maxItems = 500) {
