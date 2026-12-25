@@ -301,6 +301,18 @@ pub struct PlaylistInfoView {
     pub items: Vec<PlaylistEntryView>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSubtitleSpec {
+    pub language: String,
+    pub url: String,
+    #[serde(default = "default_subtitle_ext")]
+    pub ext: String,
+}
+
+fn default_subtitle_ext() -> String {
+    "vtt".to_string()
+}
+
 /// Trusted desktop/CLI request to download and mux an adaptive HLS/DASH stream or
 /// explicit video + audio track pair using the provisioned `ffmpeg` sidecar.
 /// Excluded from the `afflux-nmh` allowlist.
@@ -324,6 +336,15 @@ pub struct AddMediaDownloadRequest {
     pub referer: Option<String>,
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// When `true` and not `audio_only`, mux output (and selected subtitles) into `.mkv`.
+    #[serde(default)]
+    pub save_as_mkv: bool,
+    /// Optional subtitle tracks to mux into `.mkv` or save as sidecar `.srt`/`.vtt` files.
+    #[serde(default)]
+    pub subtitles: Vec<MediaSubtitleSpec>,
+    /// Optional thumbnail URL to embed as cover art (best-effort; skipped on error).
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 /// Paginated query for `ListDownloads` so responses stay bounded under frame size limits.
@@ -524,6 +545,17 @@ pub struct MediaTrackView {
     pub headers: BTreeMap<String, String>,
 }
 
+/// Subtitle track metadata returned to desktop/CLI by `ExtractMedia` (never NMH).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleTrackView {
+    pub language: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default = "default_subtitle_ext")]
+    pub ext: String,
+}
+
 /// Media metadata summary returned to desktop/CLI by `ExtractMedia` (never NMH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaInfoView {
@@ -535,9 +567,13 @@ pub struct MediaInfoView {
     #[serde(default)]
     pub duration_ms: Option<u64>,
     pub is_live: bool,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
     pub video_tracks: Vec<MediaTrackView>,
     pub audio_tracks: Vec<MediaTrackView>,
     pub subtitle_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitle_tracks: Vec<SubtitleTrackView>,
 }
 
 /// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
@@ -1103,6 +1139,9 @@ mod tests {
                 cookies: None,
                 referer: None,
                 user_agent: None,
+                save_as_mkv: false,
+                subtitles: Vec::new(),
+                thumbnail_url: None,
             }
         )));
         assert!(!is_allowed_for_nmh(&Command::PauseAll));

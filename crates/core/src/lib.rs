@@ -18,8 +18,9 @@ pub mod segments;
 pub const ENGINE_NAME: &str = "afflux-core";
 
 pub use auth::{
-    AuthBlob, AuthStore, KeyError, KeyProvider, MemoryKeyProvider, OsKeyringProvider,
-    UnavailableKeyProvider, delete_os_proxy_secret, load_os_proxy_secret, save_os_proxy_secret,
+    AdaptiveAuthState, AdaptiveSubtitleSpec, AuthBlob, AuthStore, KeyError, KeyProvider,
+    MemoryKeyProvider, OsKeyringProvider, UnavailableKeyProvider, delete_os_proxy_secret,
+    load_os_proxy_secret, save_os_proxy_secret,
 };
 pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
 pub use db::{

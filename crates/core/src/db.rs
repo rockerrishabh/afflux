@@ -231,6 +231,10 @@ enum DbCmd {
     ListResumableIds {
         reply: oneshot::Sender<Result<Vec<u64>, CoreError>>,
     },
+    ListAdaptiveIds {
+        include_paused: bool,
+        reply: oneshot::Sender<Result<Vec<u64>, CoreError>>,
+    },
     FailInterruptedAdaptive {
         reply: oneshot::Sender<Result<u64, CoreError>>,
     },
@@ -496,6 +500,18 @@ impl Database {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ListResumableIds { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_adaptive_ids(&self, include_paused: bool) -> Result<Vec<u64>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListAdaptiveIds {
+                include_paused,
+                reply,
+            })
             .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
         rx.await
             .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
@@ -1111,6 +1127,12 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
             DbCmd::ListResumableIds { reply } => {
                 let _ = reply.send(exec_list_resumable(&conn));
             }
+            DbCmd::ListAdaptiveIds {
+                include_paused,
+                reply,
+            } => {
+                let _ = reply.send(exec_list_adaptive(&conn, include_paused));
+            }
             DbCmd::FailInterruptedAdaptive { reply } => {
                 let err_code = serde_json::to_string(&ErrorCode::Internal).ok();
                 let _ = reply.send(
@@ -1558,6 +1580,25 @@ fn exec_list_resumable(conn: &Connection) -> Result<Vec<u64>, CoreError> {
          WHERE state IN ('queued', 'probing', 'downloading') AND source_kind != 'adaptive'
          ORDER BY priority DESC, id ASC",
     )?;
+    let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn exec_list_adaptive(conn: &Connection, include_paused: bool) -> Result<Vec<u64>, CoreError> {
+    let sql = if include_paused {
+        "SELECT id FROM downloads
+         WHERE source_kind = 'adaptive' AND state IN ('queued', 'probing', 'downloading', 'paused')
+         ORDER BY id ASC"
+    } else {
+        "SELECT id FROM downloads
+         WHERE source_kind = 'adaptive' AND state IN ('queued', 'probing', 'downloading')
+         ORDER BY id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
     let mut out = Vec::new();
     for item in rows {

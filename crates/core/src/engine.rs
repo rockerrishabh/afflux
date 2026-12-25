@@ -414,6 +414,10 @@ impl DownloadEngine {
         if delete_file && let Some(ref final_p) = rec.final_path {
             safe_unlink_in_dir(Path::new(&rec.output_dir), Path::new(final_p))?;
         }
+        if rec.source_kind == "adaptive" {
+            let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
+            let _ = std::fs::remove_dir_all(stage);
+        }
         self.inner.auth.evict(id);
         let _ = self.inner.db.delete_download(id).await?;
         drop(active);
@@ -505,6 +509,7 @@ impl DownloadEngine {
             cookies: opts.cookies,
             referer: opts.referer,
             user_agent: opts.user_agent,
+            adaptive: None,
         };
         let has_auth_data = blob.has_sensitive_data();
 
@@ -676,6 +681,7 @@ impl DownloadEngine {
             cookies,
             referer,
             user_agent,
+            adaptive: None,
         };
         let has_auth_data = blob.has_sensitive_data();
         let encrypted = self
@@ -787,6 +793,80 @@ impl DownloadEngine {
         });
     }
 
+    /// Encrypts and persists adaptive HLS/DASH resume state inside `auth_blob`
+    /// (or keeps it in RAM when running session-only without an OS keyring).
+    pub async fn save_adaptive_auth(&self, id: u64, blob: AuthBlob) -> Result<(), CoreError> {
+        let encrypted = self
+            .inner
+            .auth
+            .protect(id, &blob)
+            .map_err(CoreError::Internal)?;
+        self.inner.db.set_auth_blob(id, encrypted).await?;
+        Ok(())
+    }
+
+    /// Loads encrypted/RAM adaptive resume state for `id`.
+    pub async fn load_adaptive_auth(&self, id: u64) -> Result<Option<AuthBlob>, CoreError> {
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        Ok(self.inner.auth.load(id, rec.auth_blob.as_deref()))
+    }
+
+    /// Lists adaptive job IDs eligible for startup resume (or staging retention when `include_paused`).
+    pub async fn list_adaptive_ids(&self, include_paused: bool) -> Result<Vec<u64>, CoreError> {
+        self.inner.db.list_adaptive_ids(include_paused).await
+    }
+
+    /// Marks an adaptive job `Paused` after its task stops cleanly, retaining `.afflux-stage-{id}`.
+    pub async fn pause_adaptive_finished(&self, id: u64) {
+        self.inner.active.lock().await.remove(&id);
+        let _ = self
+            .inner
+            .db
+            .set_state(id, DownloadState::Paused, None, None)
+            .await;
+        self.emit_state(id, DownloadState::Paused, None, None);
+    }
+
+    /// Transitions a paused or failed/interrupted adaptive job back into active execution,
+    /// returning its DB record and a fresh control channel.
+    pub async fn begin_adaptive_resume(
+        &self,
+        id: u64,
+    ) -> Result<Option<(DownloadRecord, watch::Receiver<ControlSignal>)>, CoreError> {
+        let mut active = self.inner.active.lock().await;
+        if active.contains_key(&id) {
+            return Ok(None);
+        }
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if rec.source_kind != "adaptive"
+            || matches!(
+                rec.state,
+                DownloadState::Completed | DownloadState::Canceled
+            )
+        {
+            return Ok(None);
+        }
+        self.inner
+            .db
+            .set_state(id, DownloadState::Downloading, None, None)
+            .await?;
+        let (tx, rx) = watch::channel(ControlSignal::Run);
+        active.insert(id, tx);
+        drop(active);
+        self.emit_state(id, DownloadState::Downloading, None, None);
+        Ok(Some((rec, rx)))
+    }
+
     /// Finalizes a tracked adaptive job (`Completed`, `Canceled`, or `Failed`).
     pub async fn finish_adaptive_job(
         &self,
@@ -796,6 +876,11 @@ impl DownloadEngine {
     ) {
         self.inner.active.lock().await.remove(&id);
         if canceled {
+            if let Ok(Some(rec)) = self.inner.db.get_download(id).await {
+                let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            self.inner.auth.evict(id);
             let _ = self
                 .inner
                 .db
@@ -806,6 +891,11 @@ impl DownloadEngine {
         }
         match result {
             Ok(path) => {
+                if let Ok(Some(rec)) = self.inner.db.get_download(id).await {
+                    let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
+                    let _ = std::fs::remove_dir_all(stage);
+                }
+                self.inner.auth.evict(id);
                 let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let final_str = path.to_string_lossy().into_owned();
                 let _ = self
@@ -833,8 +923,8 @@ impl DownloadEngine {
     }
 
     /// Automatically resumes `queued`, `probing`, and `downloading` HTTP items at daemon startup.
+    /// Interrupted adaptive jobs are left intact for `affluxd` to resume via encrypted `auth_blob`.
     pub async fn resume_pending_on_startup(&self) -> Result<usize, CoreError> {
-        let _ = self.inner.db.fail_interrupted_adaptive().await?;
         let ids = self.inner.db.list_resumable_ids().await?;
         let count = ids.len();
         for id in ids {
@@ -850,11 +940,6 @@ impl DownloadEngine {
             .get_download(id)
             .await?
             .ok_or(CoreError::NotFound(id))?;
-        if rec.source_kind == "adaptive" {
-            return Err(CoreError::InvalidRequest(
-                "pause is not supported for adaptive HLS/DASH mux jobs; use Cancel instead".into(),
-            ));
-        }
         let active = self.inner.active.lock().await;
         if let Some(tx) = active.get(&id) {
             let _ = tx.send(ControlSignal::Pause);
@@ -939,6 +1024,10 @@ impl DownloadEngine {
         if let Some(part) = rec.part_path {
             cleanup_recovery_files(Path::new(&part));
             let _ = std::fs::remove_file(part);
+        }
+        if rec.source_kind == "adaptive" {
+            let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
+            let _ = std::fs::remove_dir_all(stage);
         }
         self.inner.auth.evict(id);
         self.inner
@@ -1025,6 +1114,7 @@ impl DownloadEngine {
             cookies: req.cookies,
             referer: req.referer,
             user_agent: req.user_agent,
+            adaptive: None,
         };
 
         let probe = self.probe_url(&new_blob).await?;
@@ -1307,6 +1397,7 @@ impl DownloadEngine {
                 cookies: None,
                 referer: None,
                 user_agent: None,
+                adaptive: None,
             },
             None => {
                 return Err(CoreError::ExpiredLink {
@@ -2716,6 +2807,7 @@ mod tests {
                 cookies: None,
                 referer: None,
                 user_agent: None,
+                adaptive: None,
             },
             // A directory: opening it read+write for sync must fail.
             part_path: dir.path().to_path_buf(),

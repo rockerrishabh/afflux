@@ -3,23 +3,23 @@ use afflux_core::media::extractor::{
 };
 use afflux_core::media::sidecar_provision::{
     AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
-    adaptive_output_filename, check_github_release_update, current_platform_key,
-    download_and_mux_adaptive_cancellable, inspect_sidecar_status, install_sidecars,
-    open_local_sidecar_manager, publish_no_replace, record_live_stream_mkv, remove_sidecars,
-    run_yt_dlp_extract_cancellable, run_yt_dlp_extract_playlist_cancellable,
-    sweep_stale_adaptive_dirs, unique_live_staging_path,
+    adaptive_output_filename, adaptive_staging_dir, check_github_release_update,
+    current_platform_key, download_and_mux_adaptive_cancellable, inspect_sidecar_status,
+    install_sidecars, open_local_sidecar_manager, publish_no_replace, record_live_stream_mkv,
+    remove_sidecars, run_yt_dlp_extract_cancellable, run_yt_dlp_extract_playlist_cancellable,
+    sweep_orphaned_adaptive_dirs, unique_live_staging_path,
 };
 use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
 };
 use afflux_core::{
-    AddDownloadOptions, CategoryRecord, ControlSignal, CoreError, DbDurability, DownloadEngine,
-    DownloadRecord, DownloadState as CoreState, EngineConfig, EngineEvent,
-    ErrorCode as CoreErrorCode, OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction,
-    PowerExecutor, QueueRecord, RefreshLinkRequest, ScheduleEndAction, ScheduleRecord,
-    ScheduleStartAction, SlotScheduler, current_local_weekday_minute, delete_os_proxy_secret,
-    execute_non_power_action, is_schedule_active, load_os_proxy_secret, redact_urls_in_text,
-    save_os_proxy_secret,
+    AdaptiveAuthState, AdaptiveSubtitleSpec, AddDownloadOptions, AuthBlob, CategoryRecord,
+    ControlSignal, CoreError, DbDurability, DownloadEngine, DownloadRecord,
+    DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
+    OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction, PowerExecutor, QueueRecord,
+    RefreshLinkRequest, ScheduleEndAction, ScheduleRecord, ScheduleStartAction, SlotScheduler,
+    current_local_weekday_minute, delete_os_proxy_secret, execute_non_power_action,
+    is_schedule_active, load_os_proxy_secret, redact_urls_in_text, save_os_proxy_secret,
 };
 use afflux_ipc::{
     CategoryInfo, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus,
@@ -27,8 +27,8 @@ use afflux_ipc::{
     IpcListener, IpcStream, MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView,
     PROTOCOL_VERSION, PlaylistEntryView, PlaylistInfoView, PostActionSpec, ProxyStatusInfo,
     QueueInfo, ResponsePayload, ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec,
-    SegmentInfo, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh, read_json,
-    sanitize_browser_add_request, write_json,
+    SegmentInfo, SubtitleTrackView, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh,
+    read_json, sanitize_browser_add_request, write_json,
 };
 
 const UPDATE_REPO: &str = "rockerrishabh/afflux";
@@ -561,9 +561,15 @@ async fn main() {
         tracing::warn!("Failed to sync queue limits from SQLite: {err}");
     }
 
-    let swept = sweep_stale_adaptive_dirs(&startup_output_dir);
+    let keep_adaptive: std::collections::HashSet<u64> = engine
+        .list_adaptive_ids(true)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let swept = sweep_orphaned_adaptive_dirs(&startup_output_dir, &keep_adaptive);
     if swept > 0 {
-        tracing::info!("Swept {swept} stale adaptive media staging dir(s)");
+        tracing::info!("Swept {swept} orphaned adaptive media staging dir(s)");
     }
     let adaptive_scheduler = engine.scheduler();
     let (daemon_events_tx, _) = broadcast::channel::<DownloadEvent>(64);
@@ -669,6 +675,25 @@ async fn main() {
         Ok(n) if n > 0 => tracing::info!("Auto-resumed {n} pending download(s) on startup"),
         Ok(_) => {}
         Err(err) => tracing::warn!("Failed to auto-resume pending downloads: {err}"),
+    }
+    if let Ok(adapt_ids) = engine.list_adaptive_ids(false).await {
+        let mut resumed_adapt = 0usize;
+        for aid in adapt_ids {
+            if let Ok(true) = resume_adaptive_download(
+                aid,
+                &engine,
+                &settings_state,
+                &sidecar_dir,
+                &adaptive_scheduler,
+            )
+            .await
+            {
+                resumed_adapt += 1;
+            }
+        }
+        if resumed_adapt > 0 {
+            tracing::info!("Auto-resumed {resumed_adapt} interrupted adaptive download(s)");
+        }
     }
 
     // Background time-window scheduler tick (evaluates every 30s).
@@ -1138,6 +1163,10 @@ async fn process_envelope(
                     referer: req.referer,
                     user_agent: req.user_agent,
                     proxy_url: settings.effective_proxy(),
+                    stage_dir: None,
+                    save_as_mkv: false,
+                    subtitles: Vec::new(),
+                    thumbnail_url: None,
                 };
                 return spawn_tracked_adaptive(
                     id,
@@ -1382,11 +1411,11 @@ async fn process_envelope(
                 } else {
                     None
                 };
-                let adaptive_req = AdaptiveDownloadRequest {
+                let mut adaptive_req = AdaptiveDownloadRequest {
                     source_url: req.url,
                     video_url: primary.url.clone(),
                     audio_url: audio_pair.map(|a| a.url.clone()),
-                    output_dir: out_dir,
+                    output_dir: out_dir.clone(),
                     filename: info.title.clone(),
                     audio_only,
                     headers: primary.headers.clone(),
@@ -1395,66 +1424,20 @@ async fn process_envelope(
                     referer: req.referer,
                     user_agent: req.user_agent,
                     proxy_url: eff_proxy,
+                    stage_dir: Some(adaptive_staging_dir(&out_dir, dl_id)),
+                    save_as_mkv: false,
+                    subtitles: Vec::new(),
+                    thumbnail_url: None,
                 };
+                if let Err(err) = save_adaptive_resume_blob(&eng, dl_id, &adaptive_req).await {
+                    tracing::warn!(id = dl_id, error = %err, "failed to persist adaptive resume blob");
+                }
+                adaptive_req.stage_dir = Some(adaptive_staging_dir(&out_dir, dl_id));
                 let display_name = adaptive_output_filename(&adaptive_req);
                 let _ = eng
                     .transition_extracting_to_downloading(dl_id, &display_name, audio_only)
                     .await;
-                let host_for_slot = url::Url::parse(&adaptive_req.video_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .unwrap_or_else(|| "adaptive".into());
-                let _permit = tokio::select! {
-                    p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
-                    sig = wait_control_stop(&mut cancel_rx) => {
-                        eng.finish_adaptive_job(
-                            dl_id,
-                            Err(CoreError::Internal(if sig == ControlSignal::Cancel { "canceled".into() } else { "daemon stopped before mux completed".into() })),
-                            sig == ControlSignal::Cancel,
-                        ).await;
-                        return;
-                    }
-                };
-                let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-                let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
-                    Arc::new(move |done, total| {
-                        let _ = prog_tx.send((done, total));
-                    });
-                let eng_prog = eng.clone();
-                let prog_task = tokio::spawn(async move {
-                    let mut last_bytes = 0u64;
-                    let mut last_at = std::time::Instant::now();
-                    while prog_rx.changed().await.is_ok() {
-                        let (done, total) = *prog_rx.borrow_and_update();
-                        let now = std::time::Instant::now();
-                        let dt = now.duration_since(last_at).as_secs_f64();
-                        if dt < 0.25 && done > last_bytes {
-                            continue;
-                        }
-                        let speed = if dt > 0.0 && done >= last_bytes {
-                            ((done - last_bytes) as f64 / dt) as u64
-                        } else {
-                            0
-                        };
-                        last_bytes = done;
-                        last_at = now;
-                        eng_prog
-                            .report_adaptive_progress(dl_id, done, total, speed)
-                            .await;
-                    }
-                });
-                let limiter = Some(eng.global_limiter());
-                let result = download_and_mux_adaptive_cancellable(
-                    &mgr,
-                    &adaptive_req,
-                    Some(cb),
-                    limiter,
-                    Some(cancel_rx.clone()),
-                )
-                .await;
-                let canceled = result.is_err() && *cancel_rx.borrow() == ControlSignal::Cancel;
-                prog_task.abort();
-                eng.finish_adaptive_job(dl_id, result, canceled).await;
+                spawn_adaptive_worker(dl_id, eng, mgr, scheduler, adaptive_req, cancel_rx).await;
             });
             initial_resp
         }
@@ -1671,6 +1654,18 @@ async fn process_envelope(
                 referer: req.referer,
                 user_agent: req.user_agent,
                 proxy_url: settings.effective_proxy(),
+                stage_dir: None,
+                save_as_mkv: req.save_as_mkv,
+                subtitles: req
+                    .subtitles
+                    .into_iter()
+                    .map(|s| AdaptiveSubtitleSpec {
+                        language: s.language,
+                        url: s.url,
+                        ext: s.ext,
+                    })
+                    .collect(),
+                thumbnail_url: req.thumbnail_url,
             };
             spawn_tracked_adaptive(id, engine, mgr, adaptive_scheduler.clone(), adaptive_req).await
         }
@@ -1855,10 +1850,28 @@ async fn process_envelope(
             Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
             Err(err) => Some(map_core_err(id, err)),
         },
-        Command::ResumeDownload { id: dl_id } => match engine.resume(dl_id).await {
-            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
-            Err(err) => Some(map_core_err(id, err)),
-        },
+        Command::ResumeDownload { id: dl_id } => {
+            if let Ok(Some(rec)) = engine.get(dl_id).await
+                && rec.source_kind == "adaptive"
+            {
+                return match resume_adaptive_download(
+                    dl_id,
+                    engine,
+                    settings,
+                    sidecar_dir,
+                    adaptive_scheduler,
+                )
+                .await
+                {
+                    Ok(_) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+                    Err(err) => Some(map_core_err(id, err)),
+                };
+            }
+            match engine.resume(dl_id).await {
+                Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
         Command::CancelDownload { id: dl_id } => match engine.cancel(dl_id).await {
             Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
             Err(err) => Some(map_core_err(id, err)),
@@ -1874,10 +1887,29 @@ async fn process_envelope(
             Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
             Err(err) => Some(map_core_err(id, err)),
         },
-        Command::ResumeAll => match engine.resume_all().await {
-            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
-            Err(err) => Some(map_core_err(id, err)),
-        },
+        Command::ResumeAll => {
+            let res = engine.resume_all().await;
+            if let Ok(adapt_ids) = engine.list_adaptive_ids(true).await {
+                for aid in adapt_ids {
+                    if let Ok(Some(rec)) = engine.get(aid).await
+                        && rec.state == CoreState::Paused
+                    {
+                        let _ = resume_adaptive_download(
+                            aid,
+                            engine,
+                            settings,
+                            sidecar_dir,
+                            adaptive_scheduler,
+                        )
+                        .await;
+                    }
+                }
+            }
+            match res {
+                Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
         Command::GetDownload { id: dl_id } => match engine.get(dl_id).await {
             Ok(Some(rec)) => Some(Envelope::response_ok(
                 id,
@@ -2254,15 +2286,28 @@ fn map_media_info(info: MediaInfo) -> MediaInfoView {
         url: t.url,
         headers: t.headers,
     };
+    let subtitle_tracks: Vec<SubtitleTrackView> = info
+        .subtitles
+        .iter()
+        .map(|s| SubtitleTrackView {
+            language: s.language.clone(),
+            name: s.label.clone(),
+            url: s.url.clone(),
+            ext: s.format.clone().unwrap_or_else(|| "vtt".into()),
+        })
+        .collect();
+    let subtitle_languages = info.subtitles.into_iter().map(|s| s.language).collect();
     MediaInfoView {
         source_url: info.source_url,
         title: info.title,
         uploader: info.uploader,
         duration_ms: info.duration_ms,
         is_live: info.is_live,
+        thumbnail_url: info.thumbnail_url,
         video_tracks: info.video_tracks.into_iter().map(map_track).collect(),
         audio_tracks: info.audio_tracks.into_iter().map(map_track).collect(),
-        subtitle_languages: info.subtitles.into_iter().map(|s| s.language).collect(),
+        subtitle_languages,
+        subtitle_tracks,
     }
 }
 
@@ -2333,13 +2378,198 @@ fn shared_extract_queue() -> &'static ExtractQueue {
 async fn wait_control_stop(cancel_rx: &mut watch::Receiver<ControlSignal>) -> ControlSignal {
     loop {
         let sig = *cancel_rx.borrow();
-        if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+        if matches!(
+            sig,
+            ControlSignal::Pause | ControlSignal::Cancel | ControlSignal::Shutdown
+        ) {
             return sig;
         }
         if cancel_rx.changed().await.is_err() {
             std::future::pending::<ControlSignal>().await;
         }
     }
+}
+
+async fn save_adaptive_resume_blob(
+    engine: &DownloadEngine,
+    dl_id: u64,
+    req: &AdaptiveDownloadRequest,
+) -> Result<(), CoreError> {
+    let blob = AuthBlob {
+        url: req.source_url.clone(),
+        headers: req.headers.clone(),
+        cookies: req.cookies.clone(),
+        referer: req.referer.clone(),
+        user_agent: req.user_agent.clone(),
+        adaptive: Some(AdaptiveAuthState {
+            source_url: req.source_url.clone(),
+            video_url: req.video_url.clone(),
+            audio_url: req.audio_url.clone(),
+            filename: req.filename.clone(),
+            audio_only: req.audio_only,
+            save_as_mkv: req.save_as_mkv,
+            audio_headers: req.audio_headers.clone(),
+            subtitles: req.subtitles.clone(),
+            thumbnail_url: req.thumbnail_url.clone(),
+        }),
+    };
+    engine.save_adaptive_auth(dl_id, blob).await
+}
+
+async fn resume_adaptive_download(
+    dl_id: u64,
+    engine: &DownloadEngine,
+    settings: &SettingsState,
+    sidecar_dir: &Path,
+    scheduler: &SlotScheduler,
+) -> Result<bool, CoreError> {
+    let mgr = open_local_sidecar_manager(sidecar_dir)?;
+    let _ = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
+    let Some(blob) = engine.load_adaptive_auth(dl_id).await? else {
+        engine
+            .finish_adaptive_job(
+                dl_id,
+                Err(CoreError::ExpiredLink {
+                    status: 401,
+                    message: "adaptive credentials unavailable after restart; re-add the stream"
+                        .into(),
+                }),
+                false,
+            )
+            .await;
+        return Err(CoreError::ExpiredLink {
+            status: 401,
+            message: "adaptive credentials unavailable after restart; re-add the stream".into(),
+        });
+    };
+    let Some(adapt) = blob.adaptive else {
+        return Err(CoreError::InvalidRequest(
+            "download has no adaptive resume state".into(),
+        ));
+    };
+    let Some((rec, cancel_rx)) = engine.begin_adaptive_resume(dl_id).await? else {
+        return Ok(false);
+    };
+    let out_dir = PathBuf::from(&rec.output_dir);
+    let adaptive_req = AdaptiveDownloadRequest {
+        source_url: adapt.source_url,
+        video_url: adapt.video_url,
+        audio_url: adapt.audio_url,
+        output_dir: out_dir.clone(),
+        filename: adapt.filename,
+        audio_only: adapt.audio_only,
+        headers: blob.headers,
+        audio_headers: adapt.audio_headers,
+        cookies: blob.cookies,
+        referer: blob.referer,
+        user_agent: blob.user_agent,
+        proxy_url: settings.effective_proxy(),
+        stage_dir: Some(adaptive_staging_dir(&out_dir, dl_id)),
+        save_as_mkv: adapt.save_as_mkv,
+        subtitles: adapt.subtitles,
+        thumbnail_url: adapt.thumbnail_url,
+    };
+    let eng = engine.clone();
+    let sched = scheduler.clone();
+    tokio::spawn(async move {
+        spawn_adaptive_worker(dl_id, eng, mgr, sched, adaptive_req, cancel_rx).await;
+    });
+    Ok(true)
+}
+
+async fn spawn_adaptive_worker(
+    dl_id: u64,
+    eng: DownloadEngine,
+    mgr: afflux_core::media::extractor::SidecarManager,
+    scheduler: SlotScheduler,
+    adaptive_req: AdaptiveDownloadRequest,
+    mut cancel_rx: watch::Receiver<ControlSignal>,
+) {
+    let host_for_slot = url::Url::parse(&adaptive_req.video_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "adaptive".into());
+    let _permit = tokio::select! {
+        p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
+        sig = wait_control_stop(&mut cancel_rx) => {
+            if sig == ControlSignal::Pause {
+                eng.pause_adaptive_finished(dl_id).await;
+            } else {
+                eng.finish_adaptive_job(
+                    dl_id,
+                    Err(CoreError::Internal(if sig == ControlSignal::Cancel {
+                        "canceled".into()
+                    } else {
+                        "daemon stopped before mux completed".into()
+                    })),
+                    sig == ControlSignal::Cancel,
+                )
+                .await;
+            }
+            return;
+        }
+    };
+
+    let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+    let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
+        Arc::new(move |done, total| {
+            let _ = prog_tx.send((done, total));
+        });
+    let eng_prog = eng.clone();
+    let prog_task = tokio::spawn(async move {
+        let mut last_bytes = 0u64;
+        let mut last_at = std::time::Instant::now();
+        while prog_rx.changed().await.is_ok() {
+            let (done, total) = *prog_rx.borrow_and_update();
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(last_at).as_secs_f64();
+            if dt < 0.25 && done > last_bytes {
+                continue;
+            }
+            let speed = if dt > 0.0 && done >= last_bytes {
+                ((done - last_bytes) as f64 / dt) as u64
+            } else {
+                0
+            };
+            last_bytes = done;
+            last_at = now;
+            eng_prog
+                .report_adaptive_progress(dl_id, done, total, speed)
+                .await;
+        }
+    });
+
+    let limiter = Some(eng.global_limiter());
+    let result = download_and_mux_adaptive_cancellable(
+        &mgr,
+        &adaptive_req,
+        Some(cb),
+        limiter,
+        Some(cancel_rx.clone()),
+    )
+    .await;
+    let sig = *cancel_rx.borrow();
+    prog_task.abort();
+
+    if result.is_err() && sig == ControlSignal::Pause {
+        tracing::info!(
+            id = dl_id,
+            "adaptive media download paused (staging preserved)"
+        );
+        eng.pause_adaptive_finished(dl_id).await;
+        return;
+    }
+    let canceled = result.is_err() && sig == ControlSignal::Cancel;
+    match &result {
+        Ok(out) => tracing::info!(id = dl_id, path = %out.display(), "adaptive media muxed"),
+        Err(_) if canceled => tracing::info!(id = dl_id, "adaptive media download canceled"),
+        Err(err) => tracing::warn!(
+            id = dl_id,
+            error = %redact_urls_in_text(&err.to_string()),
+            "adaptive media download failed"
+        ),
+    }
+    eng.finish_adaptive_job(dl_id, result, canceled).await;
 }
 
 fn shutdown_to_control(mut shut_rx: watch::Receiver<bool>) -> watch::Receiver<ControlSignal> {
@@ -2422,15 +2652,11 @@ async fn spawn_tracked_adaptive(
     engine: &DownloadEngine,
     mgr: afflux_core::media::extractor::SidecarManager,
     scheduler: SlotScheduler,
-    adaptive_req: AdaptiveDownloadRequest,
+    mut adaptive_req: AdaptiveDownloadRequest,
 ) -> Option<Envelope> {
     let display_name = adaptive_output_filename(&adaptive_req);
     let audio_only = adaptive_req.audio_only && adaptive_req.audio_url.is_none();
-    let host_for_slot = url::Url::parse(&adaptive_req.video_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "adaptive".into());
-    let (dl_id, mut cancel_rx) = match engine
+    let (dl_id, cancel_rx) = match engine
         .register_adaptive_job(
             &adaptive_req.source_url,
             &display_name,
@@ -2442,6 +2668,10 @@ async fn spawn_tracked_adaptive(
         Ok(pair) => pair,
         Err(err) => return Some(map_core_err(id, err)),
     };
+    adaptive_req.stage_dir = Some(adaptive_staging_dir(&adaptive_req.output_dir, dl_id));
+    if let Err(err) = save_adaptive_resume_blob(engine, dl_id, &adaptive_req).await {
+        tracing::warn!(id = dl_id, error = %err, "failed to persist adaptive resume blob");
+    }
 
     let rec_envelope = match engine.get(dl_id).await {
         Ok(Some(rec)) => Some(Envelope::response_ok(
@@ -2457,93 +2687,7 @@ async fn spawn_tracked_adaptive(
 
     let eng = engine.clone();
     tokio::spawn(async move {
-        let wait_stop_queued = async {
-            loop {
-                let sig = *cancel_rx.borrow();
-                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
-                    return sig;
-                }
-                if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<ControlSignal>().await;
-                }
-            }
-        };
-
-        let permit = tokio::select! {
-            p = scheduler.acquire(&host_for_slot, 1, 0) => p,
-            sig = wait_stop_queued => {
-                if sig == ControlSignal::Cancel {
-                    eng.finish_adaptive_job(
-                        dl_id,
-                        Err(CoreError::Internal("canceled".into())),
-                        true,
-                    )
-                    .await;
-                } else {
-                    eng.finish_adaptive_job(
-                        dl_id,
-                        Err(CoreError::Internal("daemon stopped before mux completed".into())),
-                        false,
-                    )
-                    .await;
-                }
-                return;
-            }
-        };
-        let _permit = permit;
-
-        let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-        let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
-            Arc::new(move |done, total| {
-                let _ = prog_tx.send((done, total));
-            });
-
-        let eng_prog = eng.clone();
-        let prog_task = tokio::spawn(async move {
-            let mut last_bytes = 0u64;
-            let mut last_at = std::time::Instant::now();
-            while prog_rx.changed().await.is_ok() {
-                let (done, total) = *prog_rx.borrow_and_update();
-                let now = std::time::Instant::now();
-                let dt = now.duration_since(last_at).as_secs_f64();
-                if dt < 0.25 && done > last_bytes {
-                    continue;
-                }
-                let speed = if dt > 0.0 && done >= last_bytes {
-                    ((done - last_bytes) as f64 / dt) as u64
-                } else {
-                    0
-                };
-                last_bytes = done;
-                last_at = now;
-                eng_prog
-                    .report_adaptive_progress(dl_id, done, total, speed)
-                    .await;
-            }
-        });
-
-        let limiter = Some(eng.global_limiter());
-        let result = download_and_mux_adaptive_cancellable(
-            &mgr,
-            &adaptive_req,
-            Some(cb),
-            limiter,
-            Some(cancel_rx.clone()),
-        )
-        .await;
-        let canceled = result.is_err() && *cancel_rx.borrow() == ControlSignal::Cancel;
-        prog_task.abort();
-
-        match &result {
-            Ok(out) => tracing::info!(id = dl_id, path = %out.display(), "adaptive media muxed"),
-            Err(_) if canceled => tracing::info!(id = dl_id, "adaptive media download canceled"),
-            Err(err) => tracing::warn!(
-                id = dl_id,
-                error = %redact_urls_in_text(&err.to_string()),
-                "adaptive media download failed"
-            ),
-        }
-        eng.finish_adaptive_job(dl_id, result, canceled).await;
+        spawn_adaptive_worker(dl_id, eng, mgr, scheduler, adaptive_req, cancel_rx).await;
     });
 
     rec_envelope
