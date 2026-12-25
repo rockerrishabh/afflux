@@ -219,6 +219,7 @@ fn main() {
         let src = source_dir.clone();
         window.on_install_clicked(move || {
             let Some(win) = w.upgrade() else { return };
+            win.set_uninstalling(false);
             win.set_busy(true);
             win.set_progress(0.25);
             win.set_is_error(false);
@@ -259,7 +260,9 @@ fn main() {
         let p = paths.clone();
         window.on_uninstall_clicked(move || {
             let Some(win) = w.upgrade() else { return };
+            win.set_uninstalling(true);
             win.set_busy(true);
+            win.set_progress(0.35);
             win.set_is_error(false);
             win.set_status_text("Removing Afflux binaries and integrations…".into());
             let p_bg = p.clone();

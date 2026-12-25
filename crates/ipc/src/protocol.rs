@@ -131,6 +131,8 @@ pub struct AddMediaDownloadRequest {
     #[serde(default)]
     pub filename: Option<String>,
     #[serde(default)]
+    pub audio_only: bool,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub audio_headers: BTreeMap<String, String>,
@@ -518,6 +520,10 @@ pub enum DownloadEvent {
         id: u64,
         total_bytes: u64,
     },
+    Warning {
+        id: u64,
+        message: String,
+    },
     /// Emitted when a subscriber's bounded broadcast queue lags and drops events;
     /// clients should refresh their view via paginated `ListDownloads`.
     ResyncRequired {
@@ -547,6 +553,10 @@ pub enum BrowserEvent {
     Completed {
         id: u64,
         total_bytes: u64,
+    },
+    /// Safe browser projection of a warning: never exposes daemon message text.
+    Warning {
+        id: u64,
     },
     ResyncRequired {
         skipped: u64,
@@ -586,6 +596,7 @@ impl From<&DownloadEvent> for BrowserEvent {
                 id: *id,
                 total_bytes: *total_bytes,
             },
+            DownloadEvent::Warning { id, .. } => Self::Warning { id: *id },
             DownloadEvent::ResyncRequired { skipped } => Self::ResyncRequired { skipped: *skipped },
         }
     }
@@ -783,6 +794,7 @@ mod tests {
                 video_url: "https://cdn.example.com/v.m3u8".into(),
                 audio_url: None,
                 filename: Some("video.mp4".into()),
+                audio_only: false,
                 headers: BTreeMap::new(),
                 audio_headers: BTreeMap::new(),
                 cookies: None,

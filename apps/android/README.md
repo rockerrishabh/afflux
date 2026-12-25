@@ -55,10 +55,8 @@ Not in this spike: the `yt-dlp`/`yt-dlp-ejs`/QuickJS on-device call from the
 Chapter 6 roadmap bullet — the Rust `media` engine (HLS/DASH + paired
 `yt-dlp`/`yt-dlp-ejs`/QuickJS/`ffmpeg` `SidecarManifest`) landed in Chapter 7,
 while Android `full` flavor Python packaging and on-device extraction land in
-Chapter 8. Also note `afflux-core`'s HTTP client currently
-uses reqwest's bundled WebPKI roots; `AffluxTls.initNative` registers the
-platform verifier as required by the roadmap, and switching the client to
-native roots is a future core change (core must stay Android-free).
+`v0.7+` (after Desktop `v0.3`–`v0.6` exit). Note `AffluxTls.initNative`
+registers `rustls-platform-verifier` for native Android certificate validation.
 
 ## Key Architecture Decisions
 

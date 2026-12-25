@@ -88,6 +88,7 @@ enum UiCmd {
         video_url: String,
         audio_url: Option<String>,
         filename: Option<String>,
+        audio_only: bool,
         headers: BTreeMap<String, String>,
         audio_headers: BTreeMap<String, String>,
     },
@@ -479,13 +480,17 @@ fn main() {
         });
     }
 
-    // Refresh Expired Link modal
+    // Refresh Expired Link modal (pin target ID when opened so row switches can't retarget it)
+    let refresh_target_id: Rc<std::cell::Cell<Option<u64>>> = Rc::new(std::cell::Cell::new(None));
     {
         let w = window.as_weak();
+        let target = refresh_target_id.clone();
         window.on_open_refresh_dialog(move || {
             if let Some(win) = w.upgrade()
-                && parse_selected_id(&win).is_some()
+                && let Some(id) = parse_selected_id(&win)
             {
+                target.set(Some(id));
+                win.set_refresh_target_id(id.to_string().into());
                 win.set_refresh_url(SharedString::default());
                 win.set_refresh_cookie(SharedString::default());
                 win.set_refresh_referer(SharedString::default());
@@ -498,9 +503,10 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let target = refresh_target_id.clone();
         window.on_submit_refresh(move |url, cookie, referer, ua| {
             if let Some(win) = w.upgrade()
-                && let Some(id) = parse_selected_id(&win)
+                && let Some(id) = target.get()
             {
                 enqueue(
                     &tx,
@@ -573,6 +579,7 @@ fn main() {
                 win.set_media_loading(true);
                 if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                     win.set_media_loading(false);
+                    win.set_media_error("Command queue full — please retry.".into());
                 }
             }
         });
@@ -613,7 +620,7 @@ fn main() {
                 let needs_mux = meta_opt
                     .as_ref()
                     .is_some_and(|m| m.is_manifest || m.kind == "video");
-                let mut headers = meta_opt
+                let headers = meta_opt
                     .as_ref()
                     .map(|m| m.headers.clone())
                     .unwrap_or_default();
@@ -622,9 +629,6 @@ fn main() {
                     let is_audio_manifest = meta_opt
                         .as_ref()
                         .is_some_and(|m| m.is_manifest && m.kind == "audio");
-                    if is_audio_manifest {
-                        headers.insert("x-afflux-audio-only".into(), "1".into());
-                    }
                     UiCmd::AddMediaDownload {
                         source_url: if source_url.is_empty() {
                             u.clone()
@@ -634,6 +638,7 @@ fn main() {
                         video_url: u,
                         audio_url: is_video_only.then_some(best_audio).flatten(),
                         filename: title,
+                        audio_only: is_audio_manifest,
                         headers,
                         audio_headers: if is_video_only {
                             best_audio_headers
@@ -721,8 +726,36 @@ fn main() {
                     return;
                 }
             };
-            let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).max(1);
-            let default_connections = conns.trim().parse::<u8>().unwrap_or(4).clamp(1, 16);
+            let max_concurrent = match max_conc.trim().parse::<u32>() {
+                Ok(v) if v >= 1 => v,
+                _ => {
+                    if let Some(win) = w.upgrade() {
+                        win.set_settings_note(
+                            format!(
+                                "Invalid max concurrent \"{}\": enter a whole number >= 1.",
+                                max_conc.trim()
+                            )
+                            .into(),
+                        );
+                    }
+                    return;
+                }
+            };
+            let default_connections = match conns.trim().parse::<u8>() {
+                Ok(v) if (1..=16).contains(&v) => v,
+                _ => {
+                    if let Some(win) = w.upgrade() {
+                        win.set_settings_note(
+                            format!(
+                                "Invalid connections \"{}\": enter a whole number from 1 to 16.",
+                                conns.trim()
+                            )
+                            .into(),
+                        );
+                    }
+                    return;
+                }
+            };
             if let Some(win) = w.upgrade() {
                 if !win.get_settings_loaded() {
                     win.set_settings_note("Waiting for current settings to load...".into());
@@ -868,10 +901,14 @@ async fn ipc_worker(
                     win.set_status_banner(err.into());
                 });
                 // Wait for explicit Retry button click or exit.
-                while let Some(cmd) = cmd_rx.recv().await {
-                    if matches!(cmd, UiCmd::Reconnect) {
-                        autostart_allowed = true;
-                        break;
+                loop {
+                    match cmd_rx.recv().await {
+                        Some(UiCmd::Reconnect) => {
+                            autostart_allowed = true;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return,
                     }
                 }
                 continue;
@@ -964,6 +1001,8 @@ async fn ipc_worker(
         // 3. Initial paginated ListDownloads + status + settings. Any failed
         // initial send means this connection is unusable: do not report
         // "Connected" for a half-initialized session.
+        // Keep single latest-only slots for UI-state-owning requests so older replies
+        // cannot overwrite newer modal state; keep HashSet only for additive media adds.
         let mut refresh_req_id: Option<u64> = None;
         let mut extract_req_id: Option<u64> = None;
         let mut media_add_req_ids = std::collections::HashSet::<u64>::new();
@@ -1026,7 +1065,7 @@ async fn ipc_worker(
                     } else {
                         0
                     };
-                    if dirty || agg_speed != last_speed_sample {
+                    if dirty || agg_speed != last_speed_sample || agg_speed > 0 {
                         last_speed_sample = agg_speed;
                         dirty = false;
                         let st = state.clone();
@@ -1436,6 +1475,12 @@ async fn ipc_worker(
                                     }
                                 }
                             }
+                            DownloadEvent::Warning { id, message } => {
+                                banner_deadline = Some(Instant::now() + Duration::from_secs(7));
+                                update_ui(&weak, move |win| {
+                                    win.set_status_banner(format!("#{id}: {message}").into());
+                                });
+                            }
                             DownloadEvent::ResyncRequired { .. } => {
                                 staging_list.clear();
                                 list_req_id = send_req(
@@ -1485,6 +1530,7 @@ async fn ipc_worker(
                             video_url,
                             audio_url,
                             filename,
+                            audio_only,
                             headers,
                             audio_headers,
                         } => {
@@ -1496,6 +1542,7 @@ async fn ipc_worker(
                                     video_url,
                                     audio_url,
                                     filename,
+                                    audio_only,
                                     headers,
                                     audio_headers,
                                     cookies: None,

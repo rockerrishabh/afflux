@@ -238,6 +238,12 @@ impl DownloadEngine {
         &self.inner.db
     }
 
+    /// Returns the shared concurrency semaphore so HTTP and adaptive jobs honor a single
+    /// `max_concurrent` budget rather than doubling up independently.
+    pub fn concurrency_semaphore(&self) -> Arc<Semaphore> {
+        self.inner.concurrency.clone()
+    }
+
     pub async fn get(&self, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
         self.inner.db.get_download(id).await
     }
@@ -646,11 +652,14 @@ impl DownloadEngine {
         };
 
         let probe = self.probe_url(&new_blob).await?;
-        if let (Some(old_total), Some(new_total)) = (rec.total_bytes, probe.total_bytes)
-            && old_total != new_total
+        if let Some(old_total) = rec.total_bytes
+            && probe.total_bytes != Some(old_total)
         {
+            let got = probe
+                .total_bytes
+                .map_or_else(|| "unknown".into(), |n| format!("{n} bytes"));
             return Err(CoreError::RemoteChanged(format!(
-                "refreshed link size mismatch (expected {old_total} bytes, got {new_total})"
+                "refreshed link size mismatch (expected {old_total} bytes, got {got})"
             )));
         }
 
@@ -1169,7 +1178,7 @@ impl DownloadEngine {
         let progress_bytes = Arc::new(AtomicU64::new(0));
         let progress_clock = Arc::new(Mutex::new(Instant::now()));
 
-        let mut handles = Vec::with_capacity(worker_count);
+        let mut join_set = tokio::task::JoinSet::new();
         for _ in 0..worker_count {
             let ctx = WorkerContext {
                 engine: self.clone(),
@@ -1194,25 +1203,37 @@ impl DownloadEngine {
                 ctrl_rx: ctrl_rx.clone(),
                 min_segment_size: self.inner.config.min_segment_size,
             };
-            handles.push(tokio::spawn(run_worker(ctx)));
+            join_set.spawn(run_worker(ctx));
         }
 
-        // Wait for all workers (also monitor progress).
+        // Wait for all workers; abort siblings immediately on the first error.
         let mut first_err: Option<CoreError> = None;
-        for handle in handles {
-            match handle.await {
+        while let Some(res) = join_set.join_next().await {
+            match res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     if first_err.is_none() {
                         first_err = Some(e);
+                        join_set.abort_all();
                     }
                 }
-                Err(join_err) => {
+                Err(join_err) if !join_err.is_cancelled() => {
                     if first_err.is_none() {
                         first_err = Some(CoreError::Internal(join_err.to_string()));
+                        join_set.abort_all();
                     }
                 }
+                Err(_) => {}
             }
+        }
+
+        // Aborted sibling workers may have written bytes after their last checkpoint sync;
+        // sync the `.part` file before committing the final SQLite snapshot so crash recovery
+        // never records unsynced offsets.
+        if first_err.is_some()
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part_path)
+        {
+            f.sync_data()?;
         }
 
         // Always do a final durable checkpoint.

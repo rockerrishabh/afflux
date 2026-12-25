@@ -617,7 +617,7 @@ async fn run_yt_dlp_json(
         .ok_or_else(|| CoreError::Internal("missing yt-dlp stderr pipe".into()))?;
 
     let out_task = tokio::spawn(read_bounded(stdout, MAX_MANIFEST_BYTES));
-    let err_task = tokio::spawn(read_bounded(stderr, 64 * 1024));
+    let err_task = tokio::spawn(read_drain_bounded(stderr, 64 * 1024));
 
     let status = match tokio::time::timeout(YT_DLP_TIMEOUT, child.wait()).await {
         Ok(res) => res.map_err(|e| CoreError::Internal(format!("yt-dlp wait failed: {e}")))?,
@@ -635,18 +635,19 @@ async fn run_yt_dlp_json(
     let out_bytes = out_task
         .await
         .map_err(|_| CoreError::Internal("yt-dlp stdout reader panicked".into()))??;
-    let err_bytes = err_task
+    let (err_bytes, err_truncated) = err_task
         .await
         .map_err(|_| CoreError::Internal("yt-dlp stderr reader panicked".into()))??;
 
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&err_bytes);
         let safe_err = crate::redact::redact_urls_in_text(stderr_text.trim());
+        let suffix = if err_truncated { " ...[truncated]" } else { "" };
         if safe_err.to_ascii_lowercase().contains("drm") {
             return Err(CoreError::DrmUnsupported("stream is DRM-protected".into()));
         }
         return Err(CoreError::Internal(format!(
-            "yt-dlp exited with status {status}: {safe_err}"
+            "yt-dlp exited with status {status}: {safe_err}{suffix}"
         )));
     }
 
@@ -693,11 +694,32 @@ pub fn sweep_stale_adaptive_dirs(output_dir: &Path) -> usize {
 }
 
 /// RAII guard that removes a staging directory even if the owning task is cancelled or panics.
-struct StagingDirGuard(PathBuf);
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self(Some(dir))
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.0.as_ref() {
+            let _ = fs::remove_dir_all(dir).await;
+        }
+        // Only disarm Drop after remove_dir_all finishes so cancellation mid-await still cleans up.
+        self.0 = None;
+    }
+}
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(dir) = self.0.take() {
+            // Avoid blocking a Tokio worker thread when cancelled mid-transfer.
+            let _ = std::thread::Builder::new()
+                .name("afflux-stage-clean".into())
+                .spawn(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+        }
     }
 }
 
@@ -823,8 +845,10 @@ async fn stream_direct_track(
 
     let mut current = validate_http_url(url)?;
     let mut resp = None;
-    for _ in 0..10 {
-        let mut req = stream_client.get(current.clone());
+    for _ in 0..=10 {
+        let mut req = stream_client
+            .get(current.clone())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         let same_origin = current.scheme() == credential_origin.scheme()
             && current.host_str() == credential_origin.host_str()
             && current.port_or_known_default() == credential_origin.port_or_known_default();
@@ -832,6 +856,8 @@ async fn stream_direct_track(
             for (name, val) in headers {
                 req = req.header(name, val);
             }
+        } else if let Some(ua) = headers.get(reqwest::header::USER_AGENT) {
+            req = req.header(reqwest::header::USER_AGENT, ua);
         }
         let r = req
             .send()
@@ -1256,7 +1282,7 @@ pub async fn download_and_mux_adaptive_tracked(
         .unwrap_or(0);
     let work_dir = req.output_dir.join(format!(".afflux-media-{unique}"));
     fs::create_dir_all(&work_dir).await?;
-    let _guard = StagingDirGuard(work_dir.clone());
+    let guard = StagingDirGuard::new(work_dir.clone());
     let shared_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let (video_path, auto_audio, effective_audio_only) = download_track_source(
@@ -1335,7 +1361,9 @@ pub async fn download_and_mux_adaptive_tracked(
     )
     .await?;
 
-    publish_no_replace(&req.output_dir, &staged_out, &desired_name)
+    let published = publish_no_replace(&req.output_dir, &staged_out, &desired_name);
+    guard.cleanup().await;
+    published
 }
 
 /// Opt-outable GitHub Releases latest-version check result (no telemetry).

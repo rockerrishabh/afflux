@@ -280,7 +280,11 @@ impl SettingsState {
         let json = serde_json::to_string_pretty(&normalized)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_data()?;
+        }
         fs::rename(&tmp, &self.path)?;
         *guard = normalized.clone();
         Ok(normalized)
@@ -359,7 +363,6 @@ async fn main() {
         DbDurability::Normal
     };
     let startup_output_dir = config.default_output_dir.clone();
-    let adaptive_max = config.max_concurrent.max(1);
 
     let engine = if args.session_only_auth {
         DownloadEngine::open_with_auth(
@@ -402,7 +405,7 @@ async fn main() {
     if swept > 0 {
         tracing::info!("Swept {swept} stale adaptive media staging dir(s)");
     }
-    let adaptive_sem = Arc::new(tokio::sync::Semaphore::new(adaptive_max));
+    let adaptive_sem = engine.concurrency_semaphore();
 
     tracing::info!(
         "affluxd listening on {endpoint} (engine={}, ipc=v{PROTOCOL_VERSION})",
@@ -738,129 +741,162 @@ async fn process_envelope(
                 return spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req)
                     .await;
             }
-            let opts = ExtractOptions {
-                referer: req.referer.clone(),
-                user_agent: req.user_agent.clone(),
-                ..ExtractOptions::default()
-            };
-            let info = match run_yt_dlp_extract(&mgr, &req.url, &opts).await {
-                Ok(i) => i,
-                Err(err) => return Some(map_core_err(id, err)),
-            };
-            // Prefer progressive muxed HTTP/HTTPS formats (handled by the main resumable engine).
-            let picked = info
-                .video_tracks
-                .iter()
-                .filter(|t| {
-                    t.kind == afflux_core::media::MediaStreamKind::Muxed
-                        && !is_adaptive_manifest_url(&t.url)
-                })
-                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
-            if let Some(track) = picked {
-                let dl_opts = AddDownloadOptions {
-                    url: track.url.clone(),
-                    output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                    // Leave filename unset so the engine derives the real extension from the probe.
-                    filename: None,
-                    connections: Some(cur_settings.default_connections),
-                    conflict_mode: afflux_core::ConflictMode::AutoRename,
-                    priority: 0,
-                    expected_checksum: None,
-                    speed_limit_bps: 0,
-                    headers: track.headers.clone(),
+            let eng = engine.clone();
+            let sem = adaptive_sem.clone();
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                // Bound concurrent yt-dlp extractions across all clients so NMH/overlay
+                // traffic cannot spawn unbounded Python subprocesses.
+                static EXTRACT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                    std::sync::OnceLock::new();
+                let extract_sem = EXTRACT_SEM
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone();
+                let Ok(_extract_permit) = extract_sem.acquire_owned().await else {
+                    return;
+                };
+                let opts = ExtractOptions {
+                    referer: req.referer.clone(),
+                    user_agent: req.user_agent.clone(),
+                    ..ExtractOptions::default()
+                };
+                let info = match run_yt_dlp_extract(&mgr, &req.url, &opts).await {
+                    Ok(i) => i,
+                    Err(err) => {
+                        let _ = tx.send(map_core_err(id, err)).await;
+                        return;
+                    }
+                };
+                // Prefer progressive muxed HTTP/HTTPS formats (handled by the main resumable engine).
+                let picked = info
+                    .video_tracks
+                    .iter()
+                    .filter(|t| {
+                        t.kind == afflux_core::media::MediaStreamKind::Muxed
+                            && !is_adaptive_manifest_url(&t.url)
+                    })
+                    .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+                if let Some(track) = picked {
+                    let dl_opts = AddDownloadOptions {
+                        url: track.url.clone(),
+                        output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
+                        // Leave filename unset so the engine derives the real extension from the probe.
+                        filename: None,
+                        connections: Some(cur_settings.default_connections),
+                        conflict_mode: afflux_core::ConflictMode::AutoRename,
+                        priority: 0,
+                        expected_checksum: None,
+                        speed_limit_bps: 0,
+                        headers: track.headers.clone(),
+                        // Never leak page cookies onto an unrelated extracted CDN track URL.
+                        cookies: None,
+                        referer: req.referer,
+                        user_agent: req.user_agent,
+                    };
+                    let resp = match eng.add_download(dl_opts).await {
+                        Ok(dl_id) => match eng.get(dl_id).await {
+                            Ok(Some(rec)) => Envelope::response_ok(
+                                id,
+                                ResponsePayload::Download(map_record(rec)),
+                            ),
+                            _ => Envelope::response_err(
+                                id,
+                                ErrorCode::Internal,
+                                "media download created but could not be loaded",
+                            ),
+                        },
+                        Err(err) => map_core_err(id, err),
+                    };
+                    let _ = tx.send(resp).await;
+                    return;
+                }
+                // Fall back to adaptive/separated tracks + ffmpeg mux when no progressive muxed track exists.
+                let best_video = info
+                    .video_tracks
+                    .iter()
+                    .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+                let best_audio = info
+                    .audio_tracks
+                    .iter()
+                    .max_by_key(|t| t.bandwidth_bps.unwrap_or(0));
+                let Some(primary) = best_video.or(best_audio) else {
+                    let _ = tx
+                        .send(Envelope::response_err(
+                            id,
+                            ErrorCode::NotFound,
+                            "no playable non-DRM format available",
+                        ))
+                        .await;
+                    return;
+                };
+                if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                    let _ = tx
+                        .send(Envelope::response_err(
+                            id,
+                            ErrorCode::ExtractorUnavailable,
+                            "ffmpeg sidecar is required for adaptive streams (Settings → Install Sidecars)",
+                        ))
+                        .await;
+                    return;
+                }
+                // Direct non-manifest audio track can use the normal resumable engine when no video exists.
+                if best_video.is_none()
+                    && let Some(audio) = best_audio
+                    && !is_adaptive_manifest_url(&audio.url)
+                {
+                    let dl_opts = AddDownloadOptions {
+                        url: audio.url.clone(),
+                        output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
+                        filename: None,
+                        connections: Some(cur_settings.default_connections),
+                        conflict_mode: afflux_core::ConflictMode::AutoRename,
+                        priority: 0,
+                        expected_checksum: None,
+                        speed_limit_bps: 0,
+                        headers: audio.headers.clone(),
+                        // Consistent with progressive muxed track: don't forward page cookies blindly.
+                        cookies: None,
+                        referer: req.referer,
+                        user_agent: req.user_agent,
+                    };
+                    let resp = match eng.add_download(dl_opts).await {
+                        Ok(dl_id) => match eng.get(dl_id).await {
+                            Ok(Some(rec)) => Envelope::response_ok(
+                                id,
+                                ResponsePayload::Download(map_record(rec)),
+                            ),
+                            _ => Envelope::response_err(
+                                id,
+                                ErrorCode::Internal,
+                                "media download created but could not be loaded",
+                            ),
+                        },
+                        Err(err) => map_core_err(id, err),
+                    };
+                    let _ = tx.send(resp).await;
+                    return;
+                }
+                let audio_only = best_video.is_none();
+                let audio_pair = best_video.is_some().then_some(best_audio).flatten();
+                let adaptive_req = AdaptiveDownloadRequest {
+                    source_url: req.url,
+                    video_url: primary.url.clone(),
+                    audio_url: audio_pair.map(|a| a.url.clone()),
+                    output_dir: PathBuf::from(cur_settings.default_download_dir),
+                    filename: info.title.clone(),
+                    audio_only,
+                    headers: primary.headers.clone(),
+                    audio_headers: audio_pair.map(|a| a.headers.clone()).unwrap_or_default(),
                     cookies: None,
                     referer: req.referer,
                     user_agent: req.user_agent,
+                    proxy_url: cur_settings.proxy_url,
                 };
-                return match engine.add_download(dl_opts).await {
-                    Ok(dl_id) => match engine.get(dl_id).await {
-                        Ok(Some(rec)) => Some(Envelope::response_ok(
-                            id,
-                            ResponsePayload::Download(map_record(rec)),
-                        )),
-                        _ => Some(Envelope::response_err(
-                            id,
-                            ErrorCode::Internal,
-                            "media download created but could not be loaded",
-                        )),
-                    },
-                    Err(err) => Some(map_core_err(id, err)),
-                };
-            }
-            // Fall back to adaptive/separated tracks + ffmpeg mux when no progressive muxed track exists.
-            let best_video = info
-                .video_tracks
-                .iter()
-                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
-            let best_audio = info
-                .audio_tracks
-                .iter()
-                .max_by_key(|t| t.bandwidth_bps.unwrap_or(0));
-            let Some(primary) = best_video.or(best_audio) else {
-                return Some(Envelope::response_err(
-                    id,
-                    ErrorCode::NotFound,
-                    "no playable non-DRM format available",
-                ));
-            };
-            if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
-                return Some(Envelope::response_err(
-                    id,
-                    ErrorCode::ExtractorUnavailable,
-                    "ffmpeg sidecar is required for adaptive streams (Settings → Install Sidecars)",
-                ));
-            }
-            // Direct non-manifest audio track can use the normal resumable engine when no video exists.
-            if best_video.is_none()
-                && let Some(audio) = best_audio
-                && !is_adaptive_manifest_url(&audio.url)
-            {
-                let dl_opts = AddDownloadOptions {
-                    url: audio.url.clone(),
-                    output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                    filename: None,
-                    connections: Some(cur_settings.default_connections),
-                    conflict_mode: afflux_core::ConflictMode::AutoRename,
-                    priority: 0,
-                    expected_checksum: None,
-                    speed_limit_bps: 0,
-                    headers: audio.headers.clone(),
-                    cookies: req.cookies,
-                    referer: req.referer,
-                    user_agent: req.user_agent,
-                };
-                return match engine.add_download(dl_opts).await {
-                    Ok(dl_id) => match engine.get(dl_id).await {
-                        Ok(Some(rec)) => Some(Envelope::response_ok(
-                            id,
-                            ResponsePayload::Download(map_record(rec)),
-                        )),
-                        _ => Some(Envelope::response_err(
-                            id,
-                            ErrorCode::Internal,
-                            "media download created but could not be loaded",
-                        )),
-                    },
-                    Err(err) => Some(map_core_err(id, err)),
-                };
-            }
-            let audio_only = best_video.is_none();
-            let audio_pair = best_video.is_some().then_some(best_audio).flatten();
-            let adaptive_req = AdaptiveDownloadRequest {
-                source_url: req.url,
-                video_url: primary.url.clone(),
-                audio_url: audio_pair.map(|a| a.url.clone()),
-                output_dir: PathBuf::from(cur_settings.default_download_dir),
-                filename: info.title.clone(),
-                audio_only,
-                headers: primary.headers.clone(),
-                audio_headers: audio_pair.map(|a| a.headers.clone()).unwrap_or_default(),
-                cookies: req.cookies,
-                referer: req.referer,
-                user_agent: req.user_agent,
-                proxy_url: cur_settings.proxy_url,
-            };
-            spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req).await
+                if let Some(resp) = spawn_tracked_adaptive(id, &eng, mgr, sem, adaptive_req).await {
+                    let _ = tx.send(resp).await;
+                }
+            });
+            None
         }
         Command::AddMediaDownload(req) => {
             if let Err(err) = afflux_core::media::validate_http_url(&req.source_url) {
@@ -891,12 +927,20 @@ async fn process_envelope(
                     "ffmpeg sidecar is required for adaptive HLS/DASH muxing (Settings → Install Sidecars)",
                 ));
             }
+            if req.audio_only && req.audio_url.is_some() {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "audio_only cannot be combined with audio_url",
+                ));
+            }
             let cur_settings = settings.snapshot();
-            let audio_only = req.audio_url.is_none()
-                && req
-                    .headers
-                    .get("x-afflux-audio-only")
-                    .is_some_and(|v| v == "1");
+            let audio_only = req.audio_only
+                || (req.audio_url.is_none()
+                    && req
+                        .headers
+                        .get("x-afflux-audio-only")
+                        .is_some_and(|v| v == "1"));
             let mut clean_headers = req.headers;
             clean_headers.remove("x-afflux-audio-only");
             let adaptive_req = AdaptiveDownloadRequest {
@@ -1471,7 +1515,10 @@ async fn map_event(ev: &EngineEvent, engine: &DownloadEngine) -> Option<Download
             error_code: error_code.map(map_err_code),
             error: error.clone(),
         }),
-        EngineEvent::Warning { .. } => None,
+        EngineEvent::Warning { id, message } => Some(DownloadEvent::Warning {
+            id: *id,
+            message: message.clone(),
+        }),
         EngineEvent::Completed {
             id, total_bytes, ..
         } => Some(DownloadEvent::Completed {
