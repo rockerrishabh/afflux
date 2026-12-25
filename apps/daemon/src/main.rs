@@ -1563,5 +1563,6 @@ async fn map_event(ev: &EngineEvent, engine: &DownloadEngine) -> Option<Download
             id: *id,
             total_bytes: *total_bytes,
         }),
+        EngineEvent::Removed { id } => Some(DownloadEvent::Removed { id: *id }),
     }
 }

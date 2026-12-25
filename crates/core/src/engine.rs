@@ -146,6 +146,9 @@ pub enum EngineEvent {
         total_bytes: u64,
         final_path: String,
     },
+    Removed {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -277,7 +280,10 @@ impl DownloadEngine {
     /// Removes a non-active download record from SQLite. When `delete_file` is true,
     /// deletes the downloaded file only if it is a regular non-symlink strictly inside `output_dir`.
     pub async fn remove_download(&self, id: u64, delete_file: bool) -> Result<(), CoreError> {
-        if self.inner.active.lock().await.contains_key(&id) {
+        // Hold `active` across lookup, state check, file deletion, and DB delete so a
+        // concurrent `resume` cannot start working on a record being removed.
+        let active = self.inner.active.lock().await;
+        if active.contains_key(&id) {
             return Err(CoreError::InvalidRequest(
                 "cannot remove an active download; pause or cancel it first".into(),
             ));
@@ -301,22 +307,12 @@ impl DownloadEngine {
             let _ = std::fs::remove_file(part);
         }
         if delete_file && let Some(ref final_p) = rec.final_path {
-            let target = Path::new(final_p);
-            let out_dir = Path::new(&rec.output_dir);
-            if let (Ok(canon_dir), Ok(meta)) = (
-                std::fs::canonicalize(out_dir),
-                std::fs::symlink_metadata(target),
-            ) && meta.file_type().is_file()
-                && !meta.file_type().is_symlink()
-                && let Ok(canon_target) = std::fs::canonicalize(target)
-                && canon_target.starts_with(&canon_dir)
-                && canon_target != canon_dir
-            {
-                std::fs::remove_file(&canon_target)?;
-            }
+            safe_unlink_in_dir(Path::new(&rec.output_dir), Path::new(final_p))?;
         }
         self.inner.auth.evict(id);
         let _ = self.inner.db.delete_download(id).await?;
+        drop(active);
+        let _ = self.inner.events.send(EngineEvent::Removed { id });
         Ok(())
     }
 
@@ -1006,6 +1002,10 @@ impl DownloadEngine {
                 .is_some_and(|p| Path::new(p).exists());
 
         let overlap_verified = rec.overlap_verified;
+        if overlap_verified {
+            // Consume on resume so future pauses/crashes re-engage the no-validator guard.
+            let _ = self.inner.db.set_overlap_verified(id, false).await;
+        }
 
         if !had_progress || rec.segments.is_empty() {
             // Fresh probe.
@@ -1026,14 +1026,11 @@ impl DownloadEngine {
                     .unwrap_or_else(|| "download".into())
             };
             let out_dir = PathBuf::from(&rec.output_dir);
-            if let Some(total) = probe.total_bytes {
-                crate::disk::ensure_disk_space(&out_dir, total)?;
-            }
             let final_path = match resolve_safe_output_path(&out_dir, &filename, rec.conflict_mode)?
             {
                 Some(p) => p,
                 None => {
-                    // ConflictMode::Skip and file already exists.
+                    // ConflictMode::Skip and file already exists — succeed without checking disk space.
                     self.inner
                         .db
                         .set_state(
@@ -1047,6 +1044,9 @@ impl DownloadEngine {
                     return Ok(());
                 }
             };
+            if let Some(total) = probe.total_bytes {
+                crate::disk::ensure_disk_space(&out_dir, total)?;
+            }
 
             // Zero-byte file fast path (no-follow / exclusive create).
             if probe.total_bytes == Some(0) {
@@ -1059,7 +1059,11 @@ impl DownloadEngine {
                 f.sync_data()?;
                 sync_parent_dir(&final_path)?;
                 let final_s = final_path.to_string_lossy().into_owned();
-                let category = category_for_filename(&filename).into();
+                let category = if rec.category != category_for_filename(&rec.filename) {
+                    rec.category.clone()
+                } else {
+                    category_for_filename(&filename).to_string()
+                };
                 let segs = plan_initial_segments(0, 1, self.inner.config.min_segment_size);
                 self.inner
                     .db
@@ -1139,7 +1143,11 @@ impl DownloadEngine {
                 }]
             };
 
-            let category = category_for_filename(&filename).to_string();
+            let category = if rec.category != category_for_filename(&rec.filename) {
+                rec.category.clone()
+            } else {
+                category_for_filename(&filename).to_string()
+            };
             let final_s = final_path.to_string_lossy().into_owned();
             let part_s = part_path.to_string_lossy().into_owned();
 
@@ -2260,6 +2268,72 @@ fn sync_parent_dir(path: &Path) -> Result<(), CoreError> {
 
 #[cfg(not(unix))]
 fn sync_parent_dir(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+/// Safely unlinks a direct regular non-symlink child file inside `out_dir`.
+/// On Unix uses `open(O_DIRECTORY | O_NOFOLLOW)` + `unlinkat` to prevent ancestor symlink swaps.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn safe_unlink_in_dir(out_dir: &Path, target: &Path) -> Result<(), CoreError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if target.parent() != Some(out_dir) {
+        return Ok(());
+    }
+    let Some(name) = target.file_name() else {
+        return Ok(());
+    };
+    let dir_c = CString::new(out_dir.as_os_str().as_bytes())
+        .map_err(|_| CoreError::InvalidRequest("invalid output directory path".into()))?;
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| CoreError::InvalidRequest("invalid filename".into()))?;
+    // SAFETY: `dir_c` is NUL-terminated; O_DIRECTORY|O_NOFOLLOW|O_RDONLY opens only a real directory.
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(CoreError::from_io(err))
+        };
+    }
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `name_c` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(dir_fd, name_c.as_ptr(), 0) };
+    let err = if rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `dir_fd` is owned solely by this function and closed once.
+    unsafe {
+        libc::close(dir_fd);
+    }
+    if let Some(e) = err
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(CoreError::from_io(e));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn safe_unlink_in_dir(out_dir: &Path, target: &Path) -> Result<(), CoreError> {
+    if let (Ok(canon_dir), Ok(meta)) = (
+        std::fs::canonicalize(out_dir),
+        std::fs::symlink_metadata(target),
+    ) && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && let Ok(canon_target) = std::fs::canonicalize(target)
+        && canon_target.parent() == Some(canon_dir.as_path())
+    {
+        std::fs::remove_file(&canon_target)?;
+    }
     Ok(())
 }
 

@@ -571,6 +571,9 @@ pub enum DownloadEvent {
         id: u64,
         message: String,
     },
+    Removed {
+        id: u64,
+    },
     /// Emitted when a subscriber's bounded broadcast queue lags and drops events;
     /// clients should refresh their view via paginated `ListDownloads`.
     ResyncRequired {
@@ -603,6 +606,9 @@ pub enum BrowserEvent {
     },
     /// Safe browser projection of a warning: never exposes daemon message text.
     Warning {
+        id: u64,
+    },
+    Removed {
         id: u64,
     },
     ResyncRequired {
@@ -644,6 +650,7 @@ impl From<&DownloadEvent> for BrowserEvent {
                 total_bytes: *total_bytes,
             },
             DownloadEvent::Warning { id, .. } => Self::Warning { id: *id },
+            DownloadEvent::Removed { id } => Self::Removed { id: *id },
             DownloadEvent::ResyncRequired { skipped } => Self::ResyncRequired { skipped: *skipped },
         }
     }

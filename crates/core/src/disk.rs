@@ -43,18 +43,22 @@ fn available_disk_bytes_os(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `libc::statvfs` is a plain C struct where zero-initialization is valid.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a writable stack struct.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if rc != 0 {
         return None;
     }
-    let avail = u64::from(stat.f_bavail);
-    let frsize = u64::from(stat.f_frsize);
-    let bsize = if frsize > 0 {
+    #[allow(clippy::useless_conversion)]
+    let avail: u64 = stat.f_bavail.into();
+    #[allow(clippy::useless_conversion)]
+    let frsize: u64 = stat.f_frsize.into();
+    #[allow(clippy::useless_conversion)]
+    let bsize: u64 = if frsize > 0 {
         frsize
     } else {
-        u64::from(stat.f_bsize)
+        stat.f_bsize.into()
     };
     Some(avail.saturating_mul(bsize))
 }

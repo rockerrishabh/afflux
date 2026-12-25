@@ -1486,6 +1486,13 @@ async fn ipc_worker(
                                     win.set_status_banner(format!("#{id}: {message}").into());
                                 });
                             }
+                            DownloadEvent::Removed { id } => {
+                                if let Ok(mut g) = state.lock() {
+                                    g.downloads.remove(&id);
+                                }
+                                staging_list.remove(&id);
+                                dirty = true;
+                            }
                             DownloadEvent::ResyncRequired { .. } => {
                                 staging_list.clear();
                                 list_req_id = send_req(
