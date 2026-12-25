@@ -1295,13 +1295,14 @@ async fn spawn_tracked_adaptive(
 
     let eng = engine.clone();
     tokio::spawn(async move {
-        let wait_cancel_queued = async {
+        let wait_stop_queued = async {
             loop {
-                if *cancel_rx.borrow() == ControlSignal::Cancel {
-                    break;
+                let sig = *cancel_rx.borrow();
+                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+                    return sig;
                 }
                 if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
+                    std::future::pending::<ControlSignal>().await;
                 }
             }
         };
@@ -1319,13 +1320,22 @@ async fn spawn_tracked_adaptive(
                     return;
                 }
             },
-            _ = wait_cancel_queued => {
-                eng.finish_adaptive_job(
-                    dl_id,
-                    Err(CoreError::Internal("canceled".into())),
-                    true,
-                )
-                .await;
+            sig = wait_stop_queued => {
+                if sig == ControlSignal::Cancel {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal("canceled".into())),
+                        true,
+                    )
+                    .await;
+                } else {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal("daemon stopped before mux completed".into())),
+                        false,
+                    )
+                    .await;
+                }
                 return;
             }
         };
@@ -1361,20 +1371,27 @@ async fn spawn_tracked_adaptive(
             }
         });
 
-        let wait_cancel = async {
+        let wait_stop = async {
             loop {
-                if *cancel_rx.borrow() == ControlSignal::Cancel {
-                    break;
+                let sig = *cancel_rx.borrow();
+                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+                    return sig;
                 }
                 if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
+                    std::future::pending::<ControlSignal>().await;
                 }
             }
         };
 
         let (result, canceled) = tokio::select! {
             res = download_and_mux_adaptive_tracked(&mgr, &adaptive_req, Some(cb)) => (res, false),
-            _ = wait_cancel => (Err(CoreError::Internal("canceled".into())), true),
+            sig = wait_stop => {
+                if sig == ControlSignal::Cancel {
+                    (Err(CoreError::Internal("canceled".into())), true)
+                } else {
+                    (Err(CoreError::Internal("daemon stopped before mux completed".into())), false)
+                }
+            }
         };
         prog_task.abort();
 

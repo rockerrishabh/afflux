@@ -162,6 +162,7 @@ pub enum ControlSignal {
     Run,
     Pause,
     Cancel,
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -343,6 +344,9 @@ impl DownloadEngine {
             }
         });
         let category = if audio_only { "Audio" } else { "Video" }.to_string();
+        // Hold `active` across insert + state transition + registration so a concurrent
+        // `cancel(id)` can never observe the row without its cancellation sender.
+        let mut active = self.inner.active.lock().await;
         let id = self
             .inner
             .db
@@ -368,7 +372,8 @@ impl DownloadEngine {
             .set_state(id, DownloadState::Downloading, None, None)
             .await?;
         let (tx, rx) = watch::channel(ControlSignal::Run);
-        self.inner.active.lock().await.insert(id, tx);
+        active.insert(id, tx);
+        drop(active);
         let _ = self.inner.events.send(EngineEvent::Added {
             id,
             host,
@@ -707,7 +712,14 @@ impl DownloadEngine {
     /// Signals active downloads to pause, waits briefly for them to flush and exit,
     /// then stops the dedicated SQLite thread.
     pub async fn shutdown(&self) {
-        let _ = self.pause_all().await;
+        let ids: Vec<u64> = self.inner.active.lock().await.keys().copied().collect();
+        for id in ids {
+            if let Err(CoreError::InvalidRequest(_)) = self.pause(id).await
+                && let Some(tx) = self.inner.active.lock().await.get(&id)
+            {
+                let _ = tx.send(ControlSignal::Shutdown);
+            }
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if self.inner.active.lock().await.is_empty() {
@@ -815,7 +827,9 @@ impl DownloadEngine {
                         }
                         let signal = *ctrl_rx.borrow();
                         match signal {
-                            ControlSignal::Pause => {
+                            // Shutdown mirrors Pause for HTTP jobs: land Paused
+                            // (adaptive jobs get Shutdown via the daemon instead).
+                            ControlSignal::Pause | ControlSignal::Shutdown => {
                                 self.inner
                                     .db
                                     .set_state(id, DownloadState::Paused, None, None)
@@ -833,7 +847,10 @@ impl DownloadEngine {
             }
         };
 
-        if *ctrl_rx.borrow() == ControlSignal::Pause {
+        if matches!(
+            *ctrl_rx.borrow(),
+            ControlSignal::Pause | ControlSignal::Shutdown
+        ) {
             self.inner
                 .db
                 .set_state(id, DownloadState::Paused, None, None)
@@ -1210,7 +1227,7 @@ impl DownloadEngine {
         if sig == ControlSignal::Cancel {
             return self.handle_cancel(id).await;
         }
-        if sig == ControlSignal::Pause {
+        if sig == ControlSignal::Pause || sig == ControlSignal::Shutdown {
             self.inner
                 .db
                 .set_state(id, DownloadState::Paused, None, None)

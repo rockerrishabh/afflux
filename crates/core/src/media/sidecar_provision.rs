@@ -807,12 +807,16 @@ fn build_adaptive_headers(
     map
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_direct_track(
     stream_client: &Client,
     url: &str,
     headers: &reqwest::header::HeaderMap,
     credential_origin: &url::Url,
     dest_path: &Path,
+    shared_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    offset: u64,
+    progress: Option<&AdaptiveProgressCb>,
 ) -> Result<u64, CoreError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -854,8 +858,10 @@ async fn stream_direct_track(
         )));
     }
     let mut file = fs::File::create(dest_path).await?;
+    let total_hint = resp.content_length().map(|len| len.saturating_add(offset));
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
+    let mut last_reported: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| CoreError::Internal(format!("track read error: {e}")))?;
         written = written.saturating_add(bytes.len() as u64);
@@ -863,6 +869,19 @@ async fn stream_direct_track(
             return Err(CoreError::InvalidRequest("track exceeds size limit".into()));
         }
         file.write_all(&bytes).await?;
+        let total_done = offset.saturating_add(written);
+        shared_bytes.fetch_max(total_done, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cb) = &progress
+            && written.saturating_sub(last_reported) >= 256 * 1024
+        {
+            last_reported = written;
+            cb(total_done, total_hint);
+        }
+    }
+    let final_done = offset.saturating_add(written);
+    shared_bytes.fetch_max(final_done, std::sync::atomic::Ordering::Relaxed);
+    if let Some(cb) = &progress {
+        cb(final_done, total_hint);
     }
     file.flush().await?;
     Ok(written)
@@ -887,19 +906,22 @@ fn make_seg_progress_cb(
     Some(std::sync::Arc::new(
         move |p: crate::media::SegmentDownloadProgress| {
             let total_done = offset.saturating_add(p.downloaded_bytes);
-            shared_bytes.store(total_done, std::sync::atomic::Ordering::Relaxed);
+            let monotonic_done = shared_bytes
+                .fetch_max(total_done, std::sync::atomic::Ordering::Relaxed)
+                .max(total_done);
             let est_total = if p.completed_segments > 0 && p.total_segments > p.completed_segments {
                 Some(
                     p.downloaded_bytes
                         .saturating_mul(p.total_segments as u64)
                         .checked_div(p.completed_segments as u64)
                         .unwrap_or(0)
-                        .saturating_add(offset),
+                        .saturating_add(offset)
+                        .max(monotonic_done),
                 )
             } else {
                 None
             };
-            cb(total_done, est_total);
+            cb(monotonic_done, est_total);
         },
     ))
 }
@@ -929,12 +951,16 @@ async fn download_track_source(
 
     if !is_hls && !is_dash {
         let dest = work_dir.join(format!("{tag}.bin"));
+        let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
         stream_direct_track(
             stream_client,
             parsed.as_str(),
             headers,
             credential_origin,
             &dest,
+            &shared_bytes,
+            offset,
+            progress.as_ref(),
         )
         .await?;
         return Ok((dest, None, audio_only_hint));

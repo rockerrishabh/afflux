@@ -966,7 +966,7 @@ async fn ipc_worker(
         // "Connected" for a half-initialized session.
         let mut refresh_req_id: Option<u64> = None;
         let mut extract_req_id: Option<u64> = None;
-        let mut media_add_req_id: Option<u64> = None;
+        let mut media_add_req_ids = std::collections::HashSet::<u64>::new();
         let mut sidecar_req_id: Option<u64> = None;
         let mut update_req_id: Option<u64> = None;
         let mut settings_save_req_id: Option<u64> = None;
@@ -1065,9 +1065,8 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::Download(info) => {
-                                    let is_media_add = media_add_req_id == Some(id);
+                                    let is_media_add = media_add_req_ids.remove(&id);
                                     if is_media_add {
-                                        media_add_req_id = None;
                                         banner_deadline = Some(Instant::now() + Duration::from_secs(5));
                                     }
                                     let dl_id = info.id;
@@ -1136,8 +1135,7 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::Ok => {
-                                    if media_add_req_id == Some(id) {
-                                        media_add_req_id = None;
+                                    if media_add_req_ids.remove(&id) {
                                         banner_deadline = Some(Instant::now() + Duration::from_secs(6));
                                         update_ui(&weak, |win| {
                                             win.set_status_banner(
@@ -1490,7 +1488,7 @@ async fn ipc_worker(
                             headers,
                             audio_headers,
                         } => {
-                            media_add_req_id = send_req(
+                            if let Some(req_id) = send_req(
                                 &mut writer,
                                 &mut next_id,
                                 Command::AddMediaDownload(AddMediaDownloadRequest {
@@ -1505,7 +1503,10 @@ async fn ipc_worker(
                                     user_agent: None,
                                 }),
                             )
-                            .await;
+                            .await
+                            {
+                                media_add_req_ids.insert(req_id);
+                            }
                         }
                         UiCmd::Pause(id) => {
                             let _ = send_req(&mut writer, &mut next_id, Command::PauseDownload { id }).await;

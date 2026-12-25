@@ -232,8 +232,8 @@ jobs:
           "$h  afflux-${{ matrix.target }}.zip" | Out-File -Encoding ascii "afflux-${{ matrix.target }}.zip.sha256"
 
           $setupExe = "Afflux-Setup-v${ver}-${{ matrix.target }}.exe"
-          & "target/release/afflux-installer.exe" --pack-bundle bundle --output $setupExe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packProc = Start-Process -FilePath "target/release/afflux-installer.exe" -ArgumentList @("--pack-bundle", "bundle", "--output", $setupExe) -Wait -PassThru -NoNewWindow
+          if ($packProc.ExitCode -ne 0) { exit $packProc.ExitCode }
           $sh = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLower()
           "$sh  $setupExe" | Out-File -Encoding ascii "${setupExe}.sha256"
 

@@ -194,13 +194,14 @@ fn main() {
                     println!("  - {a}");
                 }
                 println!("{}", report.summary);
+                return;
             }
             Err(err) => {
                 eprintln!("{err}");
+                drop(_embedded_guard);
                 std::process::exit(1);
             }
         }
-        return;
     }
 
     // Launch Slint GUI wizard.
