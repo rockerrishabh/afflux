@@ -140,6 +140,7 @@ pub fn is_installed(paths: &InstallPaths) -> bool {
     paths.install_dir.join(MANIFEST_FILE).is_file()
 }
 
+#[cfg(any(windows, test))]
 pub fn build_uninstall_command(installer_exe: &Path, install_dir: &Path) -> String {
     format!(
         "\"{}\" --uninstall --silent --install-dir \"{}\"",
