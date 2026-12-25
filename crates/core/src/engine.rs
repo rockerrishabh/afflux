@@ -78,6 +78,7 @@ pub struct AddDownloadOptions {
     pub connections: Option<u8>,
     pub conflict_mode: ConflictMode,
     pub priority: i32,
+    pub category: Option<String>,
     pub expected_checksum: Option<ExpectedChecksum>,
     pub speed_limit_bps: u64,
     pub headers: BTreeMap<String, String>,
@@ -95,6 +96,7 @@ impl AddDownloadOptions {
             connections: None,
             conflict_mode: ConflictMode::AutoRename,
             priority: 0,
+            category: None,
             expected_checksum: None,
             speed_limit_bps: 0,
             headers: BTreeMap::new(),
@@ -181,9 +183,6 @@ struct EngineInner {
     active: Mutex<HashMap<u64, watch::Sender<ControlSignal>>>,
     /// Tracks downloads where `resume` was requested while a previous task was still exiting.
     resume_requested: StdMutex<HashSet<u64>>,
-    /// Tracks downloads whose `Refresh Expired Link` overlap check passed, so resuming
-    /// them takes precedence over the no-validator restart-from-0 rule.
-    overlap_verified: StdMutex<HashSet<u64>>,
 }
 
 impl DownloadEngine {
@@ -209,7 +208,6 @@ impl DownloadEngine {
                 events,
                 active: Mutex::new(HashMap::new()),
                 resume_requested: StdMutex::new(HashSet::new()),
-                overlap_verified: StdMutex::new(HashSet::new()),
             }),
         })
     }
@@ -232,6 +230,11 @@ impl DownloadEngine {
 
     pub fn set_global_speed_limit(&self, bytes_per_sec: u64) {
         self.inner.global_limiter.set_limit(bytes_per_sec);
+    }
+
+    /// Returns a handle to the shared global speed limiter (also used by media downloads).
+    pub fn global_limiter(&self) -> SpeedLimiter {
+        self.inner.global_limiter.clone()
     }
 
     pub fn db(&self) -> &Database {
@@ -257,6 +260,66 @@ impl DownloadEngine {
         self.inner.db.list_downloads(cursor, limit, filter).await
     }
 
+    pub async fn list_filtered(
+        &self,
+        cursor: Option<u64>,
+        limit: u32,
+        filter: Option<DownloadState>,
+        category: Option<String>,
+        search: Option<String>,
+    ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
+        self.inner
+            .db
+            .list_downloads_filtered(cursor, limit, filter, category, search)
+            .await
+    }
+
+    /// Removes a non-active download record from SQLite. When `delete_file` is true,
+    /// deletes the downloaded file only if it is a regular non-symlink strictly inside `output_dir`.
+    pub async fn remove_download(&self, id: u64, delete_file: bool) -> Result<(), CoreError> {
+        if self.inner.active.lock().await.contains_key(&id) {
+            return Err(CoreError::InvalidRequest(
+                "cannot remove an active download; pause or cancel it first".into(),
+            ));
+        }
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if matches!(
+            rec.state,
+            DownloadState::Queued | DownloadState::Probing | DownloadState::Downloading
+        ) {
+            return Err(CoreError::InvalidRequest(
+                "cannot remove a queued or active download; pause or cancel it first".into(),
+            ));
+        }
+        if let Some(ref part) = rec.part_path {
+            cleanup_recovery_files(Path::new(part));
+            let _ = std::fs::remove_file(part);
+        }
+        if delete_file && let Some(ref final_p) = rec.final_path {
+            let target = Path::new(final_p);
+            let out_dir = Path::new(&rec.output_dir);
+            if let (Ok(canon_dir), Ok(meta)) = (
+                std::fs::canonicalize(out_dir),
+                std::fs::symlink_metadata(target),
+            ) && meta.file_type().is_file()
+                && !meta.file_type().is_symlink()
+                && let Ok(canon_target) = std::fs::canonicalize(target)
+                && canon_target.starts_with(&canon_dir)
+                && canon_target != canon_dir
+            {
+                std::fs::remove_file(&canon_target)?;
+            }
+        }
+        self.inner.auth.evict(id);
+        let _ = self.inner.db.delete_download(id).await?;
+        Ok(())
+    }
+
     /// Adds a new download and immediately schedules it on the engine runtime.
     pub async fn add_download(&self, opts: AddDownloadOptions) -> Result<u64, CoreError> {
         let parsed = Url::parse(opts.url.trim())
@@ -277,7 +340,13 @@ impl DownloadEngine {
         let output_dir = opts
             .output_dir
             .unwrap_or_else(|| self.inner.config.default_output_dir.clone());
-        let category = category_for_filename(&initial_filename).to_string();
+        let category = opts
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .map(str::to_string)
+            .unwrap_or_else(|| category_for_filename(&initial_filename).to_string());
         let connections = opts
             .connections
             .unwrap_or(self.inner.config.default_connections)
@@ -704,10 +773,9 @@ impl DownloadEngine {
             })
             .await?;
 
-        // Overlap verification takes precedence over no-validator restart-from-0.
-        if let Ok(mut set) = self.inner.overlap_verified.lock() {
-            set.insert(req.id);
-        }
+        // Overlap verification takes precedence over no-validator restart-from-0;
+        // persist it in SQLite so a crash before completion cannot lose the proof.
+        self.inner.db.set_overlap_verified(req.id, true).await?;
 
         self.inner
             .db
@@ -937,12 +1005,7 @@ impl DownloadEngine {
                 .as_deref()
                 .is_some_and(|p| Path::new(p).exists());
 
-        let overlap_verified = self
-            .inner
-            .overlap_verified
-            .lock()
-            .map(|mut s| s.remove(&id))
-            .unwrap_or(false);
+        let overlap_verified = rec.overlap_verified;
 
         if !had_progress || rec.segments.is_empty() {
             // Fresh probe.
@@ -963,6 +1026,9 @@ impl DownloadEngine {
                     .unwrap_or_else(|| "download".into())
             };
             let out_dir = PathBuf::from(&rec.output_dir);
+            if let Some(total) = probe.total_bytes {
+                crate::disk::ensure_disk_space(&out_dir, total)?;
+            }
             let final_path = match resolve_safe_output_path(&out_dir, &filename, rec.conflict_mode)?
             {
                 Some(p) => p,
@@ -1287,6 +1353,7 @@ impl DownloadEngine {
             .db
             .mark_completed(id, final_s.clone(), final_total)
             .await?;
+        let _ = self.inner.db.set_overlap_verified(id, false).await;
         let _ = self.inner.events.send(EngineEvent::Completed {
             id,
             total_bytes: final_total,

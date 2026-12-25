@@ -1018,6 +1018,8 @@ async fn ipc_worker(
                 cursor: None,
                 limit: Some(200),
                 filter: None,
+                category: None,
+                search: None,
             }),
         )
         .await;
@@ -1092,6 +1094,8 @@ async fn ipc_worker(
                                                     cursor: Some(next),
                                                     limit: Some(200),
                                                     filter: None,
+                                                    category: None,
+                                                    search: None,
                                                 }),
                                             ).await;
                                         } else {
@@ -1401,6 +1405,7 @@ async fn ipc_worker(
                         }
                         Envelope::Event { event, .. } => match event {
                             DownloadEvent::Added { download } => {
+                                let info = *download;
                                 if let Ok(mut g) = state.lock() {
                                     // While a paginated list is in flight, events must
                                     // land in the staging snapshot; the final page
@@ -1410,7 +1415,7 @@ async fn ipc_worker(
                                     } else {
                                         &mut g.downloads
                                     };
-                                    map.insert(download.id, download);
+                                    map.insert(info.id, info);
                                 }
                                 dirty = true;
                             }
@@ -1490,6 +1495,8 @@ async fn ipc_worker(
                                         cursor: None,
                                         limit: Some(200),
                                         filter: None,
+                                        category: None,
+                                        search: None,
                                     }),
                                 ).await;
                             }
@@ -1519,6 +1526,10 @@ async fn ipc_worker(
                                 connections: None,
                                 overwrite_mode: None,
                                 post_action: None,
+                                expected_checksum: None,
+                                speed_limit_bps: 0,
+                                category: None,
+                                priority: 0,
                                 headers,
                                 cookies: None,
                                 referer: None,
@@ -2033,6 +2044,15 @@ mod tests {
             error_code: None,
             error: None,
             segments: vec![],
+            category: "General".into(),
+            priority: 0,
+            output_dir: "/tmp".into(),
+            final_path: None,
+            source_kind: "http".into(),
+            speed_limit_bps: 0,
+            has_auth_data: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         assert!(matches_filter(&base, "downloading"));
         assert!(matches_filter(&base, "all"));

@@ -67,6 +67,13 @@ pub enum OverwriteMode {
     Skip,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "algo", content = "hex", rename_all = "snake_case")]
+pub enum ChecksumSpec {
+    Sha256(String),
+    Md5(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddDownloadRequest {
     pub url: String,
@@ -80,6 +87,14 @@ pub struct AddDownloadRequest {
     pub overwrite_mode: Option<OverwriteMode>,
     #[serde(default)]
     pub post_action: Option<String>,
+    #[serde(default)]
+    pub expected_checksum: Option<ChecksumSpec>,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -155,6 +170,10 @@ pub struct ListDownloadsRequest {
     pub limit: Option<u32>,
     #[serde(default)]
     pub filter: Option<DownloadState>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
 }
 
 impl ListDownloadsRequest {
@@ -193,6 +212,12 @@ pub enum Command {
     },
     CancelDownload {
         id: u64,
+    },
+    /// Desktop/CLI-only removal of a non-active record (optionally deleting the file on disk).
+    RemoveDownload {
+        id: u64,
+        #[serde(default)]
+        delete_file: bool,
     },
     PauseAll,
     ResumeAll,
@@ -333,6 +358,10 @@ pub fn sanitize_browser_add_request(mut req: AddDownloadRequest) -> AddDownloadR
     req.output_dir = None;
     req.overwrite_mode = None;
     req.post_action = None;
+    req.expected_checksum = None;
+    req.speed_limit_bps = 0;
+    req.category = None;
+    req.priority = 0;
     req.filename = req.filename.as_deref().and_then(sanitize_filename_hint);
     req
 }
@@ -438,6 +467,24 @@ pub struct DownloadInfo {
     pub error: Option<String>,
     #[serde(default)]
     pub segments: Vec<SegmentInfo>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub output_dir: String,
+    #[serde(default)]
+    pub final_path: Option<String>,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub has_auth_data: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 /// Browser-safe DTO returned by `afflux-nmh` for `GetDownload`, `ListDownloads`, and events.
@@ -501,7 +548,7 @@ pub fn extract_host_only(input: &str) -> String {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DownloadEvent {
     Added {
-        download: DownloadInfo,
+        download: Box<DownloadInfo>,
     },
     Progress {
         id: u64,
@@ -567,7 +614,7 @@ impl From<&DownloadEvent> for BrowserEvent {
     fn from(event: &DownloadEvent) -> Self {
         match event {
             DownloadEvent::Added { download } => Self::Added {
-                download: BrowserDownloadView::from(download),
+                download: BrowserDownloadView::from(download.as_ref()),
             },
             DownloadEvent::Progress {
                 id,
@@ -806,6 +853,10 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::RemoveDownload {
+            id: 1,
+            delete_file: true
+        }));
         assert!(!is_allowed_for_nmh(&Command::CancelDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::RefreshDownloadUrl(
             RefreshDownloadUrlRequest {
@@ -828,6 +879,10 @@ mod tests {
             connections: Some(4),
             overwrite_mode: Some(OverwriteMode::Overwrite),
             post_action: Some("shutdown".into()),
+            expected_checksum: Some(ChecksumSpec::Sha256("a".repeat(64))),
+            speed_limit_bps: 1024,
+            category: Some("Video".into()),
+            priority: 5,
             headers: BTreeMap::new(),
             cookies: Some("sid=secret".into()),
             referer: None,
@@ -837,6 +892,10 @@ mod tests {
         assert_eq!(clean.output_dir, None);
         assert_eq!(clean.overwrite_mode, None);
         assert_eq!(clean.post_action, None);
+        assert_eq!(clean.expected_checksum, None);
+        assert_eq!(clean.speed_limit_bps, 0);
+        assert_eq!(clean.category, None);
+        assert_eq!(clean.priority, 0);
         assert_eq!(clean.filename.as_deref(), Some("file_name_.zip"));
     }
 
@@ -859,6 +918,15 @@ mod tests {
             error_code: None,
             error: Some("internal path /secret".into()),
             segments: vec![],
+            category: "Compressed".into(),
+            priority: 0,
+            output_dir: "/secret/dir".into(),
+            final_path: Some("/secret/dir/archive.tar.zst".into()),
+            source_kind: "http".into(),
+            speed_limit_bps: 0,
+            has_auth_data: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         let view = BrowserDownloadView::from(&info);
         assert_eq!(view.host, "cdn.example.com");

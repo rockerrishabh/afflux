@@ -176,6 +176,15 @@ mod tests {
                 error_code: None,
                 error: None,
                 segments: vec![],
+                category: "General".into(),
+                priority: 0,
+                output_dir: "/tmp".into(),
+                final_path: None,
+                source_kind: "http".into(),
+                speed_limit_bps: 0,
+                has_auth_data: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
             }),
         );
 

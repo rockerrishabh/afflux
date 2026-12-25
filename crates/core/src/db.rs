@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DbDurability {
@@ -98,6 +98,7 @@ pub struct DownloadRecord {
     pub auth_blob: Option<Vec<u8>>,
     pub has_auth_data: bool,
     pub source_kind: String,
+    pub overlap_verified: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -164,7 +165,18 @@ enum DbCmd {
         cursor: Option<u64>,
         limit: u32,
         filter: Option<DownloadState>,
+        category: Option<String>,
+        search: Option<String>,
         reply: oneshot::Sender<Result<ListDownloadsPage, CoreError>>,
+    },
+    DeleteDownload {
+        id: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    SetOverlapVerified {
+        id: u64,
+        verified: bool,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     ListResumableIds {
         reply: oneshot::Sender<Result<Vec<u64>, CoreError>>,
@@ -302,12 +314,48 @@ impl Database {
         limit: u32,
         filter: Option<DownloadState>,
     ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
+        self.list_downloads_filtered(cursor, limit, filter, None, None)
+            .await
+    }
+
+    pub async fn list_downloads_filtered(
+        &self,
+        cursor: Option<u64>,
+        limit: u32,
+        filter: Option<DownloadState>,
+        category: Option<String>,
+        search: Option<String>,
+    ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ListDownloads {
                 cursor,
                 limit: limit.clamp(1, 200),
                 filter,
+                category,
+                search,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_download(&self, id: u64) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteDownload { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn set_overlap_verified(&self, id: u64, verified: bool) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::SetOverlapVerified {
+                id,
+                verified,
                 reply,
             })
             .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
@@ -532,6 +580,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 auth_blob BLOB,
                 has_auth_data INTEGER NOT NULL DEFAULT 0,
                 source_kind TEXT NOT NULL DEFAULT 'http',
+                overlap_verified INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -545,7 +594,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 PRIMARY KEY (download_id, idx)
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
-            PRAGMA user_version = 3;",
+            PRAGMA user_version = 4;",
         )?;
         tx.commit()?;
     } else if version == 1 {
@@ -553,14 +602,23 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
         tx.execute_batch(
             "ALTER TABLE downloads ADD COLUMN has_auth_data INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
-             PRAGMA user_version = 3;",
+             ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 4;",
         )?;
         tx.commit()?;
     } else if version == 2 {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
             "ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
-             PRAGMA user_version = 3;",
+             ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 4;",
+        )?;
+        tx.commit()?;
+    } else if version == 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 4;",
         )?;
         tx.commit()?;
     }
@@ -594,9 +652,39 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                 cursor,
                 limit,
                 filter,
+                category,
+                search,
                 reply,
             } => {
-                let _ = reply.send(exec_list(&conn, cursor, limit, filter));
+                let _ = reply.send(exec_list(
+                    &conn,
+                    cursor,
+                    limit,
+                    filter,
+                    category.as_deref(),
+                    search.as_deref(),
+                ));
+            }
+            DbCmd::DeleteDownload { id, reply } => {
+                let _ = reply.send(
+                    conn.execute("DELETE FROM downloads WHERE id = ?1", [id as i64])
+                        .map(|n| n > 0)
+                        .map_err(CoreError::from),
+                );
+            }
+            DbCmd::SetOverlapVerified {
+                id,
+                verified,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE downloads SET overlap_verified = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![i64::from(verified), now_ms(), id as i64],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
             }
             DbCmd::ListResumableIds { reply } => {
                 let _ = reply.send(exec_list_resumable(&conn));
@@ -799,8 +887,9 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         auth_blob: r.get(23)?,
         has_auth_data: r.get::<_, i64>(24)? != 0,
         source_kind: r.get(25)?,
-        created_at_ms: r.get(26)?,
-        updated_at_ms: r.get(27)?,
+        overlap_verified: r.get::<_, i64>(26)? != 0,
+        created_at_ms: r.get(27)?,
+        updated_at_ms: r.get(28)?,
         segments: Vec::new(),
     })
 }
@@ -809,7 +898,7 @@ const SELECT_DOWNLOAD_COLS: &str =
     "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
-    speed_limit_bps, auth_blob, has_auth_data, source_kind, created_at_ms, updated_at_ms";
+    speed_limit_bps, auth_blob, has_auth_data, source_kind, overlap_verified, created_at_ms, updated_at_ms";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -822,36 +911,57 @@ fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreEr
     Ok(rec)
 }
 
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn exec_list(
     conn: &Connection,
     cursor: Option<u64>,
     limit: u32,
     filter: Option<DownloadState>,
+    category: Option<&str>,
+    search: Option<&str>,
 ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
     let fetch = limit as i64 + 1;
     let cursor_id = cursor.unwrap_or(0) as i64;
     let mut out = Vec::new();
+    let mut clauses = vec!["id > ?1".to_string()];
+    let mut values: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(cursor_id)];
 
     if let Some(state) = filter {
-        let sql = format!(
-            "SELECT {SELECT_DOWNLOAD_COLS} FROM downloads
-             WHERE id > ?1 AND state = ?2 ORDER BY id ASC LIMIT ?3"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![cursor_id, state.as_str(), fetch], map_download_row)?;
-        for item in rows {
-            out.push(item?);
-        }
-    } else {
-        let sql = format!(
-            "SELECT {SELECT_DOWNLOAD_COLS} FROM downloads
-             WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![cursor_id, fetch], map_download_row)?;
-        for item in rows {
-            out.push(item?);
-        }
+        values.push(rusqlite::types::Value::Text(state.as_str().to_string()));
+        clauses.push(format!("state = ?{}", values.len()));
+    }
+    if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+        values.push(rusqlite::types::Value::Text(cat.to_string()));
+        clauses.push(format!("LOWER(category) = LOWER(?{})", values.len()));
+    }
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let pat = format!("%{}%", escape_like(&q.to_ascii_lowercase()));
+        values.push(rusqlite::types::Value::Text(pat));
+        let idx = values.len();
+        clauses.push(format!(
+            "(LOWER(filename) LIKE ?{idx} ESCAPE '\\' OR LOWER(host) LIKE ?{idx} ESCAPE '\\')"
+        ));
+    }
+    values.push(rusqlite::types::Value::Integer(fetch));
+    let limit_idx = values.len();
+    let sql = format!(
+        "SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE {} ORDER BY id ASC LIMIT ?{limit_idx}",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(values), map_download_row)?;
+    for item in rows {
+        out.push(item?);
     }
 
     let next_cursor = if out.len() > limit as usize {
@@ -1216,6 +1326,88 @@ mod tests {
         assert_eq!(failed_count, 1);
         let after = db.get_download(adapt_id).await.unwrap().unwrap();
         assert_eq!(after.state, DownloadState::Failed);
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn migrates_v3_and_supports_category_search_overlap_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("afflux.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_locked INTEGER NOT NULL DEFAULT 0,
+                    output_dir TEXT NOT NULL,
+                    final_path TEXT,
+                    part_path TEXT,
+                    category TEXT NOT NULL,
+                    conflict_mode TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    server_date TEXT,
+                    expected_checksum TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    auth_blob BLOB,
+                    has_auth_data INTEGER NOT NULL DEFAULT 0,
+                    source_kind TEXT NOT NULL DEFAULT 'http',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE segments (
+                    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                    idx INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (download_id, idx)
+                );
+                INSERT INTO downloads (url, host, filename, output_dir, category, conflict_mode, state, created_at_ms, updated_at_ms)
+                VALUES ('https://cdn.example.com/archive_100%.zip', 'cdn.example.com', 'archive_100%.zip', '/tmp', 'Compressed', '\"auto_rename\"', 'paused', 0, 0);
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(dir.path(), DbDurability::Normal).unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), CURRENT_SCHEMA_VERSION);
+        let rec = db.get_download(1).await.unwrap().unwrap();
+        assert!(!rec.overlap_verified);
+
+        db.set_overlap_verified(1, true).await.unwrap();
+        assert!(db.get_download(1).await.unwrap().unwrap().overlap_verified);
+
+        let (found, _) = db
+            .list_downloads_filtered(
+                None,
+                10,
+                None,
+                Some("compressed".into()),
+                Some("100%".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let (miss, _) = db
+            .list_downloads_filtered(None, 10, None, Some("Video".into()), None)
+            .await
+            .unwrap();
+        assert!(miss.is_empty());
+
+        assert!(db.delete_download(1).await.unwrap());
+        assert!(db.get_download(1).await.unwrap().is_none());
         db.shutdown();
     }
 }

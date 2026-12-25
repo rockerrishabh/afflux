@@ -668,6 +668,15 @@ async fn process_envelope(
                 raw_req
             };
             let cur_settings = settings.snapshot();
+            let expected_checksum = match req.expected_checksum {
+                Some(afflux_ipc::ChecksumSpec::Sha256(hex)) => {
+                    Some(afflux_core::ExpectedChecksum::Sha256(hex))
+                }
+                Some(afflux_ipc::ChecksumSpec::Md5(hex)) => {
+                    Some(afflux_core::ExpectedChecksum::Md5(hex))
+                }
+                None => None,
+            };
             let opts = AddDownloadOptions {
                 url: req.url,
                 output_dir: req
@@ -677,9 +686,10 @@ async fn process_envelope(
                 filename: req.filename,
                 connections: req.connections.or(Some(cur_settings.default_connections)),
                 conflict_mode: map_conflict_mode(req.overwrite_mode),
-                priority: 0,
-                expected_checksum: None,
-                speed_limit_bps: 0,
+                priority: req.priority,
+                category: req.category,
+                expected_checksum,
+                speed_limit_bps: req.speed_limit_bps,
                 headers: req.headers,
                 cookies: req.cookies,
                 referer: req.referer,
@@ -785,6 +795,7 @@ async fn process_envelope(
                         connections: Some(cur_settings.default_connections),
                         conflict_mode: afflux_core::ConflictMode::AutoRename,
                         priority: 0,
+                        category: None,
                         expected_checksum: None,
                         speed_limit_bps: 0,
                         headers: track.headers.clone(),
@@ -851,6 +862,7 @@ async fn process_envelope(
                         connections: Some(cur_settings.default_connections),
                         conflict_mode: afflux_core::ConflictMode::AutoRename,
                         priority: 0,
+                        category: None,
                         expected_checksum: None,
                         speed_limit_bps: 0,
                         headers: audio.headers.clone(),
@@ -1121,6 +1133,13 @@ async fn process_envelope(
             Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
             Err(err) => Some(map_core_err(id, err)),
         },
+        Command::RemoveDownload {
+            id: dl_id,
+            delete_file,
+        } => match engine.remove_download(dl_id, delete_file).await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
         Command::PauseAll => match engine.pause_all().await {
             Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
             Err(err) => Some(map_core_err(id, err)),
@@ -1143,7 +1162,16 @@ async fn process_envelope(
         },
         Command::ListDownloads(req) => {
             let filter = req.filter.map(map_state_to_core);
-            match engine.list(req.cursor, req.effective_limit(), filter).await {
+            let limit = req.effective_limit();
+            let (category, search) = if kind == ClientKind::Nmh {
+                (None, None)
+            } else {
+                (req.category, req.search)
+            };
+            match engine
+                .list_filtered(req.cursor, limit, filter, category, search)
+                .await
+            {
                 Ok((rows, next_cursor)) => Some(Envelope::response_ok(
                     id,
                     ResponsePayload::DownloadList {
@@ -1427,8 +1455,9 @@ async fn spawn_tracked_adaptive(
             }
         };
 
+        let limiter = Some(eng.global_limiter());
         let (result, canceled) = tokio::select! {
-            res = download_and_mux_adaptive_tracked(&mgr, &adaptive_req, Some(cb)) => (res, false),
+            res = download_and_mux_adaptive_tracked(&mgr, &adaptive_req, Some(cb), limiter) => (res, false),
             sig = wait_stop => {
                 if sig == ControlSignal::Cancel {
                     (Err(CoreError::Internal("canceled".into())), true)
@@ -1480,6 +1509,15 @@ fn map_record(rec: DownloadRecord) -> DownloadInfo {
                 completed: s.completed,
             })
             .collect(),
+        category: rec.category,
+        priority: rec.priority,
+        output_dir: rec.output_dir,
+        final_path: rec.final_path,
+        source_kind: rec.source_kind,
+        speed_limit_bps: rec.speed_limit_bps,
+        has_auth_data: rec.has_auth_data,
+        created_at_ms: rec.created_at_ms,
+        updated_at_ms: rec.updated_at_ms,
     }
 }
 
@@ -1488,7 +1526,7 @@ async fn map_event(ev: &EngineEvent, engine: &DownloadEngine) -> Option<Download
         EngineEvent::Added { id, .. } => {
             let rec = engine.get(*id).await.ok()??;
             Some(DownloadEvent::Added {
-                download: map_record(rec),
+                download: Box::new(map_record(rec)),
             })
         }
         EngineEvent::Progress {
