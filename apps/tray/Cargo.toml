@@ -18,9 +18,11 @@ url.workspace = true
 tray-icon.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
-libc.workspace = true
 
 [lints]
 workspace = true

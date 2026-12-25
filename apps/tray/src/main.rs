@@ -173,6 +173,25 @@ fn spawn_daemon_detached(endpoint: &str) -> std::io::Result<()> {
 }
 
 #[allow(dead_code)]
+const MAX_CLIPBOARD_BYTES: usize = 8192;
+#[allow(dead_code)]
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[allow(dead_code)]
+const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(dead_code)]
+fn read_bounded_bytes<R: std::io::Read>(reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(max_bytes.min(1024));
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[allow(dead_code)]
 async fn connect_with_autostart(endpoint: &str) -> Option<IpcStream> {
     if let Ok(stream) = IpcStream::connect(endpoint).await {
         return Some(stream);
@@ -180,13 +199,16 @@ async fn connect_with_autostart(endpoint: &str) -> Option<IpcStream> {
     if spawn_daemon_detached(endpoint).is_err() {
         return None;
     }
-    for _ in 0..20 {
+    let deadline = tokio::time::Instant::now() + AUTOSTART_TIMEOUT;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(stream) = IpcStream::connect(endpoint).await {
             return Some(stream);
         }
     }
-    None
 }
 
 #[allow(dead_code)]
@@ -203,19 +225,36 @@ async fn send_daemon_command(endpoint: &str, command: Command) {
             client_version: env!("CARGO_PKG_VERSION").into(),
         }),
     };
-    if write_json(&mut stream, &hs, DEFAULT_MAX_FRAME_SIZE)
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            write_json(&mut stream, &hs, DEFAULT_MAX_FRAME_SIZE),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
         return;
     }
-    let _ = read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE).await;
+    if !matches!(
+        tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE),
+        )
+        .await,
+        Ok(Ok(Some(_)))
+    ) {
+        return;
+    }
     let req = Envelope::Request {
         v: PROTOCOL_VERSION,
         id: 2,
         command,
     };
-    let _ = write_json(&mut stream, &req, DEFAULT_MAX_FRAME_SIZE).await;
+    let _ = tokio::time::timeout(
+        IPC_IO_TIMEOUT,
+        write_json(&mut stream, &req, DEFAULT_MAX_FRAME_SIZE),
+    )
+    .await;
 }
 
 #[allow(dead_code)]
@@ -244,24 +283,45 @@ mod linux_tray {
         endpoint: String,
     }
 
-    fn read_linux_clipboard_text() -> Option<String> {
-        // Explicit system paths (never rely on PATH) for Wayland wl-paste / X11 xclip.
-        let candidates: &[(&str, &[&str])] = &[
-            ("/usr/bin/wl-paste", &["--no-newline"]),
-            ("/usr/bin/xclip", &["-o", "-selection", "clipboard"]),
-        ];
-        for (bin, args) in candidates {
-            if !std::path::Path::new(bin).is_file() {
-                continue;
+    fn find_clipboard_helper(name: &str) -> Option<PathBuf> {
+        for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+            let candidate = PathBuf::from(dir).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
-            if let Ok(out) = std::process::Command::new(bin)
+        }
+        None
+    }
+
+    fn read_linux_clipboard_text() -> Option<String> {
+        // Explicit system directories (never rely on PATH) for Wayland wl-paste / X11 xclip.
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+        ];
+        for (name, args) in candidates {
+            let Some(bin) = find_clipboard_helper(name) else {
+                continue;
+            };
+            let Ok(mut child) = std::process::Command::new(bin)
                 .args(*args)
                 .stdin(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output()
-                && out.status.success()
-            {
-                return String::from_utf8(out.stdout).ok();
+                .spawn()
+            else {
+                continue;
+            };
+            let stdout = child.stdout.take()?;
+            let bytes = read_bounded_bytes(stdout, MAX_CLIPBOARD_BYTES);
+            if bytes.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let status = child.wait().ok()?;
+            if status.success() {
+                return bytes.and_then(|b| String::from_utf8(b).ok());
             }
         }
         None
@@ -355,7 +415,7 @@ mod win_tray {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
+        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -364,6 +424,12 @@ mod win_tray {
 
     const CF_UNICODETEXT: u32 = 13;
     const MAX_UTF16_UNITS: usize = 8192;
+
+    #[allow(unsafe_code)]
+    fn clipboard_sequence_number() -> u32 {
+        // SAFETY: Querying the global clipboard sequence counter does not lock the clipboard.
+        unsafe { GetClipboardSequenceNumber() }
+    }
 
     #[allow(unsafe_code)]
     fn read_win32_clipboard_text() -> Option<String> {
@@ -446,12 +512,9 @@ mod win_tray {
         // SAFETY: Win32 `MSG` is a plain-old-data struct valid when zero-initialized.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         let mut watching = start_watching;
-        // Seed with current clipboard so toggling on never re-queues old text.
-        let mut last_seen = if watching {
-            read_win32_clipboard_text().and_then(|s| extract_clipboard_http_url(&s))
-        } else {
-            None
-        };
+        // Seed with current sequence number so toggling on never re-queues old text,
+        // and idle polling never calls OpenClipboard until another app changes it.
+        let mut last_seq: Option<u32> = watching.then(clipboard_sequence_number);
         let mut last_poll = Instant::now();
 
         loop {
@@ -469,20 +532,25 @@ mod win_tray {
                     if let Some(raw) = read_win32_clipboard_text()
                         && let Some(url) = extract_clipboard_http_url(&raw)
                     {
-                        last_seen = Some(url.clone());
-                        send_daemon_command(&endpoint, add_url_command(url)).await;
+                        last_seq = Some(clipboard_sequence_number());
+                        let ep = endpoint.clone();
+                        tokio::spawn(async move {
+                            send_daemon_command(&ep, add_url_command(url)).await;
+                        });
                     }
                 } else if ev.id == watch_item.id() {
                     watching = watch_item.is_checked();
-                    last_seen = if watching {
-                        read_win32_clipboard_text().and_then(|s| extract_clipboard_http_url(&s))
-                    } else {
-                        None
-                    };
+                    last_seq = watching.then(clipboard_sequence_number);
                 } else if ev.id == pause_item.id() {
-                    send_daemon_command(&endpoint, Command::PauseAll).await;
+                    let ep = endpoint.clone();
+                    tokio::spawn(async move {
+                        send_daemon_command(&ep, Command::PauseAll).await;
+                    });
                 } else if ev.id == resume_item.id() {
-                    send_daemon_command(&endpoint, Command::ResumeAll).await;
+                    let ep = endpoint.clone();
+                    tokio::spawn(async move {
+                        send_daemon_command(&ep, Command::ResumeAll).await;
+                    });
                 } else if ev.id == quit_item.id() {
                     return;
                 }
@@ -490,13 +558,17 @@ mod win_tray {
 
             if watching && last_poll.elapsed() >= Duration::from_millis(800) {
                 last_poll = Instant::now();
-                let current =
-                    read_win32_clipboard_text().and_then(|s| extract_clipboard_http_url(&s));
-                if let Some(url) = current
-                    && last_seen.as_deref() != Some(url.as_str())
-                {
-                    last_seen = Some(url.clone());
-                    send_daemon_command(&endpoint, add_url_command(url)).await;
+                let seq = clipboard_sequence_number();
+                if seq != 0 && last_seq != Some(seq) {
+                    last_seq = Some(seq);
+                    if let Some(url) =
+                        read_win32_clipboard_text().and_then(|s| extract_clipboard_http_url(&s))
+                    {
+                        let ep = endpoint.clone();
+                        tokio::spawn(async move {
+                            send_daemon_command(&ep, add_url_command(url)).await;
+                        });
+                    }
                 }
             }
 
@@ -578,5 +650,14 @@ mod tests {
             extract_clipboard_http_url("https://example.com/a\nhttps://example.com/b"),
             None
         );
+    }
+
+    #[test]
+    fn bounded_reader_enforces_byte_limit() {
+        let ok = read_bounded_bytes(&b"https://example.com/a"[..], 64);
+        assert_eq!(ok.as_deref(), Some(&b"https://example.com/a"[..]));
+        let exact = read_bounded_bytes(&[b'a'; 16][..], 16);
+        assert_eq!(exact.as_ref().map(Vec::len), Some(16));
+        assert_eq!(read_bounded_bytes(&[b'a'; 17][..], 16), None);
     }
 }

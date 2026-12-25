@@ -81,6 +81,7 @@ enum UiCmd {
     AddDownload {
         url: String,
         filename: Option<String>,
+        headers: BTreeMap<String, String>,
     },
     Pause(u64),
     Resume(u64),
@@ -104,6 +105,7 @@ enum UiCmd {
 #[derive(Clone)]
 struct SharedViewState {
     downloads: BTreeMap<u64, DownloadInfo>,
+    media_track_headers: BTreeMap<String, BTreeMap<String, String>>,
     speeds: VecDeque<u64>,
     selected_id: Option<u64>,
     active_filter: String,
@@ -115,6 +117,7 @@ impl Default for SharedViewState {
     fn default() -> Self {
         Self {
             downloads: BTreeMap::new(),
+            media_track_headers: BTreeMap::new(),
             speeds: VecDeque::from(vec![0u64; SPARKLINE_LEN]),
             selected_id: None,
             active_filter: "all".into(),
@@ -352,6 +355,7 @@ fn main() {
                     UiCmd::AddDownload {
                         url: u,
                         filename: f,
+                        headers: BTreeMap::new(),
                     },
                     Some(&win),
                 ) {
@@ -495,7 +499,11 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let st = view_state.clone();
         window.on_open_media_dialog(move |prefill_url| {
+            if let Ok(mut g) = st.lock() {
+                g.media_track_headers.clear();
+            }
             if let Some(win) = w.upgrade() {
                 let trimmed = prefill_url.trim().to_string();
                 win.set_media_url(trimmed.clone().into());
@@ -519,10 +527,14 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let st = view_state.clone();
         window.on_extract_media(move |url| {
             let trimmed = url.trim().to_string();
             if trimmed.is_empty() {
                 return;
+            }
+            if let Ok(mut g) = st.lock() {
+                g.media_track_headers.clear();
             }
             if let Some(win) = w.upgrade() {
                 win.set_media_error(SharedString::default());
@@ -540,6 +552,7 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let st = view_state.clone();
         window.on_download_media_track(move |track_url| {
             let u = track_url.trim().to_string();
             if u.is_empty() {
@@ -550,11 +563,17 @@ fn main() {
                     win.set_media_error("Not connected to affluxd.".into());
                     return;
                 }
+                let headers = st
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.media_track_headers.get(&u).cloned())
+                    .unwrap_or_default();
                 if enqueue(
                     &tx,
                     UiCmd::AddDownload {
                         url: u,
                         filename: None,
+                        headers,
                     },
                     Some(&win),
                 ) {
@@ -741,6 +760,9 @@ async fn ipc_worker(
     let mut autostart_allowed = true;
 
     loop {
+        if let Ok(mut g) = state.lock() {
+            g.media_track_headers.clear();
+        }
         update_ui(&weak, |win| {
             win.set_connected(false);
             win.set_settings_loaded(false);
@@ -1137,7 +1159,12 @@ async fn ipc_worker(
                                     let meta = format!("{uploader} · {dur}");
                                     let subs = info.subtitle_languages.join(", ");
                                     let mut tracks = Vec::new();
+                                    let mut track_headers = BTreeMap::new();
                                     for t in info.video_tracks.into_iter().chain(info.audio_tracks) {
+                                        let trimmed_url = t.url.trim().to_string();
+                                        if !t.headers.is_empty() {
+                                            track_headers.insert(trimmed_url, t.headers);
+                                        }
                                         let lower_url = t.url.to_ascii_lowercase();
                                         let url_path = lower_url.split('?').next().unwrap_or(&lower_url);
                                         let is_manifest = url_path.ends_with(".m3u8") || url_path.ends_with(".mpd");
@@ -1171,6 +1198,9 @@ async fn ipc_worker(
                                             url: t.url.into(),
                                             queueable,
                                         });
+                                    }
+                                    if let Ok(mut g) = state.lock() {
+                                        g.media_track_headers = track_headers;
                                     }
                                     update_ui(&weak, move |win| {
                                         win.set_media_loading(false);
@@ -1287,7 +1317,11 @@ async fn ipc_worker(
                             autostart_allowed = true;
                             break;
                         }
-                        UiCmd::AddDownload { url, filename } => {
+                        UiCmd::AddDownload {
+                            url,
+                            filename,
+                            headers,
+                        } => {
                             let _ = send_req(&mut writer, &mut next_id, Command::AddDownload(AddDownloadRequest {
                                 url,
                                 output_dir: None,
@@ -1295,7 +1329,7 @@ async fn ipc_worker(
                                 connections: None,
                                 overwrite_mode: None,
                                 post_action: None,
-                                headers: BTreeMap::new(),
+                                headers,
                                 cookies: None,
                                 referer: None,
                                 user_agent: None,

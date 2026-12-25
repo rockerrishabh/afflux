@@ -1,7 +1,7 @@
 use afflux_ipc::{
     AddDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadState, Envelope,
-    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
-    ResponsePayload, default_endpoint, read_json, write_json,
+    HandshakeRequest, IpcStream, ListDownloadsRequest, MediaInfoView, PROTOCOL_VERSION,
+    RefreshDownloadUrlRequest, ResponsePayload, default_endpoint, read_json, write_json,
 };
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -317,6 +317,35 @@ fn register_windows_registry_keys(
     Ok(())
 }
 
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+    ) || lower.contains("token")
+        || lower.contains("auth")
+        || lower.contains("secret")
+        || lower.contains("cookie")
+        || lower.contains("signature")
+        || lower.contains("session")
+        || lower.contains("api-key")
+}
+
+fn redact_media_info(mut info: MediaInfoView) -> MediaInfoView {
+    for track in info
+        .video_tracks
+        .iter_mut()
+        .chain(info.audio_tracks.iter_mut())
+    {
+        for (name, value) in track.headers.iter_mut() {
+            if is_sensitive_header_name(name) {
+                *value = "[REDACTED]".into();
+            }
+        }
+    }
+    info
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
@@ -411,6 +440,7 @@ async fn main() {
     };
 
     let payload = match send_command(&endpoint, command).await {
+        Ok(ResponsePayload::MediaInfo(info)) => ResponsePayload::MediaInfo(redact_media_info(info)),
         Ok(p) => p,
         Err(err) => {
             eprintln!("{err}");
@@ -517,5 +547,59 @@ async fn main() {
             eprintln!("error ({:?}): {}", err.code, err.message);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afflux_ipc::MediaTrackView;
+
+    #[test]
+    fn redact_media_info_masks_sensitive_headers_only() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer secret".into());
+        headers.insert("Cookie".into(), "sid=abc".into());
+        headers.insert("X-Custom-Token".into(), "tok".into());
+        headers.insert("User-Agent".into(), "Afflux/0.1".into());
+        headers.insert("Referer".into(), "https://example.com/watch".into());
+
+        let info = MediaInfoView {
+            source_url: "https://example.com/watch".into(),
+            title: Some("Sample".into()),
+            uploader: None,
+            duration_ms: Some(1000),
+            is_live: false,
+            video_tracks: vec![MediaTrackView {
+                id: "v1".into(),
+                kind: "muxed".into(),
+                label: "720p".into(),
+                codecs: None,
+                width: Some(1280),
+                height: Some(720),
+                bandwidth_bps: None,
+                url: "https://cdn.example.com/v.mp4".into(),
+                headers,
+            }],
+            audio_tracks: Vec::new(),
+            subtitle_languages: Vec::new(),
+        };
+
+        let redacted = redact_media_info(info);
+        let h = &redacted.video_tracks[0].headers;
+        assert_eq!(
+            h.get("Authorization").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(h.get("Cookie").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            h.get("X-Custom-Token").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(h.get("User-Agent").map(String::as_str), Some("Afflux/0.1"));
+        assert_eq!(
+            h.get("Referer").map(String::as_str),
+            Some("https://example.com/watch")
+        );
     }
 }
