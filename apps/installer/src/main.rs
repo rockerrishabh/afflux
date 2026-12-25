@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bundle;
 mod ops;
 
+use bundle::{extract_bundle_if_present, pack_bundle};
 use clap::Parser;
 use ops::{InstallOptions, default_paths, install, is_installed, uninstall};
 use slint::ComponentHandle;
@@ -44,6 +46,14 @@ struct Args {
     /// Directory containing compiled Afflux binaries (defaults to installer directory).
     #[arg(long)]
     source_dir: Option<PathBuf>,
+
+    /// Pack binaries from this directory into a single self-extracting installer binary.
+    #[arg(long)]
+    pack_bundle: Option<PathBuf>,
+
+    /// Output path used with --pack-bundle.
+    #[arg(long)]
+    output: Option<PathBuf>,
 
     /// Override the target per-user installation directory.
     #[arg(long)]
@@ -89,6 +99,33 @@ fn attach_parent_console() {}
 fn main() {
     attach_parent_console();
     let args = Args::parse();
+    if let Some(bundle_dir) = &args.pack_bundle {
+        let Some(out_path) = &args.output else {
+            eprintln!("--pack-bundle requires --output <path>");
+            std::process::exit(1);
+        };
+        let stub = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("locate current exe: {err}");
+                std::process::exit(1);
+            }
+        };
+        match pack_bundle(&stub, bundle_dir, out_path) {
+            Ok(bytes) => {
+                println!(
+                    "Packed self-extracting installer {} ({bytes} bytes)",
+                    out_path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let paths = match default_paths(args.install_dir) {
         Ok(p) => p,
         Err(err) => {
@@ -96,7 +133,25 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let source_dir = args.source_dir.unwrap_or_else(default_source_dir);
+    let _embedded_guard = if args.source_dir.is_none() && !args.status && !args.uninstall {
+        match std::env::current_exe()
+            .ok()
+            .map(|p| extract_bundle_if_present(&p))
+        {
+            Some(Ok(g)) => g,
+            Some(Err(err)) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let source_dir = args
+        .source_dir
+        .or_else(|| _embedded_guard.as_ref().map(|g| g.path().to_path_buf()))
+        .unwrap_or_else(default_source_dir);
 
     if args.status {
         println!(
@@ -139,13 +194,14 @@ fn main() {
                     println!("  - {a}");
                 }
                 println!("{}", report.summary);
+                return;
             }
             Err(err) => {
                 eprintln!("{err}");
+                drop(_embedded_guard);
                 std::process::exit(1);
             }
         }
-        return;
     }
 
     // Launch Slint GUI wizard.

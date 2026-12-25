@@ -21,7 +21,8 @@ pub use auth::{
 pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
 pub use db::{CURRENT_SCHEMA_VERSION, Database, DbDurability, DownloadRecord, DownloadState};
 pub use engine::{
-    AddDownloadOptions, DownloadEngine, EngineConfig, EngineEvent, RefreshLinkRequest,
+    AddDownloadOptions, ControlSignal, DownloadEngine, EngineConfig, EngineEvent,
+    RefreshLinkRequest,
 };
 pub use error::{CoreError, ErrorCode};
 pub use http_parse::{

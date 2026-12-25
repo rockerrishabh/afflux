@@ -1,15 +1,15 @@
 use afflux_core::media::extractor::{ExtractOptions, SidecarKind};
 use afflux_core::media::sidecar_provision::{
     AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
-    check_github_release_update, current_platform_key, download_and_mux_adaptive,
-    inspect_sidecar_status, install_sidecars, open_local_sidecar_manager, remove_sidecars,
-    run_yt_dlp_extract, sweep_stale_adaptive_dirs,
+    adaptive_output_filename, check_github_release_update, current_platform_key,
+    download_and_mux_adaptive_tracked, inspect_sidecar_status, install_sidecars,
+    open_local_sidecar_manager, remove_sidecars, run_yt_dlp_extract, sweep_stale_adaptive_dirs,
 };
 use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
 };
 use afflux_core::{
-    AddDownloadOptions, CoreError, DbDurability, DownloadEngine, DownloadRecord,
+    AddDownloadOptions, ControlSignal, CoreError, DbDurability, DownloadEngine, DownloadRecord,
     DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
     RefreshLinkRequest, redact_urls_in_text,
 };
@@ -735,20 +735,8 @@ async fn process_envelope(
                     user_agent: req.user_agent,
                     proxy_url: cur_settings.proxy_url,
                 };
-                let sem = adaptive_sem.clone();
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
-                    match download_and_mux_adaptive(&mgr, &adaptive_req).await {
-                        Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
-                        Err(err) => tracing::warn!(
-                            error = %redact_urls_in_text(&err.to_string()),
-                            "adaptive media download failed"
-                        ),
-                    }
-                });
-                return Some(Envelope::response_ok(id, ResponsePayload::Ok));
+                return spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req)
+                    .await;
             }
             let opts = ExtractOptions {
                 referer: req.referer.clone(),
@@ -872,20 +860,7 @@ async fn process_envelope(
                 user_agent: req.user_agent,
                 proxy_url: cur_settings.proxy_url,
             };
-            let sem = adaptive_sem.clone();
-            tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
-                };
-                match download_and_mux_adaptive(&mgr, &adaptive_req).await {
-                    Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
-                    Err(err) => tracing::warn!(
-                        error = %redact_urls_in_text(&err.to_string()),
-                        "adaptive media download failed"
-                    ),
-                }
-            });
-            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+            spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req).await
         }
         Command::AddMediaDownload(req) => {
             if let Err(err) = afflux_core::media::validate_http_url(&req.source_url) {
@@ -938,20 +913,7 @@ async fn process_envelope(
                 user_agent: req.user_agent,
                 proxy_url: cur_settings.proxy_url,
             };
-            let sem = adaptive_sem.clone();
-            tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
-                };
-                match download_and_mux_adaptive(&mgr, &adaptive_req).await {
-                    Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
-                    Err(err) => tracing::warn!(
-                        error = %redact_urls_in_text(&err.to_string()),
-                        "adaptive media download failed"
-                    ),
-                }
-            });
-            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+            spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req).await
         }
         Command::ExtractMedia { url } => {
             if let Err(err) = afflux_core::media::validate_http_url(&url) {
@@ -1295,6 +1257,157 @@ fn map_media_info(info: MediaInfo) -> MediaInfoView {
         audio_tracks: info.audio_tracks.into_iter().map(map_track).collect(),
         subtitle_languages: info.subtitles.into_iter().map(|s| s.language).collect(),
     }
+}
+
+async fn spawn_tracked_adaptive(
+    id: u64,
+    engine: &DownloadEngine,
+    mgr: afflux_core::media::extractor::SidecarManager,
+    sem: Arc<tokio::sync::Semaphore>,
+    adaptive_req: AdaptiveDownloadRequest,
+) -> Option<Envelope> {
+    let display_name = adaptive_output_filename(&adaptive_req);
+    let audio_only = adaptive_req.audio_only && adaptive_req.audio_url.is_none();
+    let (dl_id, mut cancel_rx) = match engine
+        .register_adaptive_job(
+            &adaptive_req.source_url,
+            &display_name,
+            &adaptive_req.output_dir,
+            audio_only,
+        )
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return Some(map_core_err(id, err)),
+    };
+
+    let rec_envelope = match engine.get(dl_id).await {
+        Ok(Some(rec)) => Some(Envelope::response_ok(
+            id,
+            ResponsePayload::Download(map_record(rec)),
+        )),
+        _ => Some(Envelope::response_err(
+            id,
+            ErrorCode::Internal,
+            "adaptive download created but could not be loaded",
+        )),
+    };
+
+    let eng = engine.clone();
+    tokio::spawn(async move {
+        let wait_stop_queued = async {
+            loop {
+                let sig = *cancel_rx.borrow();
+                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+                    return sig;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<ControlSignal>().await;
+                }
+            }
+        };
+
+        let permit = tokio::select! {
+            p = sem.acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal("adaptive queue closed".into())),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+            },
+            sig = wait_stop_queued => {
+                if sig == ControlSignal::Cancel {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal("canceled".into())),
+                        true,
+                    )
+                    .await;
+                } else {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal("daemon stopped before mux completed".into())),
+                        false,
+                    )
+                    .await;
+                }
+                return;
+            }
+        };
+        let _permit = permit;
+
+        let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+        let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
+            Arc::new(move |done, total| {
+                let _ = prog_tx.send((done, total));
+            });
+
+        let eng_prog = eng.clone();
+        let prog_task = tokio::spawn(async move {
+            let mut last_bytes = 0u64;
+            let mut last_at = std::time::Instant::now();
+            while prog_rx.changed().await.is_ok() {
+                let (done, total) = *prog_rx.borrow_and_update();
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last_at).as_secs_f64();
+                if dt < 0.25 && done > last_bytes {
+                    continue;
+                }
+                let speed = if dt > 0.0 && done >= last_bytes {
+                    ((done - last_bytes) as f64 / dt) as u64
+                } else {
+                    0
+                };
+                last_bytes = done;
+                last_at = now;
+                eng_prog
+                    .report_adaptive_progress(dl_id, done, total, speed)
+                    .await;
+            }
+        });
+
+        let wait_stop = async {
+            loop {
+                let sig = *cancel_rx.borrow();
+                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+                    return sig;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<ControlSignal>().await;
+                }
+            }
+        };
+
+        let (result, canceled) = tokio::select! {
+            res = download_and_mux_adaptive_tracked(&mgr, &adaptive_req, Some(cb)) => (res, false),
+            sig = wait_stop => {
+                if sig == ControlSignal::Cancel {
+                    (Err(CoreError::Internal("canceled".into())), true)
+                } else {
+                    (Err(CoreError::Internal("daemon stopped before mux completed".into())), false)
+                }
+            }
+        };
+        prog_task.abort();
+
+        match &result {
+            Ok(out) => tracing::info!(id = dl_id, path = %out.display(), "adaptive media muxed"),
+            Err(_) if canceled => tracing::info!(id = dl_id, "adaptive media download canceled"),
+            Err(err) => tracing::warn!(
+                id = dl_id,
+                error = %redact_urls_in_text(&err.to_string()),
+                "adaptive media download failed"
+            ),
+        }
+        eng.finish_adaptive_job(dl_id, result, canceled).await;
+    });
+
+    rec_envelope
 }
 
 fn map_record(rec: DownloadRecord) -> DownloadInfo {

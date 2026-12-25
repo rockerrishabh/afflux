@@ -115,8 +115,10 @@ name = "afflux-installer"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "flate2",
  "serde",
  "serde_json",
+ "sha2",
  "slint",
  "slint-build",
  "tempfile",

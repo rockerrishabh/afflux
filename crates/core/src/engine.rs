@@ -157,11 +157,12 @@ struct ProbeInfo {
     suggested_filename: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ControlSignal {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSignal {
     Run,
     Pause,
     Cancel,
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -301,6 +302,7 @@ impl DownloadEngine {
                 expected_checksum: opts.expected_checksum,
                 speed_limit_bps: opts.speed_limit_bps,
                 has_auth_data,
+                source_kind: "http".into(),
             })
             .await?;
 
@@ -321,8 +323,136 @@ impl DownloadEngine {
         Ok(id)
     }
 
-    /// Automatically resumes `queued`, `probing`, and `downloading` items at daemon startup.
+    /// Registers a tracked adaptive HLS/DASH mux job in SQLite and `active` so
+    /// Desktop/CLI see live progress and can cancel it cleanly.
+    pub async fn register_adaptive_job(
+        &self,
+        source_url: &str,
+        filename: &str,
+        output_dir: &Path,
+        audio_only: bool,
+    ) -> Result<(u64, watch::Receiver<ControlSignal>), CoreError> {
+        let parsed = Url::parse(source_url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid media source URL".into()))?;
+        let host = parsed.host_str().unwrap_or("unknown").to_string();
+        let clean_url = sanitize_url_for_storage(source_url);
+        let safe_name = sanitize_filename(filename).unwrap_or_else(|| {
+            if audio_only {
+                "afflux-media.m4a".into()
+            } else {
+                "afflux-media.mp4".into()
+            }
+        });
+        let category = if audio_only { "Audio" } else { "Video" }.to_string();
+        // Hold `active` across insert + state transition + registration so a concurrent
+        // `cancel(id)` can never observe the row without its cancellation sender.
+        let mut active = self.inner.active.lock().await;
+        let id = self
+            .inner
+            .db
+            .insert_download(NewDownloadRow {
+                sanitized_url: clean_url,
+                host: host.clone(),
+                filename: safe_name.clone(),
+                filename_locked: true,
+                output_dir: output_dir.to_string_lossy().into_owned(),
+                category,
+                conflict_mode: ConflictMode::AutoRename,
+                connections: 1,
+                priority: 0,
+                expected_checksum: None,
+                speed_limit_bps: 0,
+                has_auth_data: false,
+                source_kind: "adaptive".into(),
+            })
+            .await?;
+
+        self.inner
+            .db
+            .set_state(id, DownloadState::Downloading, None, None)
+            .await?;
+        let (tx, rx) = watch::channel(ControlSignal::Run);
+        active.insert(id, tx);
+        drop(active);
+        let _ = self.inner.events.send(EngineEvent::Added {
+            id,
+            host,
+            filename: safe_name,
+        });
+        self.emit_state(id, DownloadState::Downloading, None, None);
+        Ok((id, rx))
+    }
+
+    /// Updates persisted + broadcast progress for an active adaptive mux job.
+    pub async fn report_adaptive_progress(
+        &self,
+        id: u64,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    ) {
+        let _ = self
+            .inner
+            .db
+            .update_progress(id, downloaded_bytes, total_bytes)
+            .await;
+        let _ = self.inner.events.send(EngineEvent::Progress {
+            id,
+            state: DownloadState::Downloading,
+            downloaded_bytes,
+            total_bytes,
+            speed_bps,
+        });
+    }
+
+    /// Finalizes a tracked adaptive job (`Completed`, `Canceled`, or `Failed`).
+    pub async fn finish_adaptive_job(
+        &self,
+        id: u64,
+        result: Result<PathBuf, CoreError>,
+        canceled: bool,
+    ) {
+        self.inner.active.lock().await.remove(&id);
+        if canceled {
+            let _ = self
+                .inner
+                .db
+                .set_state(id, DownloadState::Canceled, None, None)
+                .await;
+            self.emit_state(id, DownloadState::Canceled, None, None);
+            return;
+        }
+        match result {
+            Ok(path) => {
+                let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let final_str = path.to_string_lossy().into_owned();
+                let _ = self
+                    .inner
+                    .db
+                    .mark_completed(id, final_str.clone(), total)
+                    .await;
+                let _ = self.inner.events.send(EngineEvent::Completed {
+                    id,
+                    total_bytes: total,
+                    final_path: final_str,
+                });
+            }
+            Err(err) => {
+                let code = err.code();
+                let msg = crate::redact::redact_urls_in_text(&err.to_string());
+                let _ = self
+                    .inner
+                    .db
+                    .set_state(id, DownloadState::Failed, Some(code), Some(msg.clone()))
+                    .await;
+                self.emit_state(id, DownloadState::Failed, Some(code), Some(msg));
+            }
+        }
+    }
+
+    /// Automatically resumes `queued`, `probing`, and `downloading` HTTP items at daemon startup.
     pub async fn resume_pending_on_startup(&self) -> Result<usize, CoreError> {
+        let _ = self.inner.db.fail_interrupted_adaptive().await?;
         let ids = self.inner.db.list_resumable_ids().await?;
         let count = ids.len();
         for id in ids {
@@ -332,6 +462,17 @@ impl DownloadEngine {
     }
 
     pub async fn pause(&self, id: u64) -> Result<(), CoreError> {
+        let rec = self
+            .inner
+            .db
+            .get_download(id)
+            .await?
+            .ok_or(CoreError::NotFound(id))?;
+        if rec.source_kind == "adaptive" {
+            return Err(CoreError::InvalidRequest(
+                "pause is not supported for adaptive HLS/DASH mux jobs; use Cancel instead".into(),
+            ));
+        }
         let active = self.inner.active.lock().await;
         if let Some(tx) = active.get(&id) {
             let _ = tx.send(ControlSignal::Pause);
@@ -339,12 +480,6 @@ impl DownloadEngine {
         }
         drop(active);
 
-        let rec = self
-            .inner
-            .db
-            .get_download(id)
-            .await?
-            .ok_or(CoreError::NotFound(id))?;
         if matches!(
             rec.state,
             DownloadState::Queued | DownloadState::Probing | DownloadState::Downloading
@@ -365,6 +500,11 @@ impl DownloadEngine {
             .get_download(id)
             .await?
             .ok_or(CoreError::NotFound(id))?;
+        if rec.source_kind == "adaptive" {
+            return Err(CoreError::InvalidRequest(
+                "resume is not supported for adaptive HLS/DASH mux jobs; re-add the stream".into(),
+            ));
+        }
         if matches!(
             rec.state,
             DownloadState::Completed | DownloadState::Canceled
@@ -475,6 +615,11 @@ impl DownloadEngine {
             .get_download(req.id)
             .await?
             .ok_or(CoreError::NotFound(req.id))?;
+        if rec.source_kind == "adaptive" {
+            return Err(CoreError::InvalidRequest(
+                "link refresh is not supported for adaptive HLS/DASH mux jobs".into(),
+            ));
+        }
         if matches!(
             rec.state,
             DownloadState::Completed | DownloadState::Canceled
@@ -567,7 +712,14 @@ impl DownloadEngine {
     /// Signals active downloads to pause, waits briefly for them to flush and exit,
     /// then stops the dedicated SQLite thread.
     pub async fn shutdown(&self) {
-        let _ = self.pause_all().await;
+        let ids: Vec<u64> = self.inner.active.lock().await.keys().copied().collect();
+        for id in ids {
+            if let Err(CoreError::InvalidRequest(_)) = self.pause(id).await
+                && let Some(tx) = self.inner.active.lock().await.get(&id)
+            {
+                let _ = tx.send(ControlSignal::Shutdown);
+            }
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if self.inner.active.lock().await.is_empty() {
@@ -675,7 +827,9 @@ impl DownloadEngine {
                         }
                         let signal = *ctrl_rx.borrow();
                         match signal {
-                            ControlSignal::Pause => {
+                            // Shutdown mirrors Pause for HTTP jobs: land Paused
+                            // (adaptive jobs get Shutdown via the daemon instead).
+                            ControlSignal::Pause | ControlSignal::Shutdown => {
                                 self.inner
                                     .db
                                     .set_state(id, DownloadState::Paused, None, None)
@@ -693,7 +847,10 @@ impl DownloadEngine {
             }
         };
 
-        if *ctrl_rx.borrow() == ControlSignal::Pause {
+        if matches!(
+            *ctrl_rx.borrow(),
+            ControlSignal::Pause | ControlSignal::Shutdown
+        ) {
             self.inner
                 .db
                 .set_state(id, DownloadState::Paused, None, None)
@@ -1070,7 +1227,7 @@ impl DownloadEngine {
         if sig == ControlSignal::Cancel {
             return self.handle_cancel(id).await;
         }
-        if sig == ControlSignal::Pause {
+        if sig == ControlSignal::Pause || sig == ControlSignal::Shutdown {
             self.inner
                 .db
                 .set_state(id, DownloadState::Paused, None, None)

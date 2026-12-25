@@ -139,9 +139,11 @@ jobs:
           cargo build --release --locked -p afflux-nmh
           cargo build --release --locked -p afflux-installer
 
-      - name: Stage bundle (Linux)
+      - name: Stage bundle and .deb (Linux)
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
+          ver="$(grep -m1 '^version = "' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           mkdir -p bundle
           for bin in affluxd afflux-desktop afflux-tray afflux-cli afflux-nmh afflux-installer; do
             cp "target/release/$bin" "bundle/$bin"
@@ -150,10 +152,76 @@ jobs:
           tar -czf "afflux-${{ matrix.target }}.tar.gz" -C bundle .
           sha256sum "afflux-${{ matrix.target }}.tar.gz" > "afflux-${{ matrix.target }}.tar.gz.sha256"
 
-      - name: Stage bundle (Windows)
+          # System-wide .deb package alongside portable tarball
+          deb_root="deb-pkg"
+          mkdir -p "$deb_root/DEBIAN" \
+            "$deb_root/usr/lib/afflux" \
+            "$deb_root/usr/bin" \
+            "$deb_root/usr/share/applications" \
+            "$deb_root/usr/share/icons/hicolor/256x256/apps" \
+            "$deb_root/usr/share/doc/afflux" \
+            "$deb_root/etc/opt/chrome/native-messaging-hosts" \
+            "$deb_root/etc/chromium/native-messaging-hosts" \
+            "$deb_root/etc/opt/edge/native-messaging-hosts" \
+            "$deb_root/usr/lib/mozilla/native-messaging-hosts"
+          for bin in affluxd afflux-desktop afflux-tray afflux-cli afflux-nmh afflux-installer; do
+            install -m 0755 "target/release/$bin" "$deb_root/usr/lib/afflux/$bin"
+          done
+          ln -s /usr/lib/afflux/afflux-desktop "$deb_root/usr/bin/afflux"
+          ln -s /usr/lib/afflux/affluxd "$deb_root/usr/bin/affluxd"
+          ln -s /usr/lib/afflux/afflux-cli "$deb_root/usr/bin/afflux-cli"
+          ln -s /usr/lib/afflux/afflux-tray "$deb_root/usr/bin/afflux-tray"
+          install -m 0644 assets/icons/afflux-256.png "$deb_root/usr/share/icons/hicolor/256x256/apps/io.afflux.png"
+          install -m 0644 LICENSE THIRD-PARTY-NOTICES.md "$deb_root/usr/share/doc/afflux/"
+          cat > "$deb_root/usr/share/applications/io.afflux.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Afflux
+          Comment=Cross-platform download manager
+          Exec=/usr/lib/afflux/afflux-desktop
+          Icon=io.afflux
+          Terminal=false
+          Categories=Network;FileTransfer;
+          EOF
+          chrome_nmh='{"name":"io.afflux.nmh","description":"Afflux Native Messaging Host","path":"/usr/lib/afflux/afflux-nmh","type":"stdio","allowed_origins":["chrome-extension://ofaldcikemkgclnjoeahegfohnaeoakp/"]}'
+          firefox_nmh='{"name":"io.afflux.nmh","description":"Afflux Native Messaging Host","path":"/usr/lib/afflux/afflux-nmh","type":"stdio","allowed_extensions":["io.afflux.extension"]}'
+          for d in etc/opt/chrome etc/chromium etc/opt/edge; do
+            printf '%s\n' "$chrome_nmh" > "$deb_root/$d/native-messaging-hosts/io.afflux.nmh.json"
+          done
+          printf '%s\n' "$firefox_nmh" > "$deb_root/usr/lib/mozilla/native-messaging-hosts/io.afflux.nmh.json"
+          cat > "$deb_root/DEBIAN/control" <<EOF
+          Package: afflux
+          Version: ${ver}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libfontconfig1, libxkbcommon0
+          Maintainer: Afflux Maintainers <https://github.com/rockerrishabh/afflux>
+          Description: Lightweight cross-platform download manager
+           Afflux is a GPL-3.0-only download manager with multi-connection HTTP/1.1
+           resumption, browser Native Messaging integration, and optional verified
+           adaptive HLS/DASH media sidecars. UI built with Slint (GPL-3.0-only).
+          EOF
+          cat > "$deb_root/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+          fi
+          EOF
+          chmod 0755 "$deb_root/DEBIAN/postinst"
+          deb_name="afflux_${ver}_amd64.deb"
+          dpkg-deb --build --root-owner-group "$deb_root" "$deb_name"
+          sha256sum "$deb_name" > "${deb_name}.sha256"
+
+      - name: Stage bundle and Setup.exe (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force bundle | Out-Null
           foreach ($bin in 'affluxd','afflux-desktop','afflux-tray','afflux-cli','afflux-nmh','afflux-installer') {
             Copy-Item "target/release/$bin.exe" "bundle/$bin.exe"
@@ -163,12 +231,20 @@ jobs:
           $h = (Get-FileHash "afflux-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
           "$h  afflux-${{ matrix.target }}.zip" | Out-File -Encoding ascii "afflux-${{ matrix.target }}.zip.sha256"
 
+          $setupExe = "Afflux-Setup-v${ver}-${{ matrix.target }}.exe"
+          $packProc = Start-Process -FilePath "target/release/afflux-installer.exe" -ArgumentList @("--pack-bundle", "bundle", "--output", $setupExe) -Wait -PassThru -NoNewWindow
+          if ($packProc.ExitCode -ne 0) { exit $packProc.ExitCode }
+          $sh = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLower()
+          "$sh  $setupExe" | Out-File -Encoding ascii "${setupExe}.sha256"
+
       - name: Upload desktop bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: afflux-${{ matrix.target }}
           path: |
             afflux-${{ matrix.target }}.*
+            Afflux-Setup-*.exe*
+            afflux_*_amd64.deb*
 
   publish:
     name: Publish GitHub Release

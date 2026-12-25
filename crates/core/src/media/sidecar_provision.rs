@@ -807,12 +807,16 @@ fn build_adaptive_headers(
     map
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_direct_track(
     stream_client: &Client,
     url: &str,
     headers: &reqwest::header::HeaderMap,
     credential_origin: &url::Url,
     dest_path: &Path,
+    shared_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    offset: u64,
+    progress: Option<&AdaptiveProgressCb>,
 ) -> Result<u64, CoreError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -854,8 +858,10 @@ async fn stream_direct_track(
         )));
     }
     let mut file = fs::File::create(dest_path).await?;
+    let total_hint = resp.content_length().map(|len| len.saturating_add(offset));
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
+    let mut last_reported: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| CoreError::Internal(format!("track read error: {e}")))?;
         written = written.saturating_add(bytes.len() as u64);
@@ -863,9 +869,61 @@ async fn stream_direct_track(
             return Err(CoreError::InvalidRequest("track exceeds size limit".into()));
         }
         file.write_all(&bytes).await?;
+        let total_done = offset.saturating_add(written);
+        shared_bytes.fetch_max(total_done, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cb) = &progress
+            && written.saturating_sub(last_reported) >= 256 * 1024
+        {
+            last_reported = written;
+            cb(total_done, total_hint);
+        }
+    }
+    let final_done = offset.saturating_add(written);
+    shared_bytes.fetch_max(final_done, std::sync::atomic::Ordering::Relaxed);
+    if let Some(cb) = &progress {
+        cb(final_done, total_hint);
     }
     file.flush().await?;
     Ok(written)
+}
+
+/// Optional live progress callback invoked as adaptive segments finish:
+/// `(downloaded_bytes, estimated_total_bytes)`.
+pub type AdaptiveProgressCb = std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Computes the sanitized final output filename for an adaptive request.
+pub fn adaptive_output_filename(req: &AdaptiveDownloadRequest) -> String {
+    pick_adaptive_output_name(req, req.audio_only && req.audio_url.is_none())
+}
+
+fn make_seg_progress_cb(
+    shared_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    offset: u64,
+    cb: Option<AdaptiveProgressCb>,
+) -> Option<std::sync::Arc<impl Fn(crate::media::SegmentDownloadProgress) + Send + Sync + 'static>>
+{
+    let cb = cb?;
+    Some(std::sync::Arc::new(
+        move |p: crate::media::SegmentDownloadProgress| {
+            let total_done = offset.saturating_add(p.downloaded_bytes);
+            let monotonic_done = shared_bytes
+                .fetch_max(total_done, std::sync::atomic::Ordering::Relaxed)
+                .max(total_done);
+            let est_total = if p.completed_segments > 0 && p.total_segments > p.completed_segments {
+                Some(
+                    p.downloaded_bytes
+                        .saturating_mul(p.total_segments as u64)
+                        .checked_div(p.completed_segments as u64)
+                        .unwrap_or(0)
+                        .saturating_add(offset)
+                        .max(monotonic_done),
+                )
+            } else {
+                None
+            };
+            cb(monotonic_done, est_total);
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,6 +937,8 @@ async fn download_track_source(
     audio_only_hint: bool,
     work_dir: &Path,
     tag: &str,
+    shared_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    progress: Option<AdaptiveProgressCb>,
 ) -> Result<(PathBuf, Option<PathBuf>, bool), CoreError> {
     use crate::media::dash::{DashManifest, parse_mpd, select_dash_tracks};
     use crate::media::hls::{HlsMediaType, HlsPlaylist, parse_m3u8, select_variant};
@@ -891,12 +951,16 @@ async fn download_track_source(
 
     if !is_hls && !is_dash {
         let dest = work_dir.join(format!("{tag}.bin"));
+        let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
         stream_direct_track(
             stream_client,
             parsed.as_str(),
             headers,
             credential_origin,
             &dest,
+            &shared_bytes,
+            offset,
+            progress.as_ref(),
         )
         .await?;
         return Ok((dest, None, audio_only_hint));
@@ -910,6 +974,8 @@ async fn download_track_source(
         match playlist {
             HlsPlaylist::Media(media) => {
                 let dest = work_dir.join(format!("{tag}.ts"));
+                let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                let seg_cb = make_seg_progress_cb(shared_bytes, offset, progress);
                 crate::media::hls::download_hls_playlist(
                     client,
                     cfg,
@@ -917,7 +983,7 @@ async fn download_track_source(
                     &work_dir.join(format!("{tag}-segs")),
                     &dest,
                     Some(credential_origin),
-                    None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                    seg_cb,
                 )
                 .await?;
                 Ok((dest, None, audio_only_hint))
@@ -946,6 +1012,8 @@ async fn download_track_source(
                     ));
                 };
                 let v_dest = work_dir.join(format!("{tag}-video.ts"));
+                let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                let v_cb = make_seg_progress_cb(shared_bytes.clone(), offset, progress.clone());
                 crate::media::hls::download_hls_playlist(
                     client,
                     cfg,
@@ -953,7 +1021,7 @@ async fn download_track_source(
                     &work_dir.join(format!("{tag}-vsegs")),
                     &v_dest,
                     Some(credential_origin),
-                    None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                    v_cb,
                 )
                 .await?;
 
@@ -988,6 +1056,8 @@ async fn download_track_source(
                             parse_m3u8(&a_text, a_final_url.as_str())?
                         {
                             let a_path = work_dir.join(format!("{tag}-audio.ts"));
+                            let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                            let a_cb = make_seg_progress_cb(shared_bytes, offset, progress);
                             crate::media::hls::download_hls_playlist(
                                 client,
                                 cfg,
@@ -995,7 +1065,7 @@ async fn download_track_source(
                                 &work_dir.join(format!("{tag}-asegs")),
                                 &a_path,
                                 Some(credential_origin),
-                                None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                                a_cb,
                             )
                             .await?;
                             audio_dest = Some(a_path);
@@ -1024,6 +1094,8 @@ async fn download_track_source(
         } else {
             format!("{tag}-video.m4v")
         });
+        let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let v_cb = make_seg_progress_cb(shared_bytes.clone(), offset, progress.clone());
         crate::media::dash::download_dash_representation(
             client,
             cfg,
@@ -1031,7 +1103,7 @@ async fn download_track_source(
             &work_dir.join(format!("{tag}-vsegs")),
             &v_dest,
             Some(credential_origin),
-            None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+            v_cb,
         )
         .await?;
         let mut audio_dest = None;
@@ -1039,6 +1111,8 @@ async fn download_track_source(
             && let Some(audio_rep) = audio_opt
         {
             let a_dest = work_dir.join(format!("{tag}-audio.m4a"));
+            let offset = shared_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let a_cb = make_seg_progress_cb(shared_bytes, offset, progress);
             crate::media::dash::download_dash_representation(
                 client,
                 cfg,
@@ -1046,7 +1120,7 @@ async fn download_track_source(
                 &work_dir.join(format!("{tag}-asegs")),
                 &a_dest,
                 Some(credential_origin),
-                None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                a_cb,
             )
             .await?;
             audio_dest = Some(a_dest);
@@ -1143,6 +1217,15 @@ pub async fn download_and_mux_adaptive(
     mgr: &SidecarManager,
     req: &AdaptiveDownloadRequest,
 ) -> Result<PathBuf, CoreError> {
+    download_and_mux_adaptive_tracked(mgr, req, None).await
+}
+
+/// Same as [`download_and_mux_adaptive`], reporting live byte progress via `progress`.
+pub async fn download_and_mux_adaptive_tracked(
+    mgr: &SidecarManager,
+    req: &AdaptiveDownloadRequest,
+    progress: Option<AdaptiveProgressCb>,
+) -> Result<PathBuf, CoreError> {
     let _ = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
     let video_origin = validate_http_url(&req.video_url)?;
     let audio_origin = match &req.audio_url {
@@ -1174,6 +1257,7 @@ pub async fn download_and_mux_adaptive(
     let work_dir = req.output_dir.join(format!(".afflux-media-{unique}"));
     fs::create_dir_all(&work_dir).await?;
     let _guard = StagingDirGuard(work_dir.clone());
+    let shared_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let (video_path, auto_audio, effective_audio_only) = download_track_source(
         &video_client,
@@ -1185,6 +1269,8 @@ pub async fn download_and_mux_adaptive(
         req.audio_only,
         &work_dir,
         "main",
+        shared_bytes.clone(),
+        progress.clone(),
     )
     .await?;
 
@@ -1217,6 +1303,8 @@ pub async fn download_and_mux_adaptive(
             true,
             &work_dir,
             "audio",
+            shared_bytes,
+            progress,
         )
         .await?;
         Some(a_path)
