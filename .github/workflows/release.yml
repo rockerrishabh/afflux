@@ -195,5 +195,5 @@ jobs:
           else
             args=(--generate-notes --title "Afflux $tag" --notes "Stable release. Chromium extension ZIP is for unpacked loading; Firefox XPI is Mozilla AMO-signed (unlisted self-hosted) with auto-updates via updates.json.")
           fi
-          gh release create "$tag" dist/* "${args[@]}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" "${args[@]}"
 
