@@ -119,7 +119,7 @@ enum UiCmd {
         subtitles: Vec<MediaSubtitleSpec>,
         thumbnail_url: Option<String>,
     },
-    EnqueueMedia(String),
+    EnqueueMediaBatch(Vec<String>),
     ExtractPlaylist(String),
     RecordLiveStream {
         url: String,
@@ -1134,8 +1134,9 @@ fn main() {
                 return;
             }
             if let Some(win) = w.upgrade() {
-                for u in urls {
-                    let _ = enqueue(&tx, UiCmd::EnqueueMedia(u), Some(&win));
+                if !enqueue(&tx, UiCmd::EnqueueMediaBatch(urls), Some(&win)) {
+                    win.set_playlist_error("Command queue full — please retry.".into());
+                    return;
                 }
                 win.set_show_playlist_dialog(false);
                 win.set_show_media_dialog(false);
@@ -2358,18 +2359,20 @@ async fn ipc_worker(
                                 media_add_req_ids.insert(req_id);
                             }
                         }
-                        UiCmd::EnqueueMedia(url) => {
-                            let _ = send_req(
-                                &mut writer,
-                                &mut next_id,
-                                Command::EnqueueMedia(EnqueueMediaRequest {
-                                    url,
-                                    cookies: None,
-                                    referer: None,
-                                    user_agent: None,
-                                }),
-                            )
-                            .await;
+                        UiCmd::EnqueueMediaBatch(urls) => {
+                            for url in urls {
+                                let _ = send_req(
+                                    &mut writer,
+                                    &mut next_id,
+                                    Command::EnqueueMedia(EnqueueMediaRequest {
+                                        url,
+                                        cookies: None,
+                                        referer: None,
+                                        user_agent: None,
+                                    }),
+                                )
+                                .await;
+                            }
                         }
                         UiCmd::ExtractPlaylist(url) => {
                             playlist_req_id = send_req(

@@ -1802,9 +1802,17 @@ pub async fn download_and_mux_adaptive_cancellable(
         auto_audio
     };
 
-    // Fetch selected subtitles (best-effort, bounded 5 MiB each).
+    // Fetch selected subtitles (stop-aware, bounded count + aggregate byte budget).
+    const MAX_SUBTITLE_COUNT: usize = 16;
+    const MAX_SINGLE_SUBTITLE_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_TOTAL_SUBTITLE_BYTES: usize = 20 * 1024 * 1024;
+    let mut remaining_sub_budget = MAX_TOTAL_SUBTITLE_BYTES;
     let mut downloaded_subs: Vec<(PathBuf, String, String)> = Vec::new();
-    for (idx, sub) in req.subtitles.iter().enumerate() {
+    for (idx, sub) in req.subtitles.iter().take(MAX_SUBTITLE_COUNT).enumerate() {
+        if remaining_sub_budget == 0 {
+            tracing::warn!("subtitle aggregate byte budget reached; skipping remaining tracks");
+            break;
+        }
         let Ok(sub_url) = validate_http_url(&sub.url) else {
             continue;
         };
@@ -1826,8 +1834,27 @@ pub async fn download_and_mux_adaptive_cancellable(
             safe_lang
         };
         let sub_path = work_dir.join(format!("sub-{idx}-{lang}.{safe_ext}"));
-        match fetch_bounded_asset(&video_client, sub_url.as_str(), 5 * 1024 * 1024).await {
+        let cap = remaining_sub_budget.min(MAX_SINGLE_SUBTITLE_BYTES);
+        let fetched = tokio::select! {
+            res = fetch_bounded_asset(&video_client, sub_url.as_str(), cap) => res,
+            sig = wait_stop_signal(stop_rx.as_mut()) => {
+                if sig == crate::ControlSignal::Cancel {
+                    guard.cleanup().await;
+                    return Err(CoreError::Internal("canceled".into()));
+                }
+                if is_persistent_stage {
+                    guard.disarm();
+                }
+                return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                    "paused".into()
+                } else {
+                    "daemon stopped before mux completed".into()
+                }));
+            }
+        };
+        match fetched {
             Ok(bytes) if !bytes.is_empty() => {
+                remaining_sub_budget = remaining_sub_budget.saturating_sub(bytes.len());
                 if fs::write(&sub_path, &bytes).await.is_ok() {
                     downloaded_subs.push((sub_path, lang, safe_ext.to_string()));
                 }
@@ -1839,20 +1866,52 @@ pub async fn download_and_mux_adaptive_cancellable(
         }
     }
 
-    // Fetch optional thumbnail (best-effort, bounded 10 MiB; never fail the video).
+    // Fetch optional thumbnail (stop-aware, bounded 10 MiB, sniff JPEG/PNG magic bytes;
+    // unsupported formats like WebP or fetch errors are skipped without failing the video).
     let thumbnail_path = if let Some(ref thumb_raw) = req.thumbnail_url {
         match validate_http_url(thumb_raw) {
             Ok(thumb_url) => {
-                let ext = if thumb_url.path().to_ascii_lowercase().ends_with(".png") {
-                    "png"
-                } else {
-                    "jpg"
+                let fetched = tokio::select! {
+                    res = fetch_bounded_asset(&video_client, thumb_url.as_str(), 10 * 1024 * 1024) => res,
+                    sig = wait_stop_signal(stop_rx.as_mut()) => {
+                        if sig == crate::ControlSignal::Cancel {
+                            guard.cleanup().await;
+                            return Err(CoreError::Internal("canceled".into()));
+                        }
+                        if is_persistent_stage {
+                            guard.disarm();
+                        }
+                        return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                            "paused".into()
+                        } else {
+                            "daemon stopped before mux completed".into()
+                        }));
+                    }
                 };
-                let t_path = work_dir.join(format!("thumb.{ext}"));
-                match fetch_bounded_asset(&video_client, thumb_url.as_str(), 10 * 1024 * 1024).await
-                {
-                    Ok(bytes) if !bytes.is_empty() && fs::write(&t_path, &bytes).await.is_ok() => {
-                        Some(t_path)
+                match fetched {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let sniffed_ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                            Some("jpg")
+                        } else if bytes
+                            .starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'])
+                        {
+                            Some("png")
+                        } else {
+                            None
+                        };
+                        if let Some(ext) = sniffed_ext {
+                            let t_path = work_dir.join(format!("thumb.{ext}"));
+                            if fs::write(&t_path, &bytes).await.is_ok() {
+                                Some(t_path)
+                            } else {
+                                None
+                            }
+                        } else {
+                            tracing::warn!(
+                                "thumbnail format unsupported for embed (only JPEG/PNG); skipping"
+                            );
+                            None
+                        }
                     }
                     Ok(_) => None,
                     Err(e) => {
@@ -1885,22 +1944,32 @@ pub async fn download_and_mux_adaptive_cancellable(
     } else {
         Vec::new()
     };
-    let mux_res = run_ffmpeg_mux_cancellable(
-        mgr,
-        &MuxRequest {
-            video_path,
-            audio_path,
-            subtitles: mux_subs,
-            thumbnail_path,
-            title: req.filename.clone(),
-            artist: None,
-            output_path: staged_out.clone(),
-            overwrite: true,
-            audio_only: final_audio_only,
-        },
-        stop_rx.as_mut(),
-    )
-    .await;
+    let has_thumb = thumbnail_path.is_some();
+    let mux_req = MuxRequest {
+        video_path,
+        audio_path,
+        subtitles: mux_subs,
+        thumbnail_path,
+        title: req.filename.clone(),
+        artist: None,
+        output_path: staged_out.clone(),
+        overwrite: true,
+        audio_only: final_audio_only,
+    };
+    let mut mux_res = run_ffmpeg_mux_cancellable(mgr, &mux_req, stop_rx.as_mut()).await;
+    // Best-effort thumbnail retry: if mux fails with a thumbnail attached and no stop signal
+    // arrived, retry once without the thumbnail so cover-art quirks never fail the video.
+    if mux_res.is_err()
+        && has_thumb
+        && stop_rx
+            .as_ref()
+            .is_none_or(|r| *r.borrow() == crate::ControlSignal::Run)
+    {
+        tracing::warn!("ffmpeg mux failed with thumbnail attached; retrying without thumbnail");
+        let mut fallback = mux_req;
+        fallback.thumbnail_path = None;
+        mux_res = run_ffmpeg_mux_cancellable(mgr, &fallback, stop_rx.as_mut()).await;
+    }
     if let Err(err) = mux_res {
         let sig = stop_rx.as_ref().map(|r| *r.borrow());
         if sig == Some(crate::ControlSignal::Cancel) {
@@ -1909,6 +1978,24 @@ pub async fn download_and_mux_adaptive_cancellable(
             guard.disarm();
         }
         return Err(err);
+    }
+
+    // Re-check control signal right before publishing so a late Cancel/Pause never publishes.
+    if let Some(sig) = stop_rx.as_ref().map(|r| *r.borrow())
+        && sig != crate::ControlSignal::Run
+    {
+        if sig == crate::ControlSignal::Cancel {
+            guard.cleanup().await;
+            return Err(CoreError::Internal("canceled".into()));
+        }
+        if is_persistent_stage {
+            guard.disarm();
+        }
+        return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+            "paused".into()
+        } else {
+            "daemon stopped before publish".into()
+        }));
     }
 
     let published = publish_no_replace(&req.output_dir, &staged_out, &desired_name);
@@ -1936,7 +2023,7 @@ async fn fetch_bounded_asset(
     url: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CoreError> {
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -1952,14 +2039,18 @@ async fn fetch_bounded_asset(
     {
         return Err(CoreError::InvalidRequest("asset exceeds size limit".into()));
     }
-    let bytes = resp
-        .bytes()
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| CoreError::from_reqwest(&e))?;
-    if bytes.len() > max_bytes {
-        return Err(CoreError::InvalidRequest("asset exceeds size limit".into()));
+        .map_err(|e| CoreError::from_reqwest(&e))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::InvalidRequest("asset exceeds size limit".into()));
+        }
+        out.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 /// Opt-outable GitHub Releases latest-version check result (no telemetry).
@@ -2419,5 +2510,36 @@ mod tests {
         let (retained, truncated) = read_drain_bounded(data.as_slice(), 1024).await.unwrap();
         assert_eq!(retained.len(), 1024);
         assert!(truncated);
+    }
+
+    #[tokio::test]
+    async fn fetch_bounded_asset_rejects_oversized_chunked_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      400\r\n",
+                )
+                .await;
+            let _ = sock.write_all(&vec![b'a'; 1024]).await;
+            let _ = sock.write_all(b"\r\n400\r\n").await;
+            let _ = sock.write_all(&vec![b'b'; 1024]).await;
+            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let client = Client::new();
+        let err = fetch_bounded_asset(&client, &format!("http://{addr}/big.vtt"), 1500)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::InvalidRequest);
     }
 }

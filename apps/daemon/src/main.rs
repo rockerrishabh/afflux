@@ -13,13 +13,14 @@ use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
 };
 use afflux_core::{
-    AdaptiveAuthState, AdaptiveSubtitleSpec, AddDownloadOptions, AuthBlob, CategoryRecord,
-    ControlSignal, CoreError, DbDurability, DownloadEngine, DownloadRecord,
-    DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
-    OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction, PowerExecutor, QueueRecord,
-    RefreshLinkRequest, ScheduleEndAction, ScheduleRecord, ScheduleStartAction, SlotScheduler,
-    current_local_weekday_minute, delete_os_proxy_secret, execute_non_power_action,
-    is_schedule_active, load_os_proxy_secret, redact_urls_in_text, save_os_proxy_secret,
+    AdaptiveAuthState, AdaptivePauseOutcome, AdaptiveResumeStart, AdaptiveSubtitleSpec,
+    AddDownloadOptions, AuthBlob, CategoryRecord, ControlSignal, CoreError, DbDurability,
+    DownloadEngine, DownloadRecord, DownloadState as CoreState, EngineConfig, EngineEvent,
+    ErrorCode as CoreErrorCode, OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction,
+    PowerExecutor, QueueRecord, RefreshLinkRequest, ScheduleEndAction, ScheduleRecord,
+    ScheduleStartAction, SlotScheduler, current_local_weekday_minute, delete_os_proxy_secret,
+    execute_non_power_action, is_schedule_active, load_os_proxy_secret, redact_urls_in_text,
+    save_os_proxy_secret,
 };
 use afflux_ipc::{
     CategoryInfo, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus,
@@ -679,7 +680,7 @@ async fn main() {
     if let Ok(adapt_ids) = engine.list_adaptive_ids(false).await {
         let mut resumed_adapt = 0usize;
         for aid in adapt_ids {
-            if let Ok(true) = resume_adaptive_download(
+            match resume_adaptive_download(
                 aid,
                 &engine,
                 &settings_state,
@@ -688,7 +689,15 @@ async fn main() {
             )
             .await
             {
-                resumed_adapt += 1;
+                Ok(true) => resumed_adapt += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        id = aid,
+                        error = %redact_urls_in_text(&err.to_string()),
+                        "Failed to auto-resume interrupted adaptive download"
+                    );
+                }
             }
         }
         if resumed_adapt > 0 {
@@ -700,6 +709,8 @@ async fn main() {
     {
         let eng_sched = engine.clone();
         let sst_sched = settings_state.clone();
+        let sc_dir_sched = sidecar_dir.clone();
+        let sched_slot = adaptive_scheduler.clone();
         tokio::spawn(async move {
             #[derive(PartialEq, Eq)]
             struct ActiveSchedMeta {
@@ -759,7 +770,13 @@ async fn main() {
                                     let _ = eng_sched.resume_queue(qid).await;
                                 }
                                 None => {
-                                    let _ = eng_sched.resume_all().await;
+                                    let _ = resume_all_including_adaptive(
+                                        &eng_sched,
+                                        &sst_sched,
+                                        &sc_dir_sched,
+                                        &sched_slot,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1888,24 +1905,9 @@ async fn process_envelope(
             Err(err) => Some(map_core_err(id, err)),
         },
         Command::ResumeAll => {
-            let res = engine.resume_all().await;
-            if let Ok(adapt_ids) = engine.list_adaptive_ids(true).await {
-                for aid in adapt_ids {
-                    if let Ok(Some(rec)) = engine.get(aid).await
-                        && rec.state == CoreState::Paused
-                    {
-                        let _ = resume_adaptive_download(
-                            aid,
-                            engine,
-                            settings,
-                            sidecar_dir,
-                            adaptive_scheduler,
-                        )
-                        .await;
-                    }
-                }
-            }
-            match res {
+            match resume_all_including_adaptive(engine, settings, sidecar_dir, adaptive_scheduler)
+                .await
+            {
                 Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
                 Err(err) => Some(map_core_err(id, err)),
             }
@@ -2416,6 +2418,31 @@ async fn save_adaptive_resume_blob(
     engine.save_adaptive_auth(dl_id, blob).await
 }
 
+async fn resume_all_including_adaptive(
+    engine: &DownloadEngine,
+    settings: &SettingsState,
+    sidecar_dir: &Path,
+    scheduler: &SlotScheduler,
+) -> Result<(), CoreError> {
+    let res = engine.resume_all().await;
+    if let Ok(adapt_ids) = engine.list_adaptive_ids(true).await {
+        for aid in adapt_ids {
+            if let Ok(Some(rec)) = engine.get(aid).await
+                && rec.state == CoreState::Paused
+                && let Err(err) =
+                    resume_adaptive_download(aid, engine, settings, sidecar_dir, scheduler).await
+            {
+                tracing::warn!(
+                    id = aid,
+                    error = %redact_urls_in_text(&err.to_string()),
+                    "Failed to resume paused adaptive download"
+                );
+            }
+        }
+    }
+    res
+}
+
 async fn resume_adaptive_download(
     dl_id: u64,
     engine: &DownloadEngine,
@@ -2423,32 +2450,47 @@ async fn resume_adaptive_download(
     sidecar_dir: &Path,
     scheduler: &SlotScheduler,
 ) -> Result<bool, CoreError> {
-    let mgr = open_local_sidecar_manager(sidecar_dir)?;
-    let _ = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
+    let mgr = match open_local_sidecar_manager(sidecar_dir) {
+        Ok(m) => m,
+        Err(err) => {
+            let msg = err.to_string();
+            engine.finish_adaptive_job(dl_id, Err(err), false).await;
+            return Err(CoreError::ExtractorUnavailable(msg));
+        }
+    };
+    if let Err(err) = mgr.resolve_verified(SidecarKind::Ffmpeg) {
+        let msg = err.to_string();
+        engine.finish_adaptive_job(dl_id, Err(err), false).await;
+        return Err(CoreError::ExtractorUnavailable(msg));
+    }
     let Some(blob) = engine.load_adaptive_auth(dl_id).await? else {
+        let msg = "adaptive credentials unavailable after restart; re-add the stream";
         engine
             .finish_adaptive_job(
                 dl_id,
                 Err(CoreError::ExpiredLink {
                     status: 401,
-                    message: "adaptive credentials unavailable after restart; re-add the stream"
-                        .into(),
+                    message: msg.into(),
                 }),
                 false,
             )
             .await;
         return Err(CoreError::ExpiredLink {
             status: 401,
-            message: "adaptive credentials unavailable after restart; re-add the stream".into(),
+            message: msg.into(),
         });
     };
     let Some(adapt) = blob.adaptive else {
-        return Err(CoreError::InvalidRequest(
-            "download has no adaptive resume state".into(),
-        ));
+        let msg = "adaptive resume state missing (legacy job); please re-add the stream";
+        engine
+            .finish_adaptive_job(dl_id, Err(CoreError::InvalidRequest(msg.into())), false)
+            .await;
+        return Err(CoreError::InvalidRequest(msg.into()));
     };
-    let Some((rec, cancel_rx)) = engine.begin_adaptive_resume(dl_id).await? else {
-        return Ok(false);
+    let (rec, cancel_rx) = match engine.begin_adaptive_resume(dl_id).await? {
+        AdaptiveResumeStart::Started(rec, rx) => (rec, rx),
+        AdaptiveResumeStart::Deferred => return Ok(true),
+        AdaptiveResumeStart::NotEligible => return Ok(false),
     };
     let out_dir = PathBuf::from(&rec.output_dir);
     let adaptive_req = AdaptiveDownloadRequest {
@@ -2482,94 +2524,125 @@ async fn spawn_adaptive_worker(
     eng: DownloadEngine,
     mgr: afflux_core::media::extractor::SidecarManager,
     scheduler: SlotScheduler,
-    adaptive_req: AdaptiveDownloadRequest,
+    mut adaptive_req: AdaptiveDownloadRequest,
     mut cancel_rx: watch::Receiver<ControlSignal>,
 ) {
-    let host_for_slot = url::Url::parse(&adaptive_req.video_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "adaptive".into());
-    let _permit = tokio::select! {
-        p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
-        sig = wait_control_stop(&mut cancel_rx) => {
-            if sig == ControlSignal::Pause {
-                eng.pause_adaptive_finished(dl_id).await;
-            } else {
-                eng.finish_adaptive_job(
-                    dl_id,
-                    Err(CoreError::Internal(if sig == ControlSignal::Cancel {
-                        "canceled".into()
-                    } else {
-                        "daemon stopped before mux completed".into()
-                    })),
-                    sig == ControlSignal::Cancel,
-                )
-                .await;
+    loop {
+        let host_for_slot = url::Url::parse(&adaptive_req.video_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "adaptive".into());
+        let _permit = tokio::select! {
+            p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
+            sig = wait_control_stop(&mut cancel_rx) => {
+                if sig == ControlSignal::Pause {
+                    match eng.pause_adaptive_finished(dl_id).await {
+                        AdaptivePauseOutcome::ResumePending => {
+                            if let Ok(AdaptiveResumeStart::Started(_, rx)) =
+                                eng.begin_adaptive_resume(dl_id).await
+                            {
+                                cancel_rx = rx;
+                                continue;
+                            }
+                        }
+                        AdaptivePauseOutcome::Paused | AdaptivePauseOutcome::Canceled => {}
+                    }
+                } else {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::Internal(if sig == ControlSignal::Cancel {
+                            "canceled".into()
+                        } else {
+                            "daemon stopped before mux completed".into()
+                        })),
+                        sig == ControlSignal::Cancel,
+                    )
+                    .await;
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
 
-    let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-    let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
-        Arc::new(move |done, total| {
-            let _ = prog_tx.send((done, total));
+        let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+        let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
+            Arc::new(move |done, total| {
+                let _ = prog_tx.send((done, total));
+            });
+        let eng_prog = eng.clone();
+        let prog_task = tokio::spawn(async move {
+            let mut last_bytes = 0u64;
+            let mut last_at = std::time::Instant::now();
+            while prog_rx.changed().await.is_ok() {
+                let (done, total) = *prog_rx.borrow_and_update();
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last_at).as_secs_f64();
+                if dt < 0.25 && done > last_bytes {
+                    continue;
+                }
+                let speed = if dt > 0.0 && done >= last_bytes {
+                    ((done - last_bytes) as f64 / dt) as u64
+                } else {
+                    0
+                };
+                last_bytes = done;
+                last_at = now;
+                eng_prog
+                    .report_adaptive_progress(dl_id, done, total, speed)
+                    .await;
+            }
         });
-    let eng_prog = eng.clone();
-    let prog_task = tokio::spawn(async move {
-        let mut last_bytes = 0u64;
-        let mut last_at = std::time::Instant::now();
-        while prog_rx.changed().await.is_ok() {
-            let (done, total) = *prog_rx.borrow_and_update();
-            let now = std::time::Instant::now();
-            let dt = now.duration_since(last_at).as_secs_f64();
-            if dt < 0.25 && done > last_bytes {
-                continue;
+
+        let limiter = Some(eng.global_limiter());
+        let result = download_and_mux_adaptive_cancellable(
+            &mgr,
+            &adaptive_req,
+            Some(cb),
+            limiter,
+            Some(cancel_rx.clone()),
+        )
+        .await;
+        let sig = *cancel_rx.borrow();
+        prog_task.abort();
+
+        if result.is_err() && sig == ControlSignal::Pause {
+            match eng.pause_adaptive_finished(dl_id).await {
+                AdaptivePauseOutcome::ResumePending => {
+                    if let Ok(AdaptiveResumeStart::Started(_, rx)) =
+                        eng.begin_adaptive_resume(dl_id).await
+                    {
+                        cancel_rx = rx;
+                        adaptive_req.stage_dir =
+                            Some(adaptive_staging_dir(&adaptive_req.output_dir, dl_id));
+                        continue;
+                    }
+                    return;
+                }
+                AdaptivePauseOutcome::Paused => {
+                    tracing::info!(
+                        id = dl_id,
+                        "adaptive media download paused (staging preserved)"
+                    );
+                    return;
+                }
+                AdaptivePauseOutcome::Canceled => {
+                    tracing::info!(id = dl_id, "adaptive media download canceled while pausing");
+                    return;
+                }
             }
-            let speed = if dt > 0.0 && done >= last_bytes {
-                ((done - last_bytes) as f64 / dt) as u64
-            } else {
-                0
-            };
-            last_bytes = done;
-            last_at = now;
-            eng_prog
-                .report_adaptive_progress(dl_id, done, total, speed)
-                .await;
         }
-    });
-
-    let limiter = Some(eng.global_limiter());
-    let result = download_and_mux_adaptive_cancellable(
-        &mgr,
-        &adaptive_req,
-        Some(cb),
-        limiter,
-        Some(cancel_rx.clone()),
-    )
-    .await;
-    let sig = *cancel_rx.borrow();
-    prog_task.abort();
-
-    if result.is_err() && sig == ControlSignal::Pause {
-        tracing::info!(
-            id = dl_id,
-            "adaptive media download paused (staging preserved)"
-        );
-        eng.pause_adaptive_finished(dl_id).await;
+        let canceled = result.is_err() && sig == ControlSignal::Cancel;
+        match &result {
+            Ok(out) => tracing::info!(id = dl_id, path = %out.display(), "adaptive media muxed"),
+            Err(_) if canceled => tracing::info!(id = dl_id, "adaptive media download canceled"),
+            Err(err) => tracing::warn!(
+                id = dl_id,
+                error = %redact_urls_in_text(&err.to_string()),
+                "adaptive media download failed"
+            ),
+        }
+        eng.finish_adaptive_job(dl_id, result, canceled).await;
         return;
     }
-    let canceled = result.is_err() && sig == ControlSignal::Cancel;
-    match &result {
-        Ok(out) => tracing::info!(id = dl_id, path = %out.display(), "adaptive media muxed"),
-        Err(_) if canceled => tracing::info!(id = dl_id, "adaptive media download canceled"),
-        Err(err) => tracing::warn!(
-            id = dl_id,
-            error = %redact_urls_in_text(&err.to_string()),
-            "adaptive media download failed"
-        ),
-    }
-    eng.finish_adaptive_job(dl_id, result, canceled).await;
 }
 
 fn shutdown_to_control(mut shut_rx: watch::Receiver<bool>) -> watch::Receiver<ControlSignal> {

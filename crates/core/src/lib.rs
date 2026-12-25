@@ -29,8 +29,8 @@ pub use db::{
 };
 pub use disk::{available_disk_bytes, ensure_disk_space};
 pub use engine::{
-    AddDownloadOptions, ControlSignal, DownloadEngine, EngineConfig, EngineEvent,
-    RefreshLinkRequest,
+    AdaptivePauseOutcome, AdaptiveResumeStart, AddDownloadOptions, ControlSignal, DownloadEngine,
+    EngineConfig, EngineEvent, RefreshLinkRequest,
 };
 pub use error::{CoreError, ErrorCode};
 pub use http_parse::{

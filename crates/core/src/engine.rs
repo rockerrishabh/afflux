@@ -178,6 +178,21 @@ pub enum ControlSignal {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptivePauseOutcome {
+    Paused,
+    Canceled,
+    ResumePending,
+}
+
+#[derive(Debug)]
+pub enum AdaptiveResumeStart {
+    Started(Box<DownloadRecord>, watch::Receiver<ControlSignal>),
+    /// The existing worker is still pausing; it will relaunch on pause completion.
+    Deferred,
+    NotEligible,
+}
+
 #[derive(Clone)]
 pub struct DownloadEngine {
     inner: Arc<EngineInner>,
@@ -822,25 +837,58 @@ impl DownloadEngine {
     }
 
     /// Marks an adaptive job `Paused` after its task stops cleanly, retaining `.afflux-stage-{id}`.
-    pub async fn pause_adaptive_finished(&self, id: u64) {
-        self.inner.active.lock().await.remove(&id);
+    /// Holds `active` across the check so a racing `Cancel` or immediate `Resume` is never lost.
+    pub async fn pause_adaptive_finished(&self, id: u64) -> AdaptivePauseOutcome {
+        let mut active = self.inner.active.lock().await;
+        let last_sig = active.remove(&id).map(|tx| *tx.borrow());
+        let resume_pending = self
+            .inner
+            .resume_requested
+            .lock()
+            .map(|mut s| s.remove(&id))
+            .unwrap_or(false);
+        if last_sig == Some(ControlSignal::Cancel) {
+            if let Ok(Some(rec)) = self.inner.db.get_download(id).await {
+                let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            self.inner.auth.evict(id);
+            let _ = self
+                .inner
+                .db
+                .set_state(id, DownloadState::Canceled, None, None)
+                .await;
+            drop(active);
+            self.emit_state(id, DownloadState::Canceled, None, None);
+            return AdaptivePauseOutcome::Canceled;
+        }
+        if resume_pending {
+            drop(active);
+            return AdaptivePauseOutcome::ResumePending;
+        }
         let _ = self
             .inner
             .db
             .set_state(id, DownloadState::Paused, None, None)
             .await;
+        drop(active);
         self.emit_state(id, DownloadState::Paused, None, None);
+        AdaptivePauseOutcome::Paused
     }
 
     /// Transitions a paused or failed/interrupted adaptive job back into active execution,
-    /// returning its DB record and a fresh control channel.
-    pub async fn begin_adaptive_resume(
-        &self,
-        id: u64,
-    ) -> Result<Option<(DownloadRecord, watch::Receiver<ControlSignal>)>, CoreError> {
+    /// returning its DB record and a fresh control channel. If the existing worker is still
+    /// pausing, records a deferred resume request instead of silently dropping it.
+    pub async fn begin_adaptive_resume(&self, id: u64) -> Result<AdaptiveResumeStart, CoreError> {
         let mut active = self.inner.active.lock().await;
-        if active.contains_key(&id) {
-            return Ok(None);
+        if let Some(tx) = active.get(&id) {
+            if *tx.borrow() == ControlSignal::Pause {
+                if let Ok(mut pending) = self.inner.resume_requested.lock() {
+                    pending.insert(id);
+                }
+                return Ok(AdaptiveResumeStart::Deferred);
+            }
+            return Ok(AdaptiveResumeStart::NotEligible);
         }
         let rec = self
             .inner
@@ -854,7 +902,7 @@ impl DownloadEngine {
                 DownloadState::Completed | DownloadState::Canceled
             )
         {
-            return Ok(None);
+            return Ok(AdaptiveResumeStart::NotEligible);
         }
         self.inner
             .db
@@ -864,18 +912,27 @@ impl DownloadEngine {
         active.insert(id, tx);
         drop(active);
         self.emit_state(id, DownloadState::Downloading, None, None);
-        Ok(Some((rec, rx)))
+        Ok(AdaptiveResumeStart::Started(Box::new(rec), rx))
     }
 
     /// Finalizes a tracked adaptive job (`Completed`, `Canceled`, or `Failed`).
+    /// Holds `active` when checking the terminal signal so a racing `Cancel` always wins.
     pub async fn finish_adaptive_job(
         &self,
         id: u64,
         result: Result<PathBuf, CoreError>,
         canceled: bool,
     ) {
-        self.inner.active.lock().await.remove(&id);
-        if canceled {
+        let mut active = self.inner.active.lock().await;
+        let last_sig = active.remove(&id).map(|tx| *tx.borrow());
+        if let Ok(mut pending) = self.inner.resume_requested.lock() {
+            pending.remove(&id);
+        }
+        let effective_canceled = canceled || last_sig == Some(ControlSignal::Cancel);
+        if effective_canceled {
+            if let Ok(ref path) = result {
+                let _ = std::fs::remove_file(path);
+            }
             if let Ok(Some(rec)) = self.inner.db.get_download(id).await {
                 let stage = Path::new(&rec.output_dir).join(format!(".afflux-stage-{id}"));
                 let _ = std::fs::remove_dir_all(stage);
@@ -886,6 +943,7 @@ impl DownloadEngine {
                 .db
                 .set_state(id, DownloadState::Canceled, None, None)
                 .await;
+            drop(active);
             self.emit_state(id, DownloadState::Canceled, None, None);
             return;
         }
@@ -903,6 +961,7 @@ impl DownloadEngine {
                     .db
                     .mark_completed(id, final_str.clone(), total)
                     .await;
+                drop(active);
                 let _ = self.inner.events.send(EngineEvent::Completed {
                     id,
                     total_bytes: total,
@@ -917,6 +976,7 @@ impl DownloadEngine {
                     .db
                     .set_state(id, DownloadState::Failed, Some(code), Some(msg.clone()))
                     .await;
+                drop(active);
                 self.emit_state(id, DownloadState::Failed, Some(code), Some(msg));
             }
         }
@@ -2876,5 +2936,66 @@ mod tests {
                 rec.segments
             );
         }
+    }
+
+    #[tokio::test]
+    async fn adaptive_cancel_beats_pause_and_resume_defers_while_pausing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(dir.path().join("data"), dir.path().join("out"));
+        let engine = DownloadEngine::open_with_auth(
+            cfg,
+            AuthStore::from_provider(&crate::auth::MemoryKeyProvider::random().unwrap()),
+        )
+        .unwrap();
+
+        // Case 1: Pause followed immediately by Cancel -> pause_adaptive_finished yields Canceled.
+        let (id1, _rx1) = engine
+            .register_adaptive_job(
+                "https://example.com/1",
+                "one.mp4",
+                &dir.path().join("out"),
+                false,
+            )
+            .await
+            .unwrap();
+        let stage1 = dir.path().join("out").join(format!(".afflux-stage-{id1}"));
+        std::fs::create_dir_all(&stage1).unwrap();
+        engine.pause(id1).await.unwrap();
+        engine.cancel(id1).await.unwrap();
+        assert_eq!(
+            engine.pause_adaptive_finished(id1).await,
+            AdaptivePauseOutcome::Canceled
+        );
+        assert_eq!(
+            engine.get(id1).await.unwrap().unwrap().state,
+            DownloadState::Canceled
+        );
+        assert!(!stage1.exists());
+
+        // Case 2: Pause followed immediately by Resume -> Deferred, then ResumePending.
+        let (id2, _rx2) = engine
+            .register_adaptive_job(
+                "https://example.com/2",
+                "two.mp4",
+                &dir.path().join("out"),
+                false,
+            )
+            .await
+            .unwrap();
+        engine.pause(id2).await.unwrap();
+        assert!(matches!(
+            engine.begin_adaptive_resume(id2).await.unwrap(),
+            AdaptiveResumeStart::Deferred
+        ));
+        assert_eq!(
+            engine.pause_adaptive_finished(id2).await,
+            AdaptivePauseOutcome::ResumePending
+        );
+        assert!(matches!(
+            engine.begin_adaptive_resume(id2).await.unwrap(),
+            AdaptiveResumeStart::Started(_, _)
+        ));
+
+        engine.shutdown().await;
     }
 }
