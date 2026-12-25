@@ -351,13 +351,13 @@ mod linux_tray {
             vec![
                 StandardItem {
                     label: "Open Afflux".into(),
-                    activate: Box::new(|_| launch_desktop()),
+                    activate: Box::new(|_, _| launch_desktop()),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Add URL from Clipboard".into(),
-                    activate: Box::new(move |_| {
+                    activate: Box::new(move |_, _| {
                         if let Some(raw) = read_linux_clipboard_text()
                             && let Some(url) = extract_clipboard_http_url(&raw)
                         {
@@ -372,7 +372,7 @@ mod linux_tray {
                 .into(),
                 StandardItem {
                     label: "Pause All".into(),
-                    activate: Box::new(move |_| {
+                    activate: Box::new(move |_, _| {
                         let ep = ep_pause.clone();
                         tokio::spawn(async move {
                             send_daemon_command(&ep, Command::PauseAll).await;
@@ -383,7 +383,7 @@ mod linux_tray {
                 .into(),
                 StandardItem {
                     label: "Resume All".into(),
-                    activate: Box::new(move |_| {
+                    activate: Box::new(move |_, _| {
                         let ep = ep_resume.clone();
                         tokio::spawn(async move {
                             send_daemon_command(&ep, Command::ResumeAll).await;
@@ -394,7 +394,7 @@ mod linux_tray {
                 .into(),
                 StandardItem {
                     label: "Quit".into(),
-                    activate: Box::new(|_| std::process::exit(0)),
+                    activate: Box::new(|_, _| std::process::exit(0)),
                     ..Default::default()
                 }
                 .into(),
