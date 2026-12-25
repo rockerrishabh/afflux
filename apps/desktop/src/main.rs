@@ -23,18 +23,30 @@ mod ui {
     slint::include_modules!();
 }
 
-use ui::{DownloadRow, MainWindow};
+use ui::{DownloadRow, MainWindow, MediaTrackRow, SegmentBar, SidecarRow};
 
 const SPARKLINE_LEN: usize = 40;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPrefs {
     dark_mode: bool,
+    #[serde(default)]
+    compact_mode: bool,
+    #[serde(default = "default_true")]
+    show_details: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { dark_mode: true }
+        Self {
+            dark_mode: true,
+            compact_mode: false,
+            show_details: true,
+        }
     }
 }
 
@@ -84,6 +96,9 @@ enum UiCmd {
     },
     FetchSettings,
     SaveSettings(DaemonSettings),
+    InstallSidecars,
+    CheckForUpdates,
+    ExtractMedia(String),
 }
 
 #[derive(Clone)]
@@ -175,6 +190,10 @@ fn main() {
     let prefs = load_prefs();
     let window = MainWindow::new().expect("create Slint MainWindow");
     window.set_dark_mode(prefs.dark_mode);
+    window.set_compact_mode(prefs.compact_mode);
+    window.set_show_details(prefs.show_details);
+    window.set_app_version(env!("CARGO_PKG_VERSION").into());
+    window.set_protocol_version_label(format!("IPC v{PROTOCOL_VERSION}").into());
 
     let view_state = Arc::new(Mutex::new(SharedViewState::default()));
     let check_updates_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -194,14 +213,46 @@ fn main() {
         })
         .expect("spawn IPC worker thread");
 
-    // Theme toggle
+    // Theme, density & details drawer toggles (persisted in ui-prefs.json)
     {
         let w = window.as_weak();
         window.on_toggle_theme(move || {
             if let Some(win) = w.upgrade() {
                 let next = !win.get_dark_mode();
                 win.set_dark_mode(next);
-                save_prefs(&UiPrefs { dark_mode: next });
+                save_prefs(&UiPrefs {
+                    dark_mode: next,
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_toggle_compact(move || {
+            if let Some(win) = w.upgrade() {
+                let next = !win.get_compact_mode();
+                win.set_compact_mode(next);
+                save_prefs(&UiPrefs {
+                    dark_mode: win.get_dark_mode(),
+                    compact_mode: next,
+                    show_details: win.get_show_details(),
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_toggle_details(move || {
+            if let Some(win) = w.upgrade() {
+                let next = !win.get_show_details();
+                win.set_show_details(next);
+                save_prefs(&UiPrefs {
+                    dark_mode: win.get_dark_mode(),
+                    compact_mode: win.get_compact_mode(),
+                    show_details: next,
+                });
             }
         });
     }
@@ -442,6 +493,72 @@ fn main() {
         });
     }
 
+    // Media Quality / Subtitle Picker modal
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_open_media_dialog(move |prefill_url| {
+            if let Some(win) = w.upgrade() {
+                let trimmed = prefill_url.trim().to_string();
+                win.set_media_url(trimmed.clone().into());
+                win.set_media_error(SharedString::default());
+                win.set_media_title(SharedString::default());
+                win.set_media_meta(SharedString::default());
+                win.set_media_subtitles(SharedString::default());
+                win.set_media_tracks(ModelRc::from(Rc::new(VecModel::default())));
+                win.set_media_loading(false);
+                win.set_show_media_dialog(true);
+                if !trimmed.is_empty() && win.get_connected() {
+                    win.set_media_loading(true);
+                    enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win));
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_extract_media(move |url| {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_media_error(SharedString::default());
+                win.set_media_title(SharedString::default());
+                win.set_media_meta(SharedString::default());
+                win.set_media_subtitles(SharedString::default());
+                win.set_media_tracks(ModelRc::from(Rc::new(VecModel::default())));
+                win.set_media_loading(true);
+                if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
+                    win.set_media_loading(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_download_media_track(move |track_url| {
+            let u = track_url.trim().to_string();
+            if u.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade()
+                && enqueue(
+                    &tx,
+                    UiCmd::AddDownload {
+                        url: u,
+                        filename: None,
+                    },
+                    Some(&win),
+                )
+            {
+                win.set_show_media_dialog(false);
+            }
+        });
+    }
+
     // Settings modal
     {
         let w = window.as_weak();
@@ -449,6 +566,7 @@ fn main() {
         window.on_open_settings_dialog(move || {
             if let Some(win) = w.upgrade() {
                 win.set_settings_note(SharedString::default());
+                win.set_settings_update_status(SharedString::default());
                 win.set_show_settings_dialog(true);
                 enqueue(&tx, UiCmd::FetchSettings, Some(&win));
             }
@@ -457,8 +575,31 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        window.on_install_sidecars(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_settings_sidecars_busy(true);
+                win.set_settings_sidecar_summary("Downloading and verifying sidecars...".into());
+                if !enqueue(&tx, UiCmd::InstallSidecars, Some(&win)) {
+                    win.set_settings_sidecars_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_check_for_updates(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_settings_update_status("Checking GitHub Releases...".into());
+                enqueue(&tx, UiCmd::CheckForUpdates, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
         let cu = check_updates_flag.clone();
-        window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns| {
+        window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns, check_upd| {
             let kbps = match parse_speed_kbps(&speed_kbps) {
                 Some(v) => v,
                 None => {
@@ -473,6 +614,7 @@ fn main() {
             };
             let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).max(1);
             let default_connections = conns.trim().parse::<u8>().unwrap_or(4).clamp(1, 16);
+            cu.store(check_upd, std::sync::atomic::Ordering::Relaxed);
             if let Some(win) = w.upgrade() {
                 win.set_settings_note("Saving…".into());
                 if !enqueue(
@@ -483,7 +625,7 @@ fn main() {
                         proxy_url: non_empty(proxy.as_str()),
                         max_concurrent,
                         default_connections,
-                        check_updates_enabled: cu.load(std::sync::atomic::Ordering::Relaxed),
+                        check_updates_enabled: check_upd,
                     }),
                     Some(&win),
                 ) {
@@ -703,6 +845,9 @@ async fn ipc_worker(
         // initial send means this connection is unusable: do not report
         // "Connected" for a half-initialized session.
         let mut refresh_req_id: Option<u64> = None;
+        let mut extract_req_id: Option<u64> = None;
+        let mut sidecar_req_id: Option<u64> = None;
+        let mut update_req_id: Option<u64> = None;
         let mut settings_save_pending = false;
         let mut banner_deadline: Option<Instant> = None;
         let mut staging_list = BTreeMap::<u64, DownloadInfo>::new();
@@ -846,6 +991,7 @@ async fn ipc_worker(
                                         win.set_settings_proxy(cfg.proxy_url.unwrap_or_default().into());
                                         win.set_settings_max_concurrent(cfg.max_concurrent.to_string().into());
                                         win.set_settings_connections(cfg.default_connections.to_string().into());
+                                        win.set_settings_check_updates(cfg.check_updates_enabled);
                                         if was_save {
                                             win.set_settings_note("Settings saved.".into());
                                         }
@@ -875,6 +1021,23 @@ async fn ipc_worker(
                                         update_ui(&weak, move |win| {
                                             win.set_refresh_error(msg.into());
                                         });
+                                    } else if extract_req_id == Some(id) {
+                                        extract_req_id = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_media_loading(false);
+                                            win.set_media_error(msg.into());
+                                        });
+                                    } else if sidecar_req_id == Some(id) {
+                                        sidecar_req_id = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_settings_sidecars_busy(false);
+                                            win.set_settings_sidecar_summary(format!("Failed: {msg}").into());
+                                        });
+                                    } else if update_req_id == Some(id) {
+                                        update_req_id = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_settings_update_status(format!("Update check failed: {msg}").into());
+                                        });
                                     } else {
                                         // Routine per-request error: the connection is
                                         // still alive, so show a transient banner (no
@@ -886,11 +1049,115 @@ async fn ipc_worker(
                                         });
                                     }
                                 }
-                                ResponsePayload::Handshake(_)
-                                | ResponsePayload::Pong
-                                | ResponsePayload::SidecarStatus(_)
-                                | ResponsePayload::UpdateCheck(_)
-                                | ResponsePayload::MediaInfo(_) => {}
+                                ResponsePayload::SidecarStatus(sc) => {
+                                    if sidecar_req_id == Some(id) {
+                                        sidecar_req_id = None;
+                                    }
+                                    let summary = if sc.ready {
+                                        format!("Ready · pair {}", sc.yt_dlp_pair_tag)
+                                    } else {
+                                        format!(
+                                            "Not installed / needs update · pair {}",
+                                            sc.yt_dlp_pair_tag
+                                        )
+                                    };
+                                    let items: Vec<SidecarRow> = sc
+                                        .items
+                                        .into_iter()
+                                        .map(|it| SidecarRow {
+                                            name: it.kind.into(),
+                                            version: it.version.into(),
+                                            status: if it.verified {
+                                                "Verified".into()
+                                            } else if it.installed {
+                                                "Outdated / Unverified".into()
+                                            } else {
+                                                "Missing".into()
+                                            },
+                                            verified: it.verified,
+                                        })
+                                        .collect();
+                                    update_ui(&weak, move |win| {
+                                        win.set_settings_sidecars_busy(false);
+                                        win.set_settings_sidecar_summary(summary.into());
+                                        win.set_settings_sidecars(ModelRc::from(Rc::new(
+                                            VecModel::from(items),
+                                        )));
+                                    });
+                                }
+                                ResponsePayload::UpdateCheck(info) => {
+                                    if update_req_id == Some(id) {
+                                        update_req_id = None;
+                                    }
+                                    let text = if info.skipped {
+                                        "Update check skipped (disabled).".into()
+                                    } else if info.update_available {
+                                        format!(
+                                            "Update available: {} → {} ({})",
+                                            info.current_version,
+                                            info.latest_version,
+                                            info.release_url
+                                        )
+                                    } else {
+                                        format!("Up to date ({}).", info.current_version)
+                                    };
+                                    update_ui(&weak, move |win| {
+                                        win.set_settings_update_status(text.into());
+                                    });
+                                }
+                                ResponsePayload::MediaInfo(info) => {
+                                    if extract_req_id == Some(id) {
+                                        extract_req_id = None;
+                                    }
+                                    let title = info
+                                        .title
+                                        .unwrap_or_else(|| "Untitled media".into());
+                                    let dur = info
+                                        .duration_ms
+                                        .map(|ms| {
+                                            let s = ms / 1000;
+                                            format!("{}:{:02}", s / 60, s % 60)
+                                        })
+                                        .unwrap_or_else(|| if info.is_live { "LIVE".into() } else { "—".into() });
+                                    let uploader = info
+                                        .uploader
+                                        .unwrap_or_else(|| "Unknown".into());
+                                    let meta = format!("{uploader} · {dur}");
+                                    let subs = info.subtitle_languages.join(", ");
+                                    let mut tracks = Vec::new();
+                                    for t in info.video_tracks.into_iter().chain(info.audio_tracks) {
+                                        let res = match (t.width, t.height) {
+                                            (Some(w), Some(h)) => format!("{w}×{h}"),
+                                            _ => String::new(),
+                                        };
+                                        let br = t
+                                            .bandwidth_bps
+                                            .map(|b| format!("{} kbps", b / 1000))
+                                            .unwrap_or_default();
+                                        let codec = t.codecs.unwrap_or_default();
+                                        let parts: Vec<String> = [res, br, codec]
+                                            .into_iter()
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        tracks.push(MediaTrackRow {
+                                            id: t.id.into(),
+                                            kind: t.kind.to_ascii_uppercase().into(),
+                                            label: t.label.into(),
+                                            meta: parts.join(" · ").into(),
+                                            url: t.url.into(),
+                                        });
+                                    }
+                                    update_ui(&weak, move |win| {
+                                        win.set_media_loading(false);
+                                        win.set_media_title(title.into());
+                                        win.set_media_meta(meta.into());
+                                        win.set_media_subtitles(subs.into());
+                                        win.set_media_tracks(ModelRc::from(Rc::new(
+                                            VecModel::from(tracks),
+                                        )));
+                                    });
+                                }
+                                ResponsePayload::Handshake(_) | ResponsePayload::Pong => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {
@@ -1037,6 +1304,33 @@ async fn ipc_worker(
                         UiCmd::FetchSettings => {
                             let _ = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
                             let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetSidecarStatus).await;
+                        }
+                        UiCmd::InstallSidecars => {
+                            sidecar_req_id = send_req(&mut writer, &mut next_id, Command::InstallSidecars).await;
+                            if sidecar_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_sidecars_busy(false);
+                                    win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::CheckForUpdates => {
+                            update_req_id = send_req(&mut writer, &mut next_id, Command::CheckForUpdates { force: true }).await;
+                            if update_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_update_status("Failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::ExtractMedia(url) => {
+                            extract_req_id = send_req(&mut writer, &mut next_id, Command::ExtractMedia { url }).await;
+                            if extract_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_media_loading(false);
+                                    win.set_media_error("Failed: daemon unreachable.".into());
+                                });
+                            }
                         }
                         UiCmd::SaveSettings(cfg) => {
                             // "Saved" is only reported once the daemon's Settings
@@ -1240,10 +1534,122 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
     let active_count = guard
         .downloads
         .values()
-        .filter(|d| d.state == DownloadState::Downloading)
+        .filter(|d| matches!(d.state, DownloadState::Downloading | DownloadState::Probing))
+        .count();
+    let queued_count = guard
+        .downloads
+        .values()
+        .filter(|d| d.state == DownloadState::Queued)
+        .count();
+    let paused_count = guard
+        .downloads
+        .values()
+        .filter(|d| d.state == DownloadState::Paused)
+        .count();
+    let completed_count = guard
+        .downloads
+        .values()
+        .filter(|d| d.state == DownloadState::Completed)
+        .count();
+    let failed_count = guard
+        .downloads
+        .values()
+        .filter(|d| {
+            matches!(
+                d.state,
+                DownloadState::Failed | DownloadState::RemoteChanged
+            )
+        })
         .count();
     let total_count = guard.downloads.len();
     win.set_counts_text(format!("{active_count} active · {total_count} total").into());
+    win.set_count_all(total_count.to_string().into());
+    win.set_count_downloading(active_count.to_string().into());
+    win.set_count_queued(queued_count.to_string().into());
+    win.set_count_paused(paused_count.to_string().into());
+    win.set_count_completed(completed_count.to_string().into());
+    win.set_count_failed(failed_count.to_string().into());
+
+    // Populate right-hand details drawer for the active selection.
+    if let Some(info) = effective_selected.and_then(|id| guard.downloads.get(&id)) {
+        let ratio = progress_ratio(info);
+        let prog_txt = match info.total_bytes {
+            Some(0) if info.state == DownloadState::Completed => "100%".into(),
+            Some(t) => format!(
+                "{:.1}% ({} / {})",
+                ratio * 100.0,
+                format_bytes(info.downloaded_bytes),
+                format_bytes(t)
+            ),
+            None => format_bytes(info.downloaded_bytes),
+        };
+        let segs: Vec<SegmentBar> = info
+            .segments
+            .iter()
+            .map(|s| {
+                let len = s.end.map(|e| e.saturating_sub(s.start).saturating_add(1));
+                let pct = match len {
+                    Some(0) if s.completed => 1.0,
+                    Some(total) if total > 0 => {
+                        (s.downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32
+                    }
+                    _ if s.completed => 1.0,
+                    _ => 0.0,
+                };
+                SegmentBar {
+                    percent: pct,
+                    completed: s.completed,
+                }
+            })
+            .collect();
+        win.set_detail_filename(info.filename.clone().into());
+        win.set_detail_host(info.host.clone().into());
+        win.set_detail_state_label(state_label(info.state).into());
+        win.set_detail_state_key(state_key(info.state).into());
+        win.set_detail_progress_text(prog_txt.into());
+        win.set_detail_size_text(
+            info.total_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "Unknown".into())
+                .into(),
+        );
+        win.set_detail_speed_text(
+            if info.state == DownloadState::Downloading && info.speed_bps > 0 {
+                format_speed(info.speed_bps).into()
+            } else {
+                "—".into()
+            },
+        );
+        win.set_detail_connections_text(info.connections.to_string().into());
+        win.set_detail_range_text(
+            if info.supports_range {
+                "Supported"
+            } else {
+                "Single stream"
+            }
+            .into(),
+        );
+        let err_txt = match (&info.error_code, &info.error) {
+            (Some(code), Some(msg)) => format!("{code:?}: {msg}"),
+            (Some(code), None) => format!("{code:?}"),
+            (None, Some(msg)) => msg.clone(),
+            (None, None) => String::new(),
+        };
+        win.set_detail_error_text(err_txt.into());
+        win.set_detail_segments(ModelRc::from(Rc::new(VecModel::from(segs))));
+    } else {
+        win.set_detail_filename(SharedString::default());
+        win.set_detail_host(SharedString::default());
+        win.set_detail_state_label(SharedString::default());
+        win.set_detail_state_key(SharedString::default());
+        win.set_detail_progress_text(SharedString::default());
+        win.set_detail_size_text(SharedString::default());
+        win.set_detail_speed_text(SharedString::default());
+        win.set_detail_connections_text(SharedString::default());
+        win.set_detail_range_text(SharedString::default());
+        win.set_detail_error_text(SharedString::default());
+        win.set_detail_segments(ModelRc::from(Rc::new(VecModel::default())));
+    }
 
     let agg_speed: u64 = guard
         .downloads
