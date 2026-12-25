@@ -27,6 +27,7 @@ export struct MediaTrackRow {
     label: string,
     meta: string,
     url: string,
+    queueable: bool,
 }
 
 export struct SidecarRow {
@@ -305,6 +306,7 @@ export component MainWindow inherits Window {
 
     // Settings modal
     in-out property <bool> show-settings-dialog: false;
+    in property <bool> settings-loaded: false;
     in-out property <string> settings-download-dir: "";
     in-out property <string> settings-speed-kbps: "0";
     in-out property <string> settings-proxy: "";
@@ -1217,8 +1219,9 @@ export component MainWindow inherits Window {
                                             overflow: elide;
                                         }
                                         ActionButton {
-                                            label: "Queue";
+                                            label: tr.queueable ? "Queue" : "Adaptive";
                                             dark: root.dark-mode;
+                                            enabled: root.connected && tr.queueable;
                                             clicked => { root.download-media-track(tr.url); }
                                         }
                                     }
@@ -1384,7 +1387,7 @@ export component MainWindow inherits Window {
                                 label: "Save";
                                 primary: true;
                                 dark: root.dark-mode;
-                                enabled: root.connected;
+                                enabled: root.connected && root.settings-loaded;
                                 clicked => {
                                     root.save-settings(
                                         root.settings-download-dir,

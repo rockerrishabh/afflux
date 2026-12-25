@@ -196,12 +196,10 @@ fn main() {
     window.set_protocol_version_label(format!("IPC v{PROTOCOL_VERSION}").into());
 
     let view_state = Arc::new(Mutex::new(SharedViewState::default()));
-    let check_updates_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>(64);
 
     let weak = window.as_weak();
     let state_for_worker = view_state.clone();
-    let cu_for_worker = check_updates_flag.clone();
     std::thread::Builder::new()
         .name("afflux-desktop-ipc".into())
         .spawn(move || {
@@ -209,7 +207,7 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("build tokio current_thread runtime");
-            rt.block_on(ipc_worker(weak, state_for_worker, cu_for_worker, cmd_rx));
+            rt.block_on(ipc_worker(weak, state_for_worker, cmd_rx));
         })
         .expect("spawn IPC worker thread");
 
@@ -510,7 +508,10 @@ fn main() {
                 win.set_show_media_dialog(true);
                 if !trimmed.is_empty() && win.get_connected() {
                     win.set_media_loading(true);
-                    enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win));
+                    if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
+                        win.set_media_loading(false);
+                        win.set_media_error("Command queue full — please retry.".into());
+                    }
                 }
             }
         });
@@ -544,17 +545,21 @@ fn main() {
             if u.is_empty() {
                 return;
             }
-            if let Some(win) = w.upgrade()
-                && enqueue(
+            if let Some(win) = w.upgrade() {
+                if !win.get_connected() {
+                    win.set_media_error("Not connected to affluxd.".into());
+                    return;
+                }
+                if enqueue(
                     &tx,
                     UiCmd::AddDownload {
                         url: u,
                         filename: None,
                     },
                     Some(&win),
-                )
-            {
-                win.set_show_media_dialog(false);
+                ) {
+                    win.set_show_media_dialog(false);
+                }
             }
         });
     }
@@ -567,6 +572,7 @@ fn main() {
             if let Some(win) = w.upgrade() {
                 win.set_settings_note(SharedString::default());
                 win.set_settings_update_status(SharedString::default());
+                win.set_settings_loaded(false);
                 win.set_show_settings_dialog(true);
                 enqueue(&tx, UiCmd::FetchSettings, Some(&win));
             }
@@ -598,7 +604,6 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
-        let cu = check_updates_flag.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns, check_upd| {
             let kbps = match parse_speed_kbps(&speed_kbps) {
                 Some(v) => v,
@@ -614,8 +619,11 @@ fn main() {
             };
             let max_concurrent = max_conc.trim().parse::<u32>().unwrap_or(3).max(1);
             let default_connections = conns.trim().parse::<u8>().unwrap_or(4).clamp(1, 16);
-            cu.store(check_upd, std::sync::atomic::Ordering::Relaxed);
             if let Some(win) = w.upgrade() {
+                if !win.get_settings_loaded() {
+                    win.set_settings_note("Waiting for current settings to load...".into());
+                    return;
+                }
                 win.set_settings_note("Saving…".into());
                 if !enqueue(
                     &tx,
@@ -721,7 +729,6 @@ async fn connect_with_autostart(endpoint: &str, allow_spawn: bool) -> Result<Ipc
 async fn ipc_worker(
     weak: slint::Weak<MainWindow>,
     state: Arc<Mutex<SharedViewState>>,
-    check_updates_flag: Arc<std::sync::atomic::AtomicBool>,
     mut cmd_rx: mpsc::Receiver<UiCmd>,
 ) {
     let endpoint = default_endpoint();
@@ -736,6 +743,9 @@ async fn ipc_worker(
     loop {
         update_ui(&weak, |win| {
             win.set_connected(false);
+            win.set_settings_loaded(false);
+            win.set_media_loading(false);
+            win.set_settings_sidecars_busy(false);
             win.set_connection_label("Connecting...".into());
         });
 
@@ -848,7 +858,7 @@ async fn ipc_worker(
         let mut extract_req_id: Option<u64> = None;
         let mut sidecar_req_id: Option<u64> = None;
         let mut update_req_id: Option<u64> = None;
-        let mut settings_save_pending = false;
+        let mut settings_save_req_id: Option<u64> = None;
         let mut banner_deadline: Option<Instant> = None;
         let mut staging_list = BTreeMap::<u64, DownloadInfo>::new();
         let mut list_req_id = send_req(
@@ -979,12 +989,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::Settings(cfg) => {
-                                    let was_save = settings_save_pending;
-                                    settings_save_pending = false;
-                                    check_updates_flag.store(
-                                        cfg.check_updates_enabled,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
+                                    let was_save = settings_save_req_id == Some(id);
+                                    if was_save {
+                                        settings_save_req_id = None;
+                                    }
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());
                                         win.set_settings_speed_kbps((cfg.global_speed_limit_bps / 1024).to_string().into());
@@ -992,6 +1000,7 @@ async fn ipc_worker(
                                         win.set_settings_max_concurrent(cfg.max_concurrent.to_string().into());
                                         win.set_settings_connections(cfg.default_connections.to_string().into());
                                         win.set_settings_check_updates(cfg.check_updates_enabled);
+                                        win.set_settings_loaded(true);
                                         if was_save {
                                             win.set_settings_note("Settings saved.".into());
                                         }
@@ -1011,8 +1020,8 @@ async fn ipc_worker(
                                 }
                                 ResponsePayload::Error(err) => {
                                     let msg = err.message;
-                                    if settings_save_pending {
-                                        settings_save_pending = false;
+                                    if settings_save_req_id == Some(id) {
+                                        settings_save_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_settings_note(format!("Save failed: {msg}").into());
                                         });
@@ -1050,9 +1059,10 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::SidecarStatus(sc) => {
-                                    if sidecar_req_id == Some(id) {
-                                        sidecar_req_id = None;
+                                    if sidecar_req_id != Some(id) {
+                                        continue;
                                     }
+                                    sidecar_req_id = None;
                                     let summary = if sc.ready {
                                         format!("Ready · pair {}", sc.yt_dlp_pair_tag)
                                     } else {
@@ -1086,9 +1096,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::UpdateCheck(info) => {
-                                    if update_req_id == Some(id) {
-                                        update_req_id = None;
+                                    if update_req_id != Some(id) {
+                                        continue;
                                     }
+                                    update_req_id = None;
                                     let text = if info.skipped {
                                         "Update check skipped (disabled).".into()
                                     } else if info.update_available {
@@ -1106,9 +1117,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::MediaInfo(info) => {
-                                    if extract_req_id == Some(id) {
-                                        extract_req_id = None;
+                                    if extract_req_id != Some(id) {
+                                        continue;
                                     }
+                                    extract_req_id = None;
                                     let title = info
                                         .title
                                         .unwrap_or_else(|| "Untitled media".into());
@@ -1126,6 +1138,11 @@ async fn ipc_worker(
                                     let subs = info.subtitle_languages.join(", ");
                                     let mut tracks = Vec::new();
                                     for t in info.video_tracks.into_iter().chain(info.audio_tracks) {
+                                        let lower_url = t.url.to_ascii_lowercase();
+                                        let url_path = lower_url.split('?').next().unwrap_or(&lower_url);
+                                        let is_manifest = url_path.ends_with(".m3u8") || url_path.ends_with(".mpd");
+                                        let is_video_only = t.kind == "video";
+                                        let queueable = !is_manifest && !is_video_only;
                                         let res = match (t.width, t.height) {
                                             (Some(w), Some(h)) => format!("{w}×{h}"),
                                             _ => String::new(),
@@ -1135,7 +1152,14 @@ async fn ipc_worker(
                                             .map(|b| format!("{} kbps", b / 1000))
                                             .unwrap_or_default();
                                         let codec = t.codecs.unwrap_or_default();
-                                        let parts: Vec<String> = [res, br, codec]
+                                        let note = if is_manifest {
+                                            "adaptive manifest (muxing pending)"
+                                        } else if is_video_only {
+                                            "video-only (no audio)"
+                                        } else {
+                                            ""
+                                        };
+                                        let parts: Vec<String> = [res, br, codec, note.to_string()]
                                             .into_iter()
                                             .filter(|s| !s.is_empty())
                                             .collect();
@@ -1145,6 +1169,7 @@ async fn ipc_worker(
                                             label: t.label.into(),
                                             meta: parts.join(" · ").into(),
                                             url: t.url.into(),
+                                            queueable,
                                         });
                                     }
                                     update_ui(&weak, move |win| {
@@ -1304,7 +1329,9 @@ async fn ipc_worker(
                         UiCmd::FetchSettings => {
                             let _ = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
                             let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
-                            let _ = send_req(&mut writer, &mut next_id, Command::GetSidecarStatus).await;
+                            if sidecar_req_id.is_none() {
+                                sidecar_req_id = send_req(&mut writer, &mut next_id, Command::GetSidecarStatus).await;
+                            }
                         }
                         UiCmd::InstallSidecars => {
                             sidecar_req_id = send_req(&mut writer, &mut next_id, Command::InstallSidecars).await;
@@ -1334,9 +1361,9 @@ async fn ipc_worker(
                         }
                         UiCmd::SaveSettings(cfg) => {
                             // "Saved" is only reported once the daemon's Settings
-                            // response (or its error) comes back.
-                            settings_save_pending = send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await.is_some();
-                            if !settings_save_pending {
+                            // response (or its error) comes back for this request ID.
+                            settings_save_req_id = send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await;
+                            if settings_save_req_id.is_none() {
                                 banner_deadline = Some(Instant::now() + Duration::from_secs(5));
                                 update_ui(&weak, |win| {
                                     win.set_settings_note("Save failed: daemon unreachable.".into());
