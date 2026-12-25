@@ -557,6 +557,152 @@ impl DownloadEngine {
         Ok(id)
     }
 
+    /// Immediately registers a tracked `Probing` ("Extracting…") job for async browser
+    /// media extraction so the popup returns in milliseconds and tracks the **same `#id`**
+    /// through `Probing → Downloading → Completed` (or `Failed` / `Canceled`).
+    pub async fn register_extracting_job(
+        &self,
+        source_url: &str,
+        output_dir: &Path,
+    ) -> Result<(u64, watch::Receiver<ControlSignal>), CoreError> {
+        let parsed = Url::parse(source_url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid media source URL".into()))?;
+        let host = parsed.host_str().unwrap_or("unknown").to_string();
+        let clean_url = sanitize_url_for_storage(source_url);
+        let placeholder = "Extracting media…".to_string();
+
+        let mut active = self.inner.active.lock().await;
+        let id = self
+            .inner
+            .db
+            .insert_download(NewDownloadRow {
+                sanitized_url: clean_url,
+                host: host.clone(),
+                filename: placeholder.clone(),
+                filename_locked: false,
+                output_dir: output_dir.to_string_lossy().into_owned(),
+                category: "Video".into(),
+                conflict_mode: ConflictMode::AutoRename,
+                connections: 1,
+                priority: 0,
+                expected_checksum: None,
+                speed_limit_bps: 0,
+                has_auth_data: false,
+                source_kind: "adaptive".into(),
+                queue_id: 1,
+                post_action: None,
+            })
+            .await?;
+
+        self.inner
+            .db
+            .set_state(id, DownloadState::Probing, None, None)
+            .await?;
+        let (tx, rx) = watch::channel(ControlSignal::Run);
+        active.insert(id, tx);
+        drop(active);
+
+        let _ = self.inner.events.send(EngineEvent::Added {
+            id,
+            host,
+            filename: placeholder,
+        });
+        self.emit_state(id, DownloadState::Probing, None, None);
+        Ok((id, rx))
+    }
+
+    /// Transitions an async `"Extracting…"` job **in place** once metadata resolves.
+    pub async fn transition_extracting_to_downloading(
+        &self,
+        id: u64,
+        filename: &str,
+        audio_only: bool,
+    ) -> Result<(), CoreError> {
+        let safe_name = sanitize_filename(filename).unwrap_or_else(|| {
+            if audio_only {
+                "afflux-media.m4a".into()
+            } else {
+                "afflux-media.mp4".into()
+            }
+        });
+        let category = if audio_only { "Audio" } else { "Video" }.to_string();
+        self.inner
+            .db
+            .update_filename_and_category(id, safe_name, category)
+            .await?;
+        self.inner
+            .db
+            .set_state(id, DownloadState::Downloading, None, None)
+            .await?;
+        self.emit_state(id, DownloadState::Downloading, None, None);
+        Ok(())
+    }
+
+    /// Converts an async `"Extracting…"` `Probing` job **in place** into a normal
+    /// resumable HTTP download (preserving `#id` and avoiding any `ffmpeg` requirement
+    /// for progressive muxed or direct audio tracks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_extracting_to_http(
+        &self,
+        id: u64,
+        track_url: &str,
+        filename: &str,
+        audio_only: bool,
+        headers: BTreeMap<String, String>,
+        cookies: Option<String>,
+        referer: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), CoreError> {
+        let parsed = Url::parse(track_url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid media track URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidRequest(
+                "only http:// and https:// URLs are supported".into(),
+            ));
+        }
+        let host = parsed.host_str().unwrap_or("unknown").to_string();
+        let clean_url = sanitize_url_for_storage(parsed.as_str());
+        let safe_name = sanitize_filename(filename).unwrap_or_else(|| {
+            if audio_only {
+                "afflux-media.m4a".into()
+            } else {
+                "afflux-media.mp4".into()
+            }
+        });
+        let category = if audio_only { "Audio" } else { "Video" }.to_string();
+        let blob = AuthBlob {
+            url: parsed.to_string(),
+            headers,
+            cookies,
+            referer,
+            user_agent,
+        };
+        let has_auth_data = blob.has_sensitive_data();
+        let encrypted = self
+            .inner
+            .auth
+            .protect(id, &blob)
+            .map_err(CoreError::Internal)?;
+
+        // Release the placeholder extractor registration so `spawn_download_task` owns the slot.
+        self.inner.active.lock().await.remove(&id);
+        self.inner
+            .db
+            .promote_to_http(
+                id,
+                clean_url,
+                host,
+                safe_name,
+                category,
+                has_auth_data,
+                encrypted,
+            )
+            .await?;
+        self.emit_state(id, DownloadState::Queued, None, None);
+        self.spawn_download_task(id, false);
+        Ok(())
+    }
+
     /// Registers a tracked adaptive HLS/DASH mux job in SQLite and `active` so
     /// Desktop/CLI see live progress and can cancel it cleanly.
     pub async fn register_adaptive_job(

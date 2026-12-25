@@ -1,9 +1,13 @@
-use afflux_core::media::extractor::{ExtractOptions, SidecarKind};
+use afflux_core::media::extractor::{
+    DEFAULT_LIVE_MAX_BYTES, DEFAULT_LIVE_MAX_SECS, ExtractOptions, LiveRecordRequest, SidecarKind,
+};
 use afflux_core::media::sidecar_provision::{
     AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
     adaptive_output_filename, check_github_release_update, current_platform_key,
-    download_and_mux_adaptive_tracked, inspect_sidecar_status, install_sidecars,
-    open_local_sidecar_manager, remove_sidecars, run_yt_dlp_extract, sweep_stale_adaptive_dirs,
+    download_and_mux_adaptive_cancellable, inspect_sidecar_status, install_sidecars,
+    open_local_sidecar_manager, publish_no_replace, record_live_stream_mkv, remove_sidecars,
+    run_yt_dlp_extract_cancellable, run_yt_dlp_extract_playlist_cancellable,
+    sweep_stale_adaptive_dirs, unique_live_staging_path,
 };
 use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
@@ -21,9 +25,10 @@ use afflux_ipc::{
     CategoryInfo, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus,
     DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse,
     IpcListener, IpcStream, MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView,
-    PROTOCOL_VERSION, PostActionSpec, ProxyStatusInfo, QueueInfo, ResponsePayload,
-    ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec, SegmentInfo, UpdateCheckInfo,
-    default_endpoint, is_allowed_for_nmh, read_json, sanitize_browser_add_request, write_json,
+    PROTOCOL_VERSION, PlaylistEntryView, PlaylistInfoView, PostActionSpec, ProxyStatusInfo,
+    QueueInfo, ResponsePayload, ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec,
+    SegmentInfo, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh, read_json,
+    sanitize_browser_add_request, write_json,
 };
 
 const UPDATE_REPO: &str = "rockerrishabh/afflux";
@@ -1143,35 +1148,162 @@ async fn process_envelope(
                 )
                 .await;
             }
+            let extract_guard = match shared_extract_queue().try_enqueue() {
+                Ok(g) => g,
+                Err(msg) => {
+                    return Some(Envelope::response_err(id, ErrorCode::Internal, msg));
+                }
+            };
+            let out_dir = PathBuf::from(cur_settings.default_download_dir.clone());
+            // Return a tracked `Probing` ("Extracting media…") row IMMEDIATELY so the
+            // browser popup never hangs 15–60s waiting on yt-dlp. The exact same `#id`
+            // transitions in place: Probing → Downloading → Completed (or Failed / Canceled).
+            let (dl_id, mut cancel_rx) =
+                match engine.register_extracting_job(&req.url, &out_dir).await {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(map_core_err(id, err)),
+                };
+            let initial_resp = match engine.get(dl_id).await {
+                Ok(Some(rec)) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::Download(Box::new(map_record(rec))),
+                )),
+                _ => Some(Envelope::response_err(
+                    id,
+                    ErrorCode::Internal,
+                    "media job created but could not be loaded",
+                )),
+            };
+
             let eng = engine.clone();
-            let sem = adaptive_scheduler.clone();
-            let tx = reply_tx.clone();
+            let scheduler = adaptive_scheduler.clone();
             let eff_proxy = settings.effective_proxy();
             tokio::spawn(async move {
-                // Bound concurrent yt-dlp extractions across all clients so NMH/overlay
-                // traffic cannot spawn unbounded Python subprocesses.
-                static EXTRACT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-                    std::sync::OnceLock::new();
-                let extract_sem = EXTRACT_SEM
-                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
-                    .clone();
-                let Ok(_extract_permit) = extract_sem.acquire_owned().await else {
-                    return;
+                let _extract_permit = tokio::select! {
+                    p = extract_guard.acquire() => match p {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            eng.finish_adaptive_job(
+                                dl_id,
+                                Err(CoreError::Internal("extraction queue closed".into())),
+                                false,
+                            ).await;
+                            return;
+                        }
+                    },
+                    sig = wait_control_stop(&mut cancel_rx) => {
+                        eng.finish_adaptive_job(
+                            dl_id,
+                            Err(CoreError::Internal(if sig == ControlSignal::Cancel { "canceled".into() } else { "daemon stopped".into() })),
+                            sig == ControlSignal::Cancel,
+                        ).await;
+                        return;
+                    }
                 };
                 let opts = ExtractOptions {
                     referer: req.referer.clone(),
                     user_agent: req.user_agent.clone(),
                     ..ExtractOptions::default()
                 };
-                let info = match run_yt_dlp_extract(&mgr, &req.url, &opts).await {
-                    Ok(i) => i,
-                    Err(err) => {
-                        let _ = tx.send(map_core_err(id, err)).await;
+                let info =
+                    match run_yt_dlp_extract_cancellable(&mgr, &req.url, &opts, cancel_rx.clone())
+                        .await
+                    {
+                        Ok(i) => i,
+                        Err(err) => {
+                            let canceled = *cancel_rx.borrow() == ControlSignal::Cancel;
+                            eng.finish_adaptive_job(dl_id, Err(err), canceled).await;
+                            return;
+                        }
+                    };
+                drop(_extract_permit);
+
+                // Live streams record to crash-safe Matroska (`.mkv`) with bounded caps,
+                // staging + collision-safe publication, scheduler slot, headers, and proxy.
+                if info.is_live {
+                    if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                        eng.finish_adaptive_job(
+                            dl_id,
+                            Err(CoreError::ExtractorUnavailable(
+                                "ffmpeg sidecar is required for live-stream recording (Settings → Media Sidecars)".into(),
+                            )),
+                            false,
+                        ).await;
                         return;
                     }
-                };
-                // Prefer progressive muxed HTTP/HTTPS formats (handled by the main resumable engine).
-                let picked = info
+                    let live_muxed = info
+                        .video_tracks
+                        .iter()
+                        .filter(|t| t.kind == afflux_core::media::MediaStreamKind::Muxed)
+                        .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+                    let live_video = info
+                        .video_tracks
+                        .iter()
+                        .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+                    let live_audio = info
+                        .audio_tracks
+                        .iter()
+                        .max_by_key(|t| t.bandwidth_bps.unwrap_or(0));
+                    let Some(primary) = live_muxed.or(live_video).or(live_audio) else {
+                        eng.finish_adaptive_job(
+                            dl_id,
+                            Err(CoreError::InvalidRequest(
+                                "no playable non-DRM format available".into(),
+                            )),
+                            false,
+                        )
+                        .await;
+                        return;
+                    };
+                    let audio_pair = if live_muxed.is_none() && live_video.is_some() {
+                        live_audio
+                    } else {
+                        None
+                    };
+                    let base_title = info
+                        .title
+                        .as_deref()
+                        .and_then(afflux_core::sanitize_filename)
+                        .unwrap_or_else(|| format!("live-{dl_id}"));
+                    let file_name = if base_title.to_ascii_lowercase().ends_with(".mkv") {
+                        base_title
+                    } else {
+                        format!("{base_title}.mkv")
+                    };
+                    let host_for_slot = url::Url::parse(&primary.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "live".into());
+                    let staged_path = unique_live_staging_path(&out_dir, dl_id);
+                    let rec_req = LiveRecordRequest {
+                        stream_url: primary.url.clone(),
+                        audio_url: audio_pair.map(|a| a.url.clone()),
+                        output_path: staged_path,
+                        max_secs: DEFAULT_LIVE_MAX_SECS,
+                        max_bytes: DEFAULT_LIVE_MAX_BYTES,
+                        overwrite: false,
+                        headers: primary.headers.clone(),
+                        audio_headers: audio_pair.map(|a| a.headers.clone()).unwrap_or_default(),
+                        referer: req.referer,
+                        user_agent: req.user_agent,
+                        proxy_url: eff_proxy,
+                    };
+                    run_live_recording_job(
+                        dl_id,
+                        eng,
+                        mgr,
+                        scheduler,
+                        host_for_slot,
+                        out_dir,
+                        file_name,
+                        rec_req,
+                        cancel_rx,
+                    )
+                    .await;
+                    return;
+                }
+
+                let best_muxed = info
                     .video_tracks
                     .iter()
                     .filter(|t| {
@@ -1179,44 +1311,6 @@ async fn process_envelope(
                             && !is_adaptive_manifest_url(&t.url)
                     })
                     .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
-                if let Some(track) = picked {
-                    let dl_opts = AddDownloadOptions {
-                        url: track.url.clone(),
-                        output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                        // Leave filename unset so the engine derives the real extension from the probe.
-                        filename: None,
-                        connections: Some(cur_settings.default_connections),
-                        conflict_mode: afflux_core::ConflictMode::AutoRename,
-                        priority: 0,
-                        category: None,
-                        expected_checksum: None,
-                        speed_limit_bps: 0,
-                        queue_id: 1,
-                        post_action: None,
-                        headers: track.headers.clone(),
-                        // Never leak page cookies onto an unrelated extracted CDN track URL.
-                        cookies: None,
-                        referer: req.referer,
-                        user_agent: req.user_agent,
-                    };
-                    let resp = match eng.add_download(dl_opts).await {
-                        Ok(dl_id) => match eng.get(dl_id).await {
-                            Ok(Some(rec)) => Envelope::response_ok(
-                                id,
-                                ResponsePayload::Download(Box::new(map_record(rec))),
-                            ),
-                            _ => Envelope::response_err(
-                                id,
-                                ErrorCode::Internal,
-                                "media download created but could not be loaded",
-                            ),
-                        },
-                        Err(err) => map_core_err(id, err),
-                    };
-                    let _ = tx.send(resp).await;
-                    return;
-                }
-                // Fall back to adaptive/separated tracks + ffmpeg mux when no progressive muxed track exists.
                 let best_video = info
                     .video_tracks
                     .iter()
@@ -1225,73 +1319,74 @@ async fn process_envelope(
                     .audio_tracks
                     .iter()
                     .max_by_key(|t| t.bandwidth_bps.unwrap_or(0));
-                let Some(primary) = best_video.or(best_audio) else {
-                    let _ = tx
-                        .send(Envelope::response_err(
-                            id,
-                            ErrorCode::NotFound,
-                            "no playable non-DRM format available",
-                        ))
-                        .await;
+                let Some(primary) = best_muxed.or(best_video).or(best_audio) else {
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::InvalidRequest(
+                            "no playable non-DRM format available".into(),
+                        )),
+                        false,
+                    )
+                    .await;
                     return;
                 };
+
+                let audio_only = best_muxed.is_none() && best_video.is_none();
+                let direct_http =
+                    best_muxed.is_some() || (audio_only && !is_adaptive_manifest_url(&primary.url));
+                if direct_http {
+                    let ext = if audio_only { "m4a" } else { "mp4" };
+                    let desired = info
+                        .title
+                        .as_deref()
+                        .and_then(afflux_core::sanitize_filename)
+                        .map(|t| {
+                            if t.contains('.') {
+                                t
+                            } else {
+                                format!("{t}.{ext}")
+                            }
+                        })
+                        .unwrap_or_else(|| format!("afflux-media.{ext}"));
+                    if let Err(err) = eng
+                        .promote_extracting_to_http(
+                            dl_id,
+                            &primary.url,
+                            &desired,
+                            audio_only,
+                            primary.headers.clone(),
+                            req.cookies,
+                            req.referer,
+                            req.user_agent,
+                        )
+                        .await
+                    {
+                        eng.finish_adaptive_job(dl_id, Err(err), false).await;
+                    }
+                    return;
+                }
+
                 if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
-                    let _ = tx
-                        .send(Envelope::response_err(
-                            id,
-                            ErrorCode::ExtractorUnavailable,
-                            "ffmpeg sidecar is required for adaptive streams (Settings → Install Sidecars)",
-                        ))
-                        .await;
+                    eng.finish_adaptive_job(
+                        dl_id,
+                        Err(CoreError::ExtractorUnavailable(
+                            "ffmpeg sidecar is required for adaptive media muxing (Settings → Media Sidecars)".into(),
+                        )),
+                        false,
+                    ).await;
                     return;
                 }
-                // Direct non-manifest audio track can use the normal resumable engine when no video exists.
-                if best_video.is_none()
-                    && let Some(audio) = best_audio
-                    && !is_adaptive_manifest_url(&audio.url)
-                {
-                    let dl_opts = AddDownloadOptions {
-                        url: audio.url.clone(),
-                        output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                        filename: None,
-                        connections: Some(cur_settings.default_connections),
-                        conflict_mode: afflux_core::ConflictMode::AutoRename,
-                        priority: 0,
-                        category: None,
-                        expected_checksum: None,
-                        speed_limit_bps: 0,
-                        queue_id: 1,
-                        post_action: None,
-                        headers: audio.headers.clone(),
-                        // Consistent with progressive muxed track: don't forward page cookies blindly.
-                        cookies: None,
-                        referer: req.referer,
-                        user_agent: req.user_agent,
-                    };
-                    let resp = match eng.add_download(dl_opts).await {
-                        Ok(dl_id) => match eng.get(dl_id).await {
-                            Ok(Some(rec)) => Envelope::response_ok(
-                                id,
-                                ResponsePayload::Download(Box::new(map_record(rec))),
-                            ),
-                            _ => Envelope::response_err(
-                                id,
-                                ErrorCode::Internal,
-                                "media download created but could not be loaded",
-                            ),
-                        },
-                        Err(err) => map_core_err(id, err),
-                    };
-                    let _ = tx.send(resp).await;
-                    return;
-                }
-                let audio_only = best_video.is_none();
-                let audio_pair = best_video.is_some().then_some(best_audio).flatten();
+
+                let audio_pair = if best_muxed.is_none() && best_video.is_some() {
+                    best_audio
+                } else {
+                    None
+                };
                 let adaptive_req = AdaptiveDownloadRequest {
                     source_url: req.url,
                     video_url: primary.url.clone(),
                     audio_url: audio_pair.map(|a| a.url.clone()),
-                    output_dir: PathBuf::from(cur_settings.default_download_dir),
+                    output_dir: out_dir,
                     filename: info.title.clone(),
                     audio_only,
                     headers: primary.headers.clone(),
@@ -1301,11 +1396,222 @@ async fn process_envelope(
                     user_agent: req.user_agent,
                     proxy_url: eff_proxy,
                 };
-                if let Some(resp) = spawn_tracked_adaptive(id, &eng, mgr, sem, adaptive_req).await {
-                    let _ = tx.send(resp).await;
+                let display_name = adaptive_output_filename(&adaptive_req);
+                let _ = eng
+                    .transition_extracting_to_downloading(dl_id, &display_name, audio_only)
+                    .await;
+                let host_for_slot = url::Url::parse(&adaptive_req.video_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "adaptive".into());
+                let _permit = tokio::select! {
+                    p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
+                    sig = wait_control_stop(&mut cancel_rx) => {
+                        eng.finish_adaptive_job(
+                            dl_id,
+                            Err(CoreError::Internal(if sig == ControlSignal::Cancel { "canceled".into() } else { "daemon stopped before mux completed".into() })),
+                            sig == ControlSignal::Cancel,
+                        ).await;
+                        return;
+                    }
+                };
+                let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+                let cb: afflux_core::media::sidecar_provision::AdaptiveProgressCb =
+                    Arc::new(move |done, total| {
+                        let _ = prog_tx.send((done, total));
+                    });
+                let eng_prog = eng.clone();
+                let prog_task = tokio::spawn(async move {
+                    let mut last_bytes = 0u64;
+                    let mut last_at = std::time::Instant::now();
+                    while prog_rx.changed().await.is_ok() {
+                        let (done, total) = *prog_rx.borrow_and_update();
+                        let now = std::time::Instant::now();
+                        let dt = now.duration_since(last_at).as_secs_f64();
+                        if dt < 0.25 && done > last_bytes {
+                            continue;
+                        }
+                        let speed = if dt > 0.0 && done >= last_bytes {
+                            ((done - last_bytes) as f64 / dt) as u64
+                        } else {
+                            0
+                        };
+                        last_bytes = done;
+                        last_at = now;
+                        eng_prog
+                            .report_adaptive_progress(dl_id, done, total, speed)
+                            .await;
+                    }
+                });
+                let limiter = Some(eng.global_limiter());
+                let result = download_and_mux_adaptive_cancellable(
+                    &mgr,
+                    &adaptive_req,
+                    Some(cb),
+                    limiter,
+                    Some(cancel_rx.clone()),
+                )
+                .await;
+                let canceled = result.is_err() && *cancel_rx.borrow() == ControlSignal::Cancel;
+                prog_task.abort();
+                eng.finish_adaptive_job(dl_id, result, canceled).await;
+            });
+            initial_resp
+        }
+        Command::ExtractPlaylist { url } => {
+            if let Err(err) = afflux_core::media::validate_http_url(&url) {
+                return Some(map_core_err(id, err));
+            }
+            let mgr = match open_local_sidecar_manager(sidecar_dir) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "Media sidecars are not installed yet (open Settings → Media Sidecars)",
+                    ));
                 }
+            };
+            let extract_guard = match shared_extract_queue().try_enqueue() {
+                Ok(g) => g,
+                Err(msg) => {
+                    return Some(Envelope::response_err(id, ErrorCode::Internal, msg));
+                }
+            };
+            let tx = reply_tx.clone();
+            let stop_rx = shutdown_to_control(shutdown_tx.subscribe());
+            tokio::spawn(async move {
+                let mut stop_wait = stop_rx.clone();
+                let _permit = tokio::select! {
+                    p = extract_guard.acquire() => match p {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = tx.send(Envelope::response_err(id, ErrorCode::Internal, "extraction queue closed")).await;
+                            return;
+                        }
+                    },
+                    _ = wait_control_stop(&mut stop_wait) => {
+                        let _ = tx.send(Envelope::response_err(id, ErrorCode::Internal, "daemon stopped")).await;
+                        return;
+                    }
+                };
+                let resp = match run_yt_dlp_extract_playlist_cancellable(
+                    &mgr,
+                    &url,
+                    &ExtractOptions::default(),
+                    stop_rx,
+                )
+                .await
+                {
+                    Ok(pl) => Envelope::response_ok(
+                        id,
+                        ResponsePayload::PlaylistInfo(PlaylistInfoView {
+                            source_url: pl.source_url,
+                            title: pl.title,
+                            items: pl
+                                .items
+                                .into_iter()
+                                .map(|it| PlaylistEntryView {
+                                    id: it.id,
+                                    title: it.title,
+                                    url: it.url,
+                                    duration_ms: it.duration_ms,
+                                })
+                                .collect(),
+                        }),
+                    ),
+                    Err(err) => map_core_err(id, err),
+                };
+                let _ = tx.send(resp).await;
             });
             None
+        }
+        Command::RecordLiveStream(req) => {
+            if let Err(err) = afflux_core::media::validate_http_url(&req.url) {
+                return Some(map_core_err(id, err));
+            }
+            let mgr = match open_local_sidecar_manager(sidecar_dir) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "ffmpeg sidecar is not installed (open Settings → Media Sidecars)",
+                    ));
+                }
+            };
+            if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::ExtractorUnavailable,
+                    "ffmpeg sidecar is required for live-stream recording",
+                ));
+            }
+            let cur_settings = settings.snapshot();
+            let out_dir = PathBuf::from(cur_settings.default_download_dir);
+            let raw_name = req
+                .filename
+                .as_deref()
+                .and_then(afflux_core::sanitize_filename)
+                .unwrap_or_else(|| "live-recording.mkv".into());
+            let file_name = if raw_name.to_ascii_lowercase().ends_with(".mkv") {
+                raw_name
+            } else {
+                format!("{raw_name}.mkv")
+            };
+            let (dl_id, cancel_rx) = match engine
+                .register_adaptive_job(&req.url, &file_name, &out_dir, false)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let initial_resp = match engine.get(dl_id).await {
+                Ok(Some(rec)) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::Download(Box::new(map_record(rec))),
+                )),
+                _ => Some(Envelope::response_err(
+                    id,
+                    ErrorCode::Internal,
+                    "live recording created but could not be loaded",
+                )),
+            };
+            let host_for_slot = url::Url::parse(&req.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "live".into());
+            let staged_path = unique_live_staging_path(&out_dir, dl_id);
+            let rec_req = LiveRecordRequest {
+                stream_url: req.url,
+                audio_url: None,
+                output_path: staged_path,
+                max_secs: req.max_secs.unwrap_or(DEFAULT_LIVE_MAX_SECS),
+                max_bytes: req.max_bytes.unwrap_or(DEFAULT_LIVE_MAX_BYTES),
+                overwrite: false,
+                headers: std::collections::BTreeMap::new(),
+                audio_headers: std::collections::BTreeMap::new(),
+                referer: req.referer,
+                user_agent: req.user_agent,
+                proxy_url: settings.effective_proxy(),
+            };
+            let eng = engine.clone();
+            let scheduler = adaptive_scheduler.clone();
+            tokio::spawn(async move {
+                run_live_recording_job(
+                    dl_id,
+                    eng,
+                    mgr,
+                    scheduler,
+                    host_for_slot,
+                    out_dir,
+                    file_name,
+                    rec_req,
+                    cancel_rx,
+                )
+                .await;
+            });
+            initial_resp
         }
         Command::AddMediaDownload(req) => {
             if let Err(err) = afflux_core::media::validate_http_url(&req.source_url) {
@@ -1382,9 +1688,37 @@ async fn process_envelope(
                     ));
                 }
             };
+            let extract_guard = match shared_extract_queue().try_enqueue() {
+                Ok(g) => g,
+                Err(msg) => {
+                    return Some(Envelope::response_err(id, ErrorCode::Internal, msg));
+                }
+            };
             let tx = reply_tx.clone();
+            let stop_rx = shutdown_to_control(shutdown_tx.subscribe());
             tokio::spawn(async move {
-                let reply = match run_yt_dlp_extract(&mgr, &url, &ExtractOptions::default()).await {
+                let mut stop_wait = stop_rx.clone();
+                let _permit = tokio::select! {
+                    p = extract_guard.acquire() => match p {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = tx.send(Envelope::response_err(id, ErrorCode::Internal, "extraction queue closed")).await;
+                            return;
+                        }
+                    },
+                    _ = wait_control_stop(&mut stop_wait) => {
+                        let _ = tx.send(Envelope::response_err(id, ErrorCode::Internal, "daemon stopped")).await;
+                        return;
+                    }
+                };
+                let reply = match run_yt_dlp_extract_cancellable(
+                    &mgr,
+                    &url,
+                    &ExtractOptions::default(),
+                    stop_rx,
+                )
+                .await
+                {
                     Ok(info) => {
                         Envelope::response_ok(id, ResponsePayload::MediaInfo(map_media_info(info)))
                     }
@@ -1932,6 +2266,157 @@ fn map_media_info(info: MediaInfo) -> MediaInfoView {
     }
 }
 
+/// Shared concurrency limiter + bounded waiting queue for all `yt-dlp` subprocesses.
+struct ExtractQueue {
+    sem: Arc<tokio::sync::Semaphore>,
+    in_flight_or_queued: Arc<std::sync::atomic::AtomicUsize>,
+    max_total: usize,
+}
+
+struct ExtractTicket {
+    sem: Arc<tokio::sync::Semaphore>,
+    in_flight_or_queued: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ExtractTicket {
+    async fn acquire(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        self.sem.clone().acquire_owned().await
+    }
+}
+
+impl Drop for ExtractTicket {
+    fn drop(&mut self) {
+        self.in_flight_or_queued
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl ExtractQueue {
+    fn try_enqueue(&self) -> Result<ExtractTicket, &'static str> {
+        loop {
+            let cur = self
+                .in_flight_or_queued
+                .load(std::sync::atomic::Ordering::Acquire);
+            if cur >= self.max_total {
+                return Err("media extraction queue is full; try again shortly");
+            }
+            if self
+                .in_flight_or_queued
+                .compare_exchange(
+                    cur,
+                    cur + 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(ExtractTicket {
+                    sem: self.sem.clone(),
+                    in_flight_or_queued: self.in_flight_or_queued.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn shared_extract_queue() -> &'static ExtractQueue {
+    static QUEUE: std::sync::OnceLock<ExtractQueue> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| ExtractQueue {
+        sem: Arc::new(tokio::sync::Semaphore::new(2)),
+        in_flight_or_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_total: 10,
+    })
+}
+
+async fn wait_control_stop(cancel_rx: &mut watch::Receiver<ControlSignal>) -> ControlSignal {
+    loop {
+        let sig = *cancel_rx.borrow();
+        if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
+            return sig;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<ControlSignal>().await;
+        }
+    }
+}
+
+fn shutdown_to_control(mut shut_rx: watch::Receiver<bool>) -> watch::Receiver<ControlSignal> {
+    let (tx, rx) = watch::channel(ControlSignal::Run);
+    tokio::spawn(async move {
+        while !*shut_rx.borrow() {
+            if shut_rx.changed().await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(ControlSignal::Shutdown);
+    });
+    rx
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_recording_job(
+    dl_id: u64,
+    eng: DownloadEngine,
+    mgr: afflux_core::media::extractor::SidecarManager,
+    scheduler: SlotScheduler,
+    host_for_slot: String,
+    out_dir: PathBuf,
+    desired_name: String,
+    rec_req: LiveRecordRequest,
+    mut cancel_rx: watch::Receiver<ControlSignal>,
+) {
+    let _ = eng
+        .transition_extracting_to_downloading(dl_id, &desired_name, false)
+        .await;
+    let _permit = tokio::select! {
+        p = scheduler.acquire_for(Some(dl_id), &host_for_slot, 1, 0) => p,
+        sig = wait_control_stop(&mut cancel_rx) => {
+            eng.finish_adaptive_job(
+                dl_id,
+                Err(CoreError::Internal(if sig == ControlSignal::Cancel { "canceled".into() } else { "daemon stopped".into() })),
+                sig == ControlSignal::Cancel,
+            ).await;
+            return;
+        }
+    };
+    let staged_path = rec_req.output_path.clone();
+    match record_live_stream_mkv(&mgr, &rec_req, cancel_rx).await {
+        Ok(outcome) => {
+            if outcome.stopped_by == Some(ControlSignal::Cancel) {
+                let _ = std::fs::remove_file(&staged_path);
+                eng.finish_adaptive_job(dl_id, Err(CoreError::Internal("canceled".into())), true)
+                    .await;
+                return;
+            }
+            match publish_no_replace(&out_dir, &outcome.output_path, &desired_name) {
+                Ok(published) => {
+                    if let Some(final_name) = published.file_name().and_then(|s| s.to_str()) {
+                        let _ = eng
+                            .db()
+                            .update_filename_and_category(
+                                dl_id,
+                                final_name.to_string(),
+                                "Video".into(),
+                            )
+                            .await;
+                    }
+                    eng.finish_adaptive_job(dl_id, Ok(published), false).await;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&outcome.output_path);
+                    eng.finish_adaptive_job(dl_id, Err(err), false).await;
+                }
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_path);
+            eng.finish_adaptive_job(dl_id, Err(err), false).await;
+        }
+    }
+}
+
 async fn spawn_tracked_adaptive(
     id: u64,
     engine: &DownloadEngine,
@@ -2037,29 +2522,16 @@ async fn spawn_tracked_adaptive(
             }
         });
 
-        let wait_stop = async {
-            loop {
-                let sig = *cancel_rx.borrow();
-                if matches!(sig, ControlSignal::Cancel | ControlSignal::Shutdown) {
-                    return sig;
-                }
-                if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<ControlSignal>().await;
-                }
-            }
-        };
-
         let limiter = Some(eng.global_limiter());
-        let (result, canceled) = tokio::select! {
-            res = download_and_mux_adaptive_tracked(&mgr, &adaptive_req, Some(cb), limiter) => (res, false),
-            sig = wait_stop => {
-                if sig == ControlSignal::Cancel {
-                    (Err(CoreError::Internal("canceled".into())), true)
-                } else {
-                    (Err(CoreError::Internal("daemon stopped before mux completed".into())), false)
-                }
-            }
-        };
+        let result = download_and_mux_adaptive_cancellable(
+            &mgr,
+            &adaptive_req,
+            Some(cb),
+            limiter,
+            Some(cancel_rx.clone()),
+        )
+        .await;
+        let canceled = result.is_err() && *cancel_rx.borrow() == ControlSignal::Cancel;
         prog_task.abort();
 
         match &result {

@@ -19,9 +19,10 @@ pub use protocol::{
     DEFAULT_LIST_LIMIT, DaemonSettings, DaemonStatus, DownloadEvent, DownloadInfo, DownloadState,
     EnqueueMediaRequest, Envelope, ErrorCode, ErrorPayload, HandshakeRequest, HandshakeResponse,
     ListDownloadsRequest, MAX_LIST_LIMIT, MediaInfoView, MediaSidecarItem, MediaSidecarStatus,
-    MediaTrackView, OverwriteMode, PROTOCOL_VERSION, PostActionSpec, ProxyStatusInfo, QueueInfo,
-    RefreshDownloadUrlRequest, ResponsePayload, ScheduleEndActionSpec, ScheduleInfo,
-    ScheduleStartActionSpec, SegmentInfo, UpdateCheckInfo, UpsertQueueRequest,
-    UpsertScheduleRequest, is_allowed_for_nmh, sanitize_browser_add_request,
+    MediaTrackView, OverwriteMode, PROTOCOL_VERSION, PlaylistEntryView, PlaylistInfoView,
+    PostActionSpec, ProxyStatusInfo, QueueInfo, RecordLiveStreamRequest, RefreshDownloadUrlRequest,
+    ResponsePayload, ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec, SegmentInfo,
+    UpdateCheckInfo, UpsertQueueRequest, UpsertScheduleRequest, is_allowed_for_nmh,
+    sanitize_browser_add_request,
 };
 pub use transport::{IpcListener, IpcStream, default_endpoint};

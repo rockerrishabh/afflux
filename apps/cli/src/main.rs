@@ -171,6 +171,8 @@ enum Cmd {
     },
     /// Extract media metadata (formats, tracks, subtitles) via provisioned yt-dlp sidecar.
     Extract { url: String },
+    /// Extract flat playlist entries via provisioned yt-dlp sidecar.
+    Playlist { url: String },
     /// Check GitHub Releases for a newer Afflux version (opt-outable, no telemetry).
     CheckUpdate {
         #[arg(long)]
@@ -819,6 +821,7 @@ async fn main() {
             SidecarAction::Remove => Command::RemoveSidecars,
         },
         Cmd::Extract { url } => Command::ExtractMedia { url },
+        Cmd::Playlist { url } => Command::ExtractPlaylist { url },
         Cmd::CheckUpdate { force } => Command::CheckForUpdates { force },
         Cmd::RegisterNmh {
             nmh_bin,
@@ -969,6 +972,9 @@ async fn main() {
                 "{}",
                 serde_json::to_string_pretty(&info).unwrap_or_default()
             );
+        }
+        ResponsePayload::PlaylistInfo(pl) => {
+            println!("{}", serde_json::to_string_pretty(&pl).unwrap_or_default());
         }
         ResponsePayload::Error(err) => {
             eprintln!("error ({:?}): {}", err.code, err.message);
