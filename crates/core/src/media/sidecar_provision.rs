@@ -702,9 +702,11 @@ impl StagingDirGuard {
     }
 
     async fn cleanup(mut self) {
-        if let Some(dir) = self.0.take() {
+        if let Some(dir) = self.0.as_ref() {
             let _ = fs::remove_dir_all(dir).await;
         }
+        // Only disarm Drop after remove_dir_all finishes so cancellation mid-await still cleans up.
+        self.0 = None;
     }
 }
 

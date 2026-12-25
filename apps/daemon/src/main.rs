@@ -745,6 +745,16 @@ async fn process_envelope(
             let sem = adaptive_sem.clone();
             let tx = reply_tx.clone();
             tokio::spawn(async move {
+                // Bound concurrent yt-dlp extractions across all clients so NMH/overlay
+                // traffic cannot spawn unbounded Python subprocesses.
+                static EXTRACT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                    std::sync::OnceLock::new();
+                let extract_sem = EXTRACT_SEM
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone();
+                let Ok(_extract_permit) = extract_sem.acquire_owned().await else {
+                    return;
+                };
                 let opts = ExtractOptions {
                     referer: req.referer.clone(),
                     user_agent: req.user_agent.clone(),
@@ -915,6 +925,13 @@ async fn process_envelope(
                     id,
                     ErrorCode::ExtractorUnavailable,
                     "ffmpeg sidecar is required for adaptive HLS/DASH muxing (Settings → Install Sidecars)",
+                ));
+            }
+            if req.audio_only && req.audio_url.is_some() {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "audio_only cannot be combined with audio_url",
                 ));
             }
             let cur_settings = settings.snapshot();

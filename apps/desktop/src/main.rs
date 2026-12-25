@@ -490,6 +490,7 @@ fn main() {
                 && let Some(id) = parse_selected_id(&win)
             {
                 target.set(Some(id));
+                win.set_refresh_target_id(id.to_string().into());
                 win.set_refresh_url(SharedString::default());
                 win.set_refresh_cookie(SharedString::default());
                 win.set_refresh_referer(SharedString::default());
@@ -1000,12 +1001,14 @@ async fn ipc_worker(
         // 3. Initial paginated ListDownloads + status + settings. Any failed
         // initial send means this connection is unusable: do not report
         // "Connected" for a half-initialized session.
-        let mut refresh_req_ids = std::collections::HashSet::<u64>::new();
-        let mut extract_req_ids = std::collections::HashSet::<u64>::new();
+        // Keep single latest-only slots for UI-state-owning requests so older replies
+        // cannot overwrite newer modal state; keep HashSet only for additive media adds.
+        let mut refresh_req_id: Option<u64> = None;
+        let mut extract_req_id: Option<u64> = None;
         let mut media_add_req_ids = std::collections::HashSet::<u64>::new();
-        let mut sidecar_req_ids = std::collections::HashSet::<u64>::new();
-        let mut update_req_ids = std::collections::HashSet::<u64>::new();
-        let mut settings_save_req_ids = std::collections::HashSet::<u64>::new();
+        let mut sidecar_req_id: Option<u64> = None;
+        let mut update_req_id: Option<u64> = None;
+        let mut settings_save_req_id: Option<u64> = None;
         let mut banner_deadline: Option<Instant> = None;
         let mut staging_list = BTreeMap::<u64, DownloadInfo>::new();
         let mut list_req_id = send_req(
@@ -1150,7 +1153,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::Settings(cfg) => {
-                                    let was_save = settings_save_req_ids.remove(&id);
+                                    let was_save = settings_save_req_id == Some(id);
+                                    if was_save {
+                                        settings_save_req_id = None;
+                                    }
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());
                                         win.set_settings_speed_kbps((cfg.global_speed_limit_bps / 1024).to_string().into());
@@ -1175,7 +1181,8 @@ async fn ipc_worker(
                                                 "Adaptive media download started — muxing with ffmpeg into your downloads folder.".into(),
                                             );
                                         });
-                                    } else if refresh_req_ids.remove(&id) {
+                                    } else if refresh_req_id == Some(id) {
+                                        refresh_req_id = None;
                                         update_ui(&weak, |win| {
                                             win.set_show_refresh_dialog(false);
                                             win.set_refresh_error(SharedString::default());
@@ -1184,25 +1191,30 @@ async fn ipc_worker(
                                 }
                                 ResponsePayload::Error(err) => {
                                     let msg = err.message;
-                                    if settings_save_req_ids.remove(&id) {
+                                    if settings_save_req_id == Some(id) {
+                                        settings_save_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_settings_note(format!("Save failed: {msg}").into());
                                         });
-                                    } else if refresh_req_ids.remove(&id) {
+                                    } else if refresh_req_id == Some(id) {
+                                        refresh_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_refresh_error(msg.into());
                                         });
-                                    } else if extract_req_ids.remove(&id) {
+                                    } else if extract_req_id == Some(id) {
+                                        extract_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_media_loading(false);
                                             win.set_media_error(msg.into());
                                         });
-                                    } else if sidecar_req_ids.remove(&id) {
+                                    } else if sidecar_req_id == Some(id) {
+                                        sidecar_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_settings_sidecars_busy(false);
                                             win.set_settings_sidecar_summary(format!("Failed: {msg}").into());
                                         });
-                                    } else if update_req_ids.remove(&id) {
+                                    } else if update_req_id == Some(id) {
+                                        update_req_id = None;
                                         update_ui(&weak, move |win| {
                                             win.set_settings_update_status(format!("Update check failed: {msg}").into());
                                         });
@@ -1218,9 +1230,10 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::SidecarStatus(sc) => {
-                                    if !sidecar_req_ids.remove(&id) {
+                                    if sidecar_req_id != Some(id) {
                                         continue;
                                     }
+                                    sidecar_req_id = None;
                                     let summary = if sc.ready {
                                         format!("Ready · pair {}", sc.yt_dlp_pair_tag)
                                     } else {
@@ -1272,9 +1285,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::UpdateCheck(info) => {
-                                    if !update_req_ids.remove(&id) {
+                                    if update_req_id != Some(id) {
                                         continue;
                                     }
+                                    update_req_id = None;
                                     let text = if info.skipped {
                                         "Update check skipped (disabled).".into()
                                     } else if info.update_available {
@@ -1292,9 +1306,10 @@ async fn ipc_worker(
                                     });
                                 }
                                 ResponsePayload::MediaInfo(info) => {
-                                    if !extract_req_ids.remove(&id) {
+                                    if extract_req_id != Some(id) {
                                         continue;
                                     }
+                                    extract_req_id = None;
                                     let title = info
                                         .title
                                         .clone()
@@ -1556,90 +1571,66 @@ async fn ipc_worker(
                             let _ = send_req(&mut writer, &mut next_id, Command::ResumeAll).await;
                         }
                         UiCmd::RefreshLink { id, url, cookies, referer, user_agent } => {
-                            if let Some(req_id) = send_req(&mut writer, &mut next_id, Command::RefreshDownloadUrl(RefreshDownloadUrlRequest {
+                            refresh_req_id = send_req(&mut writer, &mut next_id, Command::RefreshDownloadUrl(RefreshDownloadUrlRequest {
                                 id,
                                 url,
                                 headers: BTreeMap::new(),
                                 cookies,
                                 referer,
                                 user_agent,
-                            })).await {
-                                refresh_req_ids.insert(req_id);
-                            }
+                            })).await;
                         }
                         UiCmd::FetchSettings => {
                             let _ = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
                             let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
-                            if sidecar_req_ids.is_empty()
-                                && let Some(req_id) = send_req(&mut writer, &mut next_id, Command::GetSidecarStatus).await
-                            {
-                                sidecar_req_ids.insert(req_id);
+                            if sidecar_req_id.is_none() {
+                                sidecar_req_id = send_req(&mut writer, &mut next_id, Command::GetSidecarStatus).await;
                             }
                         }
                         UiCmd::InstallSidecars => {
-                            match send_req(&mut writer, &mut next_id, Command::InstallSidecars).await {
-                                Some(req_id) => {
-                                    sidecar_req_ids.insert(req_id);
-                                }
-                                None => {
-                                    update_ui(&weak, |win| {
-                                        win.set_settings_sidecars_busy(false);
-                                        win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
-                                    });
-                                }
+                            sidecar_req_id = send_req(&mut writer, &mut next_id, Command::InstallSidecars).await;
+                            if sidecar_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_sidecars_busy(false);
+                                    win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
+                                });
                             }
                         }
                         UiCmd::RemoveSidecars => {
-                            match send_req(&mut writer, &mut next_id, Command::RemoveSidecars).await {
-                                Some(req_id) => {
-                                    sidecar_req_ids.insert(req_id);
-                                }
-                                None => {
-                                    update_ui(&weak, |win| {
-                                        win.set_settings_sidecars_busy(false);
-                                        win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
-                                    });
-                                }
+                            sidecar_req_id = send_req(&mut writer, &mut next_id, Command::RemoveSidecars).await;
+                            if sidecar_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_sidecars_busy(false);
+                                    win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
+                                });
                             }
                         }
                         UiCmd::CheckForUpdates => {
-                            match send_req(&mut writer, &mut next_id, Command::CheckForUpdates { force: true }).await {
-                                Some(req_id) => {
-                                    update_req_ids.insert(req_id);
-                                }
-                                None => {
-                                    update_ui(&weak, |win| {
-                                        win.set_settings_update_status("Failed: daemon unreachable.".into());
-                                    });
-                                }
+                            update_req_id = send_req(&mut writer, &mut next_id, Command::CheckForUpdates { force: true }).await;
+                            if update_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_update_status("Failed: daemon unreachable.".into());
+                                });
                             }
                         }
                         UiCmd::ExtractMedia(url) => {
-                            match send_req(&mut writer, &mut next_id, Command::ExtractMedia { url }).await {
-                                Some(req_id) => {
-                                    extract_req_ids.insert(req_id);
-                                }
-                                None => {
-                                    update_ui(&weak, |win| {
-                                        win.set_media_loading(false);
-                                        win.set_media_error("Failed: daemon unreachable.".into());
-                                    });
-                                }
+                            extract_req_id = send_req(&mut writer, &mut next_id, Command::ExtractMedia { url }).await;
+                            if extract_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_media_loading(false);
+                                    win.set_media_error("Failed: daemon unreachable.".into());
+                                });
                             }
                         }
                         UiCmd::SaveSettings(cfg) => {
                             // "Saved" is only reported once the daemon's Settings
                             // response (or its error) comes back for this request ID.
-                            match send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await {
-                                Some(req_id) => {
-                                    settings_save_req_ids.insert(req_id);
-                                }
-                                None => {
-                                    banner_deadline = Some(Instant::now() + Duration::from_secs(5));
-                                    update_ui(&weak, |win| {
-                                        win.set_settings_note("Save failed: daemon unreachable.".into());
-                                    });
-                                }
+                            settings_save_req_id = send_req(&mut writer, &mut next_id, Command::UpdateSettings(cfg)).await;
+                            if settings_save_req_id.is_none() {
+                                banner_deadline = Some(Instant::now() + Duration::from_secs(5));
+                                update_ui(&weak, |win| {
+                                    win.set_settings_note("Save failed: daemon unreachable.".into());
+                                });
                             }
                         }
                     }

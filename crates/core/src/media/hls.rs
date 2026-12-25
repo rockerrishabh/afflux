@@ -151,7 +151,9 @@ pub fn parse_m3u8(input: &str, base_url: &str) -> Result<HlsPlaylist, CoreError>
     let mut pending_stream_inf: Option<Vec<(String, String)>> = None;
     let mut pending_extinf: Option<(f64, Option<String>)> = None;
     let mut pending_byte_range_raw: Option<String> = None;
-    let mut last_range_end: HashMap<String, u64> = HashMap::new();
+    // RFC 8216 §4.3.2.2: omitted BYTERANGE offset continues only from the immediately
+    // preceding segment if it targeted the exact same resource URI.
+    let mut prev_byte_range: Option<(String, u64)> = None;
     let mut current_key: Option<HlsKey> = None;
     let mut next_sequence: u64 = 0;
     let mut sequence_initialized = false;
@@ -256,13 +258,28 @@ pub fn parse_m3u8(input: &str, base_url: &str) -> Result<HlsPlaylist, CoreError>
             });
         } else if let Some((duration_secs, title)) = pending_extinf.take() {
             let uri = resolve_http_ref(&base, line)?;
-            let byte_range = pending_byte_range_raw.take().and_then(|raw| {
-                let br = parse_byte_range(&raw, last_range_end.get(&uri).copied())?;
-                if let Some(end) = br.offset.checked_add(br.length) {
-                    last_range_end.insert(uri.clone(), end);
+            let byte_range = match pending_byte_range_raw.take() {
+                Some(raw) => {
+                    let prior = prev_byte_range
+                        .as_ref()
+                        .filter(|(prev_uri, _)| prev_uri == &uri)
+                        .map(|(_, end)| *end);
+                    let br = parse_byte_range(&raw, prior).ok_or_else(|| {
+                        CoreError::InvalidRequest(
+                            "invalid or ambiguous #EXT-X-BYTERANGE offset".into(),
+                        )
+                    })?;
+                    let end = br.offset.checked_add(br.length).ok_or_else(|| {
+                        CoreError::InvalidRequest("#EXT-X-BYTERANGE overflows u64".into())
+                    })?;
+                    prev_byte_range = Some((uri.clone(), end));
+                    Some(br)
                 }
-                Some(br)
-            });
+                None => {
+                    prev_byte_range = None;
+                    None
+                }
+            };
             segments.push(HlsSegment {
                 sequence: next_sequence,
                 uri,
@@ -795,8 +812,32 @@ media.mp4
     }
 
     #[test]
-    fn parses_interleaved_byterange_offsets_per_uri() {
-        let m3u8 = "\
+    fn rejects_interleaved_omitted_byterange_offset_and_allows_consecutive() {
+        let valid = "\
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-TARGETDURATION:6
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:100@0
+a.ts
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:40
+a.ts
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:50@10
+b.ts
+#EXT-X-ENDLIST
+";
+        let HlsPlaylist::Media(media) = parse_m3u8(valid, "https://example.com/list.m3u8").unwrap()
+        else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(media.segments.len(), 3);
+        assert_eq!(media.segments[0].byte_range.unwrap().offset, 0);
+        assert_eq!(media.segments[1].byte_range.unwrap().offset, 100);
+        assert_eq!(media.segments[2].byte_range.unwrap().offset, 10);
+
+        let interleaved = "\
 #EXTM3U
 #EXT-X-VERSION:4
 #EXT-X-TARGETDURATION:6
@@ -809,20 +850,9 @@ b.ts
 #EXTINF:5.0,
 #EXT-X-BYTERANGE:40
 a.ts
-#EXTINF:5.0,
-#EXT-X-BYTERANGE:20
-b.ts
 #EXT-X-ENDLIST
 ";
-        let HlsPlaylist::Media(media) = parse_m3u8(m3u8, "https://example.com/list.m3u8").unwrap()
-        else {
-            panic!("expected media playlist");
-        };
-        assert_eq!(media.segments.len(), 4);
-        assert_eq!(media.segments[0].byte_range.unwrap().offset, 0);
-        assert_eq!(media.segments[1].byte_range.unwrap().offset, 10);
-        assert_eq!(media.segments[2].byte_range.unwrap().offset, 100);
-        assert_eq!(media.segments[3].byte_range.unwrap().offset, 60);
+        assert!(parse_m3u8(interleaved, "https://example.com/list.m3u8").is_err());
     }
 
     #[test]

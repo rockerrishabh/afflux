@@ -1227,6 +1227,15 @@ impl DownloadEngine {
             }
         }
 
+        // Aborted sibling workers may have written bytes after their last checkpoint sync;
+        // sync the `.part` file before committing the final SQLite snapshot so crash recovery
+        // never records unsynced offsets.
+        if first_err.is_some()
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part_path)
+        {
+            f.sync_data()?;
+        }
+
         // Always do a final durable checkpoint.
         let final_segs = shared_segs.lock().await.clone();
         let downloaded = total_downloaded(&final_segs);

@@ -371,22 +371,35 @@ async fn main() {
                     read_json::<_, Envelope>(&mut d_stream, DEFAULT_MAX_FRAME_SIZE),
                 )
                 .await;
-                if !matches!(
-                    hs_resp,
+                match hs_resp {
                     Ok(Ok(Some(Envelope::Response {
                         payload: afflux_ipc::ResponsePayload::Handshake(_),
                         ..
-                    })))
-                ) {
-                    let _ = write_json(
-                        &mut browser_out,
-                        &BrowserEnvelope::error(req_id, ErrorCode::VersionMismatch),
-                        NMH_MAX_RESPONSE_SIZE,
-                    )
-                    .await;
-                    continue;
+                    }))) => {
+                        handshake_sent = true;
+                    }
+                    Ok(Ok(Some(Envelope::Response {
+                        payload: afflux_ipc::ResponsePayload::Error(err),
+                        ..
+                    }))) if err.code == ErrorCode::VersionMismatch => {
+                        let _ = write_json(
+                            &mut browser_out,
+                            &BrowserEnvelope::error(req_id, ErrorCode::VersionMismatch),
+                            NMH_MAX_RESPONSE_SIZE,
+                        )
+                        .await;
+                        continue;
+                    }
+                    _ => {
+                        let _ = write_json(
+                            &mut browser_out,
+                            &BrowserEnvelope::error(req_id, ErrorCode::Internal),
+                            NMH_MAX_RESPONSE_SIZE,
+                        )
+                        .await;
+                        continue;
+                    }
                 }
-                handshake_sent = true;
             }
 
             let mut d_conn = split_daemon_conn(d_stream);

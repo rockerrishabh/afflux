@@ -288,6 +288,7 @@ export component MainWindow inherits Window {
 
     // Refresh Expired Link modal
     in-out property <bool> show-refresh-dialog: false;
+    in property <string> refresh-target-id: "";
     in-out property <string> refresh-url: "";
     in-out property <string> refresh-cookie: "";
     in-out property <string> refresh-referer: "";
@@ -1056,7 +1057,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 10px;
-                    Text { text: "Refresh Expired Link (#" + root.selected-id + ")"; font-size: 15px; font-weight: 600; color: root.fg; }
+                    Text { text: "Refresh Expired Link (#" + root.refresh-target-id + ")"; font-size: 15px; font-weight: 600; color: root.fg; }
                     Text { text: "Checks total size and 64 KiB overlap bytes before saving new validators and resuming."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
                     LineEdit { placeholder-text: "New HTTP/HTTPS URL"; text <=> root.refresh-url; }
                     LineEdit { placeholder-text: "Cookie header (optional)"; text <=> root.refresh-cookie; }
