@@ -17,7 +17,10 @@ jobs:
   check:
     name: Build, lint & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +66,7 @@ jobs:
         run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 
       - name: Test workspace (all features)
-        timeout-minutes: 20
+        timeout-minutes: 25
         # The hosted Windows runner places every step process in a job that
         # denies CREATE_BREAKAWAY_FROM_JOB (verified: the strict breakaway
         # test fails there), so on Windows CI the test verifies the safe
