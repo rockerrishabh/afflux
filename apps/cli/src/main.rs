@@ -303,10 +303,16 @@ fn register_windows_registry_keys(
     };
     for root in keys {
         let full_key = format!(r"{root}\{NMH_HOST_NAME}");
-        let status = std::process::Command::new("reg")
-            .args([
-                "add", &full_key, "/ve", "/t", "REG_SZ", "/d", &abs_str, "/f",
-            ])
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args([
+            "add", &full_key, "/ve", "/t", "REG_SZ", "/d", &abs_str, "/f",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let status = cmd
             .status()
             .map_err(|e| format!("failed to run reg.exe for {full_key}: {e}"))?;
         if !status.success() {

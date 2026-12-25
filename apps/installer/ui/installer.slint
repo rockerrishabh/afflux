@@ -1,20 +1,44 @@
 import { CheckBox, Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
+component StepPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> done: false;
+
+    height: 26px;
+    border-radius: 6px;
+    background: root.active ? #14332C : #1C2934;
+    border-width: root.active ? 1px : 0px;
+    border-color: #2A5B4E;
+
+    min-width: txt.preferred-width + 20px;
+    txt := Text {
+        text: root.done ? "✓ " + root.label : root.label;
+        color: root.active ? #5DE4C7 : (root.done ? #9FE8D8 : #8BA0AE);
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component InstallerWindow inherits Window {
     title: "Afflux Setup";
-    preferred-width: 520px;
-    preferred-height: 410px;
-    min-width: 480px;
-    min-height: 380px;
-    background: #111318;
+    icon: @image-url("../../../assets/icons/afflux-128.png");
+    preferred-width: 560px;
+    preferred-height: 440px;
+    min-width: 500px;
+    min-height: 400px;
+    background: #10161D;
 
-    in property <string> app-version: "0.1.0";
+    in property <string> app-version: "0.2.0";
     in property <string> install-dir: "";
     in property <bool> already-installed: false;
     in property <bool> busy: false;
-    in property <string> status-text: "Ready to install Afflux for your user account (no administrator rights required).";
+    in property <string> status-text: "Install for your account without administrator access.";
     in property <bool> is-error: false;
     in property <bool> finished: false;
+    in property <float> progress: 0.0;
 
     in-out property <bool> register-nmh: true;
     in-out property <bool> register-autostart: true;
@@ -25,155 +49,265 @@ export component InstallerWindow inherits Window {
     callback close-clicked();
 
     VerticalBox {
-        padding: 20px;
-        spacing: 12px;
+        padding: 0px;
+        spacing: 0px;
 
-        // Header
-        HorizontalBox {
-            spacing: 12px;
-            alignment: start;
+        // Top bar matching Setup mockups
+        Rectangle {
+            height: 48px;
+            background: #0D1218;
+            border-width: 0px;
 
-            Rectangle {
-                width: 40px;
-                height: 40px;
-                border-radius: 10px;
-                background: #3b82f6;
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Image {
+                        source: @image-url("../../../assets/icons/afflux-48.png");
+                        width: 24px;
+                        height: 24px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Afflux Setup";
+                        color: #EEF5F8;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
 
                 Text {
-                    text: "A";
-                    color: #ffffff;
-                    font-size: 22px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
+                    text: "v" + root.app-version + "  /  PER-USER";
+                    color: #7E92A0;
+                    font-size: 11px;
                     vertical-alignment: center;
                 }
             }
+        }
 
+        Rectangle { height: 1px; background: #1E2A35; }
+
+        // Main body
+        VerticalLayout {
+            padding: 22px;
+            spacing: 14px;
+            vertical-stretch: 1;
+
+            // 01 Ready / 02 Install / 03 Done stepper
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                StepPill {
+                    label: "01 Ready";
+                    active: !root.busy && !root.finished;
+                    done: root.busy || root.finished;
+                }
+                StepPill {
+                    label: "02 Install";
+                    active: root.busy;
+                    done: root.finished && !root.is-error;
+                }
+                StepPill {
+                    label: "03 Done";
+                    active: root.finished && !root.is-error;
+                }
+            }
+
+            // Headline
             VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-
+                spacing: 4px;
                 Text {
-                    text: root.already-installed ? "Afflux Setup — Update / Manage" : "Afflux Setup";
-                    color: #f3f4f6;
-                    font-size: 18px;
+                    text: root.busy
+                        ? "Installing Afflux..."
+                        : (root.finished && !root.is-error)
+                            ? (root.already-installed ? "Afflux is installed" : "Afflux was removed")
+                            : (root.already-installed ? "Update or manage Afflux" : "Install Afflux");
+                    color: #EEF5F8;
+                    font-size: 26px;
                     font-weight: 700;
                 }
                 Text {
-                    text: "Version " + root.app-version + " · Per-user install (no admin/sudo required)";
-                    color: #9ca3af;
-                    font-size: 12px;
+                    text: root.busy
+                        ? "Keep this window open until setup finishes."
+                        : (root.finished && !root.is-error)
+                            ? "Your downloads and history stay safe on your device."
+                            : "Install for your account without administrator access.";
+                    color: #93A6B4;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
             }
-        }
 
-        // Target directory card
-        Rectangle {
-            background: #181b22;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: #272c38;
+            // Location / Progress card
+            Rectangle {
+                background: #1C2934;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.is-error ? #7F1D1D : #263746;
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
 
-                Text {
-                    text: "Install Location";
-                    color: #9ca3af;
-                    font-size: 11px;
-                    font-weight: 600;
-                }
-                Text {
-                    text: root.install-dir;
-                    color: #e5e7eb;
-                    font-size: 12px;
-                    overflow: elide;
+                    if !root.busy : Text {
+                        text: "Installation location";
+                        color: #5DE4C7;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                    if !root.busy : Text {
+                        text: root.install-dir;
+                        color: #EEF5F8;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+
+                    if root.busy : HorizontalLayout {
+                        Text {
+                            text: "Installing application files";
+                            color: #EEF5F8;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: Math.round(root.progress * 100) + "%";
+                            color: #5DE4C7;
+                            font-size: 12px;
+                            font-weight: 700;
+                        }
+                    }
+                    if root.busy : Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #10161D;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: 6px;
+                            width: parent.width * Math.max(0.05, Math.min(1.0, root.progress));
+                            border-radius: 3px;
+                            background: #5DE4C7;
+                        }
+                    }
                 }
             }
-        }
 
-        // Options card
-        Rectangle {
-            background: #181b22;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: #272c38;
-
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-
+            // Options (hidden once finished cleanly)
+            if !root.busy && !root.finished : VerticalLayout {
+                spacing: 6px;
                 CheckBox {
                     text: "Register browser Native Messaging host (Chrome, Edge, Firefox)";
                     checked <=> root.register-nmh;
-                    enabled: !root.busy;
                 }
                 CheckBox {
                     text: "Start Afflux Tray automatically at sign-in";
                     checked <=> root.register-autostart;
-                    enabled: !root.busy;
                 }
                 CheckBox {
                     text: "Create application menu shortcut";
                     checked <=> root.create-shortcut;
-                    enabled: !root.busy;
                 }
             }
-        }
 
-        // Status banner
-        Rectangle {
-            background: root.is-error ? #2d1619 : #1f242e;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: root.is-error ? #7f1d1d : #2e3545;
-
-            VerticalLayout {
-                padding: 10px;
-                Text {
-                    text: root.status-text;
-                    color: root.is-error ? #fca5a5 : #d1d5db;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-
-        Rectangle { vertical-stretch: 1; }
-
-        // Footer credits & action buttons
-        HorizontalBox {
-            spacing: 8px;
-            alignment: space-between;
-
+            // Status / result text
             Text {
-                text: "GPL-3.0-only · UI built with Slint";
-                color: #6b7280;
-                font-size: 11px;
-                vertical-alignment: center;
+                text: root.status-text;
+                color: root.is-error ? #FCA5A5 : #8BA0AE;
+                font-size: 12px;
+                wrap: word-wrap;
             }
+
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        Rectangle { height: 1px; background: #1E2A35; }
+
+        // Footer with clean Slint GPLv3 credit
+        Rectangle {
+            height: 58px;
+            background: #0D1218;
 
             HorizontalLayout {
-                spacing: 8px;
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 10px;
+                alignment: space-between;
 
-                if root.already-installed : Button {
-                    text: "Uninstall";
-                    enabled: !root.busy;
-                    clicked => { root.uninstall-clicked(); }
+                Text {
+                    text: "UI built with Slint · GPL-3.0-only";
+                    color: #7E92A0;
+                    font-size: 11px;
+                    vertical-alignment: center;
                 }
 
-                Button {
-                    text: root.finished ? "Close" : "Cancel";
-                    enabled: !root.busy;
-                    clicked => { root.close-clicked(); }
-                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
 
-                Button {
-                    text: root.busy ? "Working…" : (root.already-installed ? "Update / Repair" : "Install");
-                    primary: true;
-                    enabled: !root.busy;
-                    clicked => { root.install-clicked(); }
+                    if root.already-installed && !root.finished : Rectangle {
+                        width: 86px;
+                        height: 36px;
+                        border-radius: 8px;
+                        background: ta-un.has-hover ? #3B1D20 : #1C2934;
+                        border-width: 1px;
+                        border-color: ta-un.has-hover ? #991B1B : #2C3D4D;
+                        Text {
+                            text: "Uninstall";
+                            color: #FCA5A5;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ta-un := TouchArea {
+                            enabled: !root.busy;
+                            clicked => { root.uninstall-clicked(); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 78px;
+                        height: 36px;
+                        border-radius: 8px;
+                        background: ta-close.has-hover ? #1C2934 : transparent;
+                        Text {
+                            text: root.finished ? "Close" : "Cancel";
+                            color: #EEF5F8;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ta-close := TouchArea {
+                            enabled: !root.busy;
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+
+                    if !root.finished : Rectangle {
+                        width: 132px;
+                        height: 36px;
+                        border-radius: 8px;
+                        background: root.busy ? #1C2934 : (ta-go.pressed ? #35C4A6 : ta-go.has-hover ? #4AD7B9 : #5DE4C7);
+                        Text {
+                            text: root.busy ? "Installing…" : (root.already-installed ? "Update / Repair" : "Install →");
+                            color: root.busy ? #8BA0AE : #0B1F1A;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ta-go := TouchArea {
+                            enabled: !root.busy;
+                            clicked => { root.install-clicked(); }
+                        }
+                    }
                 }
             }
         }

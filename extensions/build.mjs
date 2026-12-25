@@ -40,6 +40,14 @@ for (const target of targets) {
   for (const file of target.extras) {
     copyFileSync(join(root, file), join(out, file.split("/").pop()));
   }
+  const iconsOut = join(out, "icons");
+  mkdirSync(iconsOut, { recursive: true });
+  for (const sz of [16, 32, 48, 128]) {
+    copyFileSync(
+      join(root, "shared", "icons", `icon-${sz}.png`),
+      join(iconsOut, `icon-${sz}.png`),
+    );
+  }
   copyFileSync(join(root, target.manifest), join(out, "manifest.json"));
   console.log(`built dist/${target.name}`);
 }

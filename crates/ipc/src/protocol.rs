@@ -177,6 +177,7 @@ pub enum Command {
     },
     GetSidecarStatus,
     InstallSidecars,
+    RemoveSidecars,
     CheckForUpdates {
         #[serde(default)]
         force: bool,
@@ -240,6 +241,14 @@ pub struct MediaSidecarItem {
     pub version: String,
     pub installed: bool,
     pub verified: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub system_path: Option<String>,
+    #[serde(default)]
+    pub system_version: Option<String>,
 }
 
 /// Aggregate desktop sidecar status returned by `GetSidecarStatus` / `InstallSidecars`.
@@ -761,6 +770,7 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::GetSettings));
         assert!(!is_allowed_for_nmh(&Command::GetSidecarStatus));
         assert!(!is_allowed_for_nmh(&Command::InstallSidecars));
+        assert!(!is_allowed_for_nmh(&Command::RemoveSidecars));
         assert!(!is_allowed_for_nmh(&Command::CheckForUpdates {
             force: false
         }));

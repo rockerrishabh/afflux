@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Afflux">
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#14332C"/>
+  <polygon points="106,44 150,44 214,206 164,206 146,162 110,162 92,206 42,206" fill="#5DE4C7"/>
+  <polygon points="115,54 134,54 170,162 151,162" fill="#14332C"/>
+  <polygon points="132,150 182,134 170,196" fill="#14332C"/>
+  <polygon points="108,96 124,136 92,136" fill="#14332C"/>
+</svg>

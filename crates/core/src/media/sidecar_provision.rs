@@ -153,13 +153,21 @@ pub const fn current_platform_key() -> Option<&'static str> {
     }
 }
 
-/// Verification status for one sidecar item on disk.
+/// Verification status for one sidecar item on disk (managed and/or system PATH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarItemStatus {
     pub kind: SidecarKind,
     pub version: String,
     pub installed: bool,
     pub verified: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub system_path: Option<String>,
+    #[serde(default)]
+    pub system_version: Option<String>,
 }
 
 /// Aggregate status of the local desktop sidecar directory.
@@ -172,7 +180,115 @@ pub struct SidecarStatusReport {
     pub items: Vec<SidecarItemStatus>,
 }
 
-/// Inspects `sidecar_dir` against `manifest` without downloading or executing anything.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window_tokio(cmd: &mut Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn find_on_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            if !name.ends_with(".exe") {
+                let with_exe = dir.join(format!("{name}.exe"));
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_system_sidecar(kind: SidecarKind) -> (Option<String>, Option<String>) {
+    let (names, args): (&[&str], &[&str]) = match kind {
+        SidecarKind::YtDlp => (&["yt-dlp"], &["--version"]),
+        SidecarKind::Ffmpeg => (&["ffmpeg"], &["-version"]),
+        SidecarKind::QuickJs => (&["qjs", "quickjs"], &["--help"]),
+        SidecarKind::YtDlpEjs => return (None, None),
+    };
+    let Some(path) = find_on_path(names) else {
+        return (None, None);
+    };
+    let mut cmd = std::process::Command::new(&path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let version = cmd.output().ok().and_then(|out| {
+        let combined = if out.stdout.is_empty() {
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        } else {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let first = combined.lines().next()?.trim();
+        if first.is_empty() {
+            return None;
+        }
+        let cleaned = match kind {
+            SidecarKind::Ffmpeg => first
+                .strip_prefix("ffmpeg version ")
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or(first)
+                .to_string(),
+            SidecarKind::QuickJs => "installed".to_string(),
+            _ => first.chars().take(32).collect(),
+        };
+        Some(cleaned)
+    });
+    (Some(path.to_string_lossy().into_owned()), version)
+}
+
+/// Removes all Afflux-managed sidecars from `sidecar_dir` (never touches system PATH tools).
+pub fn remove_sidecars(
+    sidecar_dir: &Path,
+    upstream: &UpstreamSidecarManifest,
+    platform: Option<&str>,
+) -> Result<SidecarStatusReport, CoreError> {
+    if sidecar_dir.is_dir() {
+        for entry in std::fs::read_dir(sidecar_dir)?.flatten() {
+            let p = entry.path();
+            if p.file_type_safe_is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(inspect_sidecar_status(sidecar_dir, upstream, platform))
+}
+
+trait FileTypeExt {
+    fn file_type_safe_is_dir(&self) -> bool;
+}
+
+impl FileTypeExt for Path {
+    fn file_type_safe_is_dir(&self) -> bool {
+        std::fs::symlink_metadata(self)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    }
+}
+
+/// Inspects `sidecar_dir` against `manifest` (and checks system PATH read-only).
 pub fn inspect_sidecar_status(
     sidecar_dir: &Path,
     upstream: &UpstreamSidecarManifest,
@@ -199,25 +315,36 @@ pub fn inspect_sidecar_status(
     for art in artifacts {
         let path = sidecar_dir.join(&art.install_rel_path);
         let installed = path.is_file();
+        let local_entry = local_manifest.as_ref().and_then(|lm| lm.entry(art.kind));
+        let installed_version = installed
+            .then(|| local_entry.map(|e| e.version.clone()))
+            .flatten();
         let verified = installed
             && manifest_matches
-            && local_manifest
-                .as_ref()
-                .and_then(|lm| lm.entry(art.kind))
-                .is_some_and(|e| {
-                    e.version == art.version
-                        && e.rel_path == art.install_rel_path
-                        && file_sha256_hex(&path)
-                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(&e.sha256_hex))
-                });
+            && local_entry.is_some_and(|e| {
+                e.version == art.version
+                    && e.rel_path == art.install_rel_path
+                    && file_sha256_hex(&path)
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(&e.sha256_hex))
+            });
+        let update_available = installed
+            && !verified
+            && installed_version
+                .as_deref()
+                .is_some_and(|v| v != art.version);
         if !verified {
             all_ready = false;
         }
+        let (system_path, system_version) = detect_system_sidecar(art.kind);
         items.push(SidecarItemStatus {
             kind: art.kind,
             version: art.version.clone(),
             installed,
             verified,
+            installed_version,
+            update_available,
+            system_path,
+            system_version,
         });
     }
 
@@ -460,6 +587,7 @@ async fn run_yt_dlp_json(
 
     let args = build_yt_dlp_info_args(url, opts, Some(&qjs_path), playlist)?;
     let mut cmd = Command::new(&yt_dlp_path);
+    apply_no_window_tokio(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -597,6 +725,7 @@ pub async fn run_ffmpeg_mux(mgr: &SidecarManager, req: &MuxRequest) -> Result<()
     let ffmpeg_path = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
     let args = build_ffmpeg_mux_args(req)?;
     let mut cmd = Command::new(&ffmpeg_path);
+    apply_no_window_tokio(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1316,7 +1445,9 @@ async fn terminate_process_tree(pid: Option<u32>) {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let taskkill = PathBuf::from(root).join("System32").join("taskkill.exe");
         if taskkill.is_file() {
-            let _ = Command::new(taskkill)
+            let mut cmd = Command::new(taskkill);
+            apply_no_window_tokio(&mut cmd);
+            let _ = cmd
                 .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1337,7 +1468,9 @@ async fn terminate_process_tree(pid: Option<u32>) {
 
 async fn extract_with_os_tar(archive: &Path, dest: &Path) -> Result<(), CoreError> {
     let tar_path = system_tar_path()?;
-    let status = Command::new(tar_path)
+    let mut cmd = Command::new(tar_path);
+    apply_no_window_tokio(&mut cmd);
+    let status = cmd
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -1443,6 +1576,24 @@ mod tests {
         assert!(!report.ready);
         assert_eq!(report.items.len(), 4);
         assert!(report.items.iter().all(|i| !i.installed && !i.verified));
+    }
+
+    #[test]
+    fn remove_sidecars_cleans_managed_dir_without_error_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = UpstreamSidecarManifest::embedded().unwrap();
+        let empty = remove_sidecars(tmp.path(), &manifest, Some("windows-x86_64")).unwrap();
+        assert!(!empty.ready);
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("yt-dlp.exe"), b"stub").unwrap();
+        std::fs::write(tmp.path().join(LOCAL_MANIFEST_FILENAME), b"{}").unwrap();
+
+        let after = remove_sidecars(tmp.path(), &manifest, Some("windows-x86_64")).unwrap();
+        assert!(!after.ready);
+        assert!(!bin_dir.exists());
+        assert!(!tmp.path().join(LOCAL_MANIFEST_FILENAME).exists());
     }
 
     #[test]

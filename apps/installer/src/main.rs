@@ -164,6 +164,7 @@ fn main() {
         window.on_install_clicked(move || {
             let Some(win) = w.upgrade() else { return };
             win.set_busy(true);
+            win.set_progress(0.35);
             win.set_is_error(false);
             let opts = InstallOptions {
                 source_dir: src.clone(),
@@ -174,6 +175,7 @@ fn main() {
             };
             match install(&p, &opts) {
                 Ok(report) => {
+                    win.set_progress(1.0);
                     win.set_already_installed(true);
                     win.set_finished(true);
                     win.set_is_error(false);

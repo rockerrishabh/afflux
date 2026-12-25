@@ -259,15 +259,35 @@ fn build_nmh_json(nmh_path: &Path, firefox: bool) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/afflux-256.png");
+
+#[cfg(not(windows))]
+fn ensure_linux_icon(
+    install_dir: &Path,
+    installed_docs: &mut Vec<String>,
+) -> Result<String, String> {
+    let icon_path = install_dir.join("io.afflux.png");
+    if !icon_path.exists() {
+        fs::write(&icon_path, APP_ICON_PNG)
+            .map_err(|e| format!("write {}: {e}", icon_path.display()))?;
+    }
+    if !installed_docs.iter().any(|d| d == "io.afflux.png") {
+        installed_docs.push("io.afflux.png".into());
+    }
+    Ok(icon_path.to_string_lossy().into_owned())
+}
+
+#[cfg(not(windows))]
 fn build_linux_desktop_entry(
     name: &str,
     exec_path: &Path,
+    icon: &str,
     comment: &str,
     no_display: bool,
 ) -> String {
     let exec_escaped = exec_path.to_string_lossy().replace('"', "\\\"");
     let mut text = format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\nExec=\"{exec_escaped}\"\nIcon=folder-download\nTerminal=false\nCategories=Network;FileTransfer;\n"
+        "[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\nExec=\"{exec_escaped}\"\nIcon={icon}\nTerminal=false\nCategories=Network;FileTransfer;\n"
     );
     if no_display {
         text.push_str("X-GNOME-Autostart-enabled=true\n");
@@ -442,9 +462,11 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
                 }
                 #[cfg(not(windows))]
                 {
+                    let icon_str = ensure_linux_icon(&paths.install_dir, &mut installed_docs)?;
                     let entry = build_linux_desktop_entry(
                         "Afflux Tray",
                         &tray_bin,
+                        &icon_str,
                         "Afflux download manager tray helper",
                         true,
                     );
@@ -471,9 +493,11 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
                 if let Some(p) = shortcut_path.parent() {
                     fs::create_dir_all(p).map_err(|e| format!("create {}: {e}", p.display()))?;
                 }
+                let icon_str = ensure_linux_icon(&paths.install_dir, &mut installed_docs)?;
                 let entry = build_linux_desktop_entry(
                     "Afflux",
                     &desktop_bin,
+                    &icon_str,
                     "Cross-platform download manager",
                     false,
                 );
@@ -797,9 +821,14 @@ pub fn uninstall(paths: &InstallPaths, dry_run: bool) -> Result<OpReport, String
 }
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     let status = std::process::Command::new("reg")
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
     if !status.success() {
@@ -934,8 +963,10 @@ fn register_win_uninstall_entry(
 
 #[cfg(windows)]
 fn query_reg_value(key: &str, value_arg: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("reg")
         .args(["query", key, value_arg])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -952,8 +983,10 @@ fn query_reg_value(key: &str, value_arg: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn query_reg_named_value(key: &str, name: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("reg")
         .args(["query", key, "/v", name])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1038,14 +1071,19 @@ fn remove_win_registry_entries_if_owned(paths: &InstallPaths, m: &InstallManifes
 
 #[cfg(windows)]
 fn schedule_win_self_delete(self_exe: &Path, install_dir: &Path) {
+    use std::os::windows::process::CommandExt;
     let exe = self_exe.to_string_lossy().replace('"', "");
     let dir = install_dir.to_string_lossy().replace('"', "");
     let cmd = format!("ping -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" & rmdir \"{dir}\"");
-    let _ = std::process::Command::new("cmd").args(["/C", &cmd]).spawn();
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 #[cfg(windows)]
 fn create_win_shortcut(target: &Path, shortcut_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     if let Some(parent) = shortcut_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
@@ -1057,6 +1095,7 @@ fn create_win_shortcut(target: &Path, shortcut_path: &Path) -> Result<(), String
     );
     let status = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| format!("create shortcut via PowerShell: {e}"))?;
     if !status.success() {

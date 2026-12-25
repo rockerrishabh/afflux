@@ -2,8 +2,8 @@ use afflux_core::media::extractor::{ExtractOptions, SidecarKind};
 use afflux_core::media::sidecar_provision::{
     AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
     check_github_release_update, current_platform_key, download_and_mux_adaptive,
-    inspect_sidecar_status, install_sidecars, open_local_sidecar_manager, run_yt_dlp_extract,
-    sweep_stale_adaptive_dirs,
+    inspect_sidecar_status, install_sidecars, open_local_sidecar_manager, remove_sidecars,
+    run_yt_dlp_extract, sweep_stale_adaptive_dirs,
 };
 use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
@@ -1026,6 +1026,19 @@ async fn process_envelope(
             });
             None
         }
+        Command::RemoveSidecars => {
+            let upstream = match UpstreamSidecarManifest::embedded() {
+                Ok(u) => u,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            match remove_sidecars(sidecar_dir, &upstream, current_platform_key()) {
+                Ok(report) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::SidecarStatus(map_sidecar_status(report)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
         Command::CheckForUpdates { force } => {
             let cur_settings = settings.snapshot();
             if !force && !cur_settings.check_updates_enabled {
@@ -1247,6 +1260,10 @@ fn map_sidecar_status(report: SidecarStatusReport) -> MediaSidecarStatus {
                 version: i.version,
                 installed: i.installed,
                 verified: i.verified,
+                installed_version: i.installed_version,
+                update_available: i.update_available,
+                system_path: i.system_path,
+                system_version: i.system_version,
             })
             .collect(),
     }
