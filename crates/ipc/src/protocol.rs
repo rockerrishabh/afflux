@@ -252,6 +252,8 @@ pub struct MediaTrackView {
     #[serde(default)]
     pub bandwidth_bps: Option<u64>,
     pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Media metadata summary returned to desktop/CLI by `ExtractMedia` (never NMH).

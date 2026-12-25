@@ -415,9 +415,10 @@ pub fn select_variant<'a>(
 
 /// Derives the RFC 8216 §5.2 default 128-bit IV from the segment media sequence number.
 pub fn sequence_iv(media_sequence: u64) -> [u8; 16] {
-    let mut iv = [0u8; 16];
-    iv[8..].copy_from_slice(&media_sequence.to_be_bytes());
-    iv
+    let b = media_sequence.to_be_bytes();
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]
 }
 
 /// Decrypts an HLS `AES-128` segment payload with AES-128-CBC and PKCS#7 unpadding.
@@ -519,14 +520,13 @@ where
                     let (fetched, _) =
                         fetch_bytes(&client, &cfg, &key_meta.uri, None, 1024, origin.as_ref())
                             .await?;
-                    if fetched.len() != AES128_KEY_BYTES {
-                        return Err(CoreError::InvalidRequest(format!(
-                            "HLS AES-128 key must be 16 bytes, got {}",
-                            fetched.len()
-                        )));
-                    }
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(&fetched);
+                    let arr: [u8; AES128_KEY_BYTES] =
+                        fetched.as_slice().try_into().map_err(|_| {
+                            CoreError::InvalidRequest(format!(
+                                "HLS AES-128 key must be 16 bytes, got {}",
+                                fetched.len()
+                            ))
+                        })?;
                     cache.insert(key_meta.uri.clone(), arr);
                     arr
                 }
@@ -832,7 +832,8 @@ seg0.ts
     #[test]
     fn aes_128_cbc_roundtrip() {
         type Aes128CbcEnc = cbc::Encryptor<Aes128>;
-        let key = [0x11u8; 16];
+        let mut key = [0u8; 16];
+        getrandom::fill(&mut key).expect("generate random test key");
         let iv = sequence_iv(42);
         let plaintext = b"hello afflux hls segment payload!!";
         let mut buf = vec![0u8; plaintext.len() + 16];

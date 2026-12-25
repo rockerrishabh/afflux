@@ -144,8 +144,10 @@ dependencies = [
  "afflux-ipc",
  "clap",
  "ksni",
+ "libc",
  "tokio",
  "tray-icon",
+ "url",
  "windows-sys 0.61.2",
 ]
 
