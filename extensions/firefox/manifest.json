@@ -19,7 +19,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "{e4e3d1b1-a732-4909-b3e4-888d7a20f7de}",
-      "strict_min_version": "140.0",
+      "strict_min_version": "142.0",
       "update_url": "https://github.com/rockerrishabh/afflux/releases/latest/download/updates.json",
       "data_collection_permissions": {
         "required": ["browsingActivity", "websiteContent", "websiteActivity"]
