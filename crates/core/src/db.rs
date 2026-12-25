@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DbDurability {
@@ -97,6 +97,7 @@ pub struct DownloadRecord {
     pub speed_limit_bps: u64,
     pub auth_blob: Option<Vec<u8>>,
     pub has_auth_data: bool,
+    pub source_kind: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -115,6 +116,7 @@ pub struct NewDownloadRow {
     pub expected_checksum: Option<ExpectedChecksum>,
     pub speed_limit_bps: u64,
     pub has_auth_data: bool,
+    pub source_kind: String,
 }
 
 pub struct ProbeMetadataUpdate {
@@ -166,6 +168,15 @@ enum DbCmd {
     },
     ListResumableIds {
         reply: oneshot::Sender<Result<Vec<u64>, CoreError>>,
+    },
+    FailInterruptedAdaptive {
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    UpdateProgress {
+        id: u64,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     SaveProbeAndSegments {
         update: Box<ProbeMetadataUpdate>,
@@ -308,6 +319,34 @@ impl Database {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ListResumableIds { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn fail_interrupted_adaptive(&self) -> Result<u64, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::FailInterruptedAdaptive { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn update_progress(
+        &self,
+        id: u64,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpdateProgress {
+                id,
+                downloaded_bytes,
+                total_bytes,
+                reply,
+            })
             .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
         rx.await
             .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
@@ -492,6 +531,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 speed_limit_bps INTEGER NOT NULL DEFAULT 0,
                 auth_blob BLOB,
                 has_auth_data INTEGER NOT NULL DEFAULT 0,
+                source_kind TEXT NOT NULL DEFAULT 'http',
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -505,14 +545,22 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 PRIMARY KEY (download_id, idx)
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
-            PRAGMA user_version = 2;",
+            PRAGMA user_version = 3;",
         )?;
         tx.commit()?;
     } else if version == 1 {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
             "ALTER TABLE downloads ADD COLUMN has_auth_data INTEGER NOT NULL DEFAULT 1;
-             PRAGMA user_version = 2;",
+             ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
+             PRAGMA user_version = 3;",
+        )?;
+        tx.commit()?;
+    } else if version == 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
+             PRAGMA user_version = 3;",
         )?;
         tx.commit()?;
     }
@@ -552,6 +600,43 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
             }
             DbCmd::ListResumableIds { reply } => {
                 let _ = reply.send(exec_list_resumable(&conn));
+            }
+            DbCmd::FailInterruptedAdaptive { reply } => {
+                let err_code = serde_json::to_string(&ErrorCode::Internal).ok();
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE downloads
+                         SET state = 'failed', error_code = ?1, error_message = ?2, updated_at_ms = ?3
+                         WHERE source_kind = 'adaptive' AND state IN ('queued', 'probing', 'downloading')",
+                        params![
+                            err_code,
+                            "Adaptive download interrupted before mux completed",
+                            now_ms()
+                        ],
+                    )
+                    .map(|n| n as u64)
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::UpdateProgress {
+                id,
+                downloaded_bytes,
+                total_bytes,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE downloads SET downloaded_bytes = ?1, total_bytes = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                        params![
+                            downloaded_bytes as i64,
+                            total_bytes.map(|v| v as i64),
+                            now_ms(),
+                            id as i64
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
             }
             DbCmd::SaveProbeAndSegments { update, reply } => {
                 let _ = reply.send(exec_save_probe(&mut conn, &update));
@@ -635,8 +720,8 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
     conn.execute(
         "INSERT INTO downloads (
             url, host, filename, filename_locked, output_dir, category, conflict_mode, state,
-            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, source_kind, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
         params![
             clean_url,
             row.host,
@@ -651,6 +736,7 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
             checksum,
             row.speed_limit_bps as i64,
             i64::from(row.has_auth_data),
+            row.source_kind,
             ts
         ],
     )?;
@@ -712,8 +798,9 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         speed_limit_bps: r.get::<_, i64>(22)? as u64,
         auth_blob: r.get(23)?,
         has_auth_data: r.get::<_, i64>(24)? != 0,
-        created_at_ms: r.get(25)?,
-        updated_at_ms: r.get(26)?,
+        source_kind: r.get(25)?,
+        created_at_ms: r.get(26)?,
+        updated_at_ms: r.get(27)?,
         segments: Vec::new(),
     })
 }
@@ -722,7 +809,7 @@ const SELECT_DOWNLOAD_COLS: &str =
     "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
-    speed_limit_bps, auth_blob, has_auth_data, created_at_ms, updated_at_ms";
+    speed_limit_bps, auth_blob, has_auth_data, source_kind, created_at_ms, updated_at_ms";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -783,7 +870,7 @@ fn exec_list(
 fn exec_list_resumable(conn: &Connection) -> Result<Vec<u64>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT id FROM downloads
-         WHERE state IN ('queued', 'probing', 'downloading')
+         WHERE state IN ('queued', 'probing', 'downloading') AND source_kind != 'adaptive'
          ORDER BY priority DESC, id ASC",
     )?;
     let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
@@ -1005,6 +1092,7 @@ mod tests {
                 expected_checksum: None,
                 speed_limit_bps: 0,
                 has_auth_data: true,
+                source_kind: "http".into(),
             })
             .await
             .unwrap();
@@ -1022,6 +1110,7 @@ mod tests {
                 expected_checksum: None,
                 speed_limit_bps: 0,
                 has_auth_data: false,
+                source_kind: "http".into(),
             })
             .await
             .unwrap();
@@ -1040,5 +1129,93 @@ mod tests {
 
         let resumable = db.list_resumable_ids().await.unwrap();
         assert_eq!(resumable.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn migrates_v2_database_adding_source_kind_and_skips_adaptive_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("afflux.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_locked INTEGER NOT NULL DEFAULT 0,
+                    output_dir TEXT NOT NULL,
+                    final_path TEXT,
+                    part_path TEXT,
+                    category TEXT NOT NULL,
+                    conflict_mode TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    server_date TEXT,
+                    expected_checksum TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    auth_blob BLOB,
+                    has_auth_data INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE segments (
+                    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                    idx INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (download_id, idx)
+                );
+                INSERT INTO downloads (url, host, filename, output_dir, category, conflict_mode, state, created_at_ms, updated_at_ms)
+                VALUES ('https://example.com/v2.bin', 'example.com', 'v2.bin', '/tmp', 'General', '\"auto_rename\"', 'downloading', 0, 0);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(dir.path(), DbDurability::Normal).unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), CURRENT_SCHEMA_VERSION);
+        let http_rec = db.get_download(1).await.unwrap().unwrap();
+        assert_eq!(http_rec.source_kind, "http");
+
+        let adapt_id = db
+            .insert_download(NewDownloadRow {
+                sanitized_url: "https://example.com/stream.m3u8".into(),
+                host: "example.com".into(),
+                filename: "stream.mp4".into(),
+                filename_locked: true,
+                output_dir: dir.path().to_string_lossy().into_owned(),
+                category: "Video".into(),
+                conflict_mode: ConflictMode::AutoRename,
+                connections: 1,
+                priority: 0,
+                expected_checksum: None,
+                speed_limit_bps: 0,
+                has_auth_data: false,
+                source_kind: "adaptive".into(),
+            })
+            .await
+            .unwrap();
+        db.set_state(adapt_id, DownloadState::Downloading, None, None)
+            .await
+            .unwrap();
+
+        let resumable = db.list_resumable_ids().await.unwrap();
+        assert_eq!(resumable, vec![1]);
+
+        let failed_count = db.fail_interrupted_adaptive().await.unwrap();
+        assert_eq!(failed_count, 1);
+        let after = db.get_download(adapt_id).await.unwrap().unwrap();
+        assert_eq!(after.state, DownloadState::Failed);
+        db.shutdown();
     }
 }

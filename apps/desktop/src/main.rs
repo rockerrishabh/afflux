@@ -1065,10 +1065,25 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::Download(info) => {
+                                    let is_media_add = media_add_req_id == Some(id);
+                                    if is_media_add {
+                                        media_add_req_id = None;
+                                        banner_deadline = Some(Instant::now() + Duration::from_secs(5));
+                                    }
+                                    let dl_id = info.id;
+                                    let dl_name = info.filename.clone();
                                     if let Ok(mut g) = state.lock() {
-                                        g.downloads.insert(info.id, info);
+                                        g.downloads.insert(dl_id, info);
                                     }
                                     dirty = true;
+                                    if is_media_add {
+                                        update_ui(&weak, move |win| {
+                                            win.set_selected_id(dl_id.to_string().into());
+                                            win.set_status_banner(
+                                                format!("Queued adaptive download: {dl_name}").into(),
+                                            );
+                                        });
+                                    }
                                 }
                                 ResponsePayload::DaemonStatus(st_info) => {
                                     let warning = if st_info.session_only_auth {
