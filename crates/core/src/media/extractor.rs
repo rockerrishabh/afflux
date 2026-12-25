@@ -300,7 +300,12 @@ pub fn build_ffmpeg_mux_args(req: &MuxRequest) -> Result<Vec<String>, CoreError>
     if let Some(t) = thumb_idx {
         args.push("-map".to_string());
         args.push(format!("{t}:0"));
-        args.push("-disposition:v:1".to_string());
+        let disp_stream = if req.audio_only {
+            "-disposition:v:0"
+        } else {
+            "-disposition:v:1"
+        };
+        args.push(disp_stream.to_string());
         args.push("attached_pic".to_string());
     }
     if let Some(title) = &req.title {

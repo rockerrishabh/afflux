@@ -567,7 +567,9 @@ async fn wait_stop_signal(
             let s = *stop_rx.borrow();
             if matches!(
                 s,
-                crate::ControlSignal::Cancel | crate::ControlSignal::Shutdown
+                crate::ControlSignal::Pause
+                    | crate::ControlSignal::Cancel
+                    | crate::ControlSignal::Shutdown
             ) {
                 return s;
             }
@@ -742,10 +744,28 @@ pub struct AdaptiveDownloadRequest {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub proxy_url: Option<String>,
+    /// Deterministic staging dir (`.afflux-stage-{id}`) for resumable Pause/restart.
+    /// When `None`, uses a temporary `.afflux-media-*` dir removed on completion or exit.
+    pub stage_dir: Option<PathBuf>,
+    /// When `true` and not `audio_only`, muxes output (and checked subtitles) into `.mkv`.
+    pub save_as_mkv: bool,
+    /// Optional subtitle tracks to mux (when `save_as_mkv`) or save as sidecar files (`.mp4`).
+    pub subtitles: Vec<crate::auth::AdaptiveSubtitleSpec>,
+    /// Optional thumbnail URL to embed via `attached_pic` (best-effort; skipped on error).
+    pub thumbnail_url: Option<String>,
 }
 
 /// Removes any abandoned `.afflux-media-*` staging directories left behind after a crash.
 pub fn sweep_stale_adaptive_dirs(output_dir: &Path) -> usize {
+    sweep_orphaned_adaptive_dirs(output_dir, &std::collections::HashSet::new())
+}
+
+/// Removes legacy `.afflux-media-*` dirs and any `.afflux-stage-<id>` dirs whose ID is
+/// not in `keep_ids` (active, paused, or queued adaptive jobs).
+pub fn sweep_orphaned_adaptive_dirs(
+    output_dir: &Path,
+    keep_ids: &std::collections::HashSet<u64>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(output_dir) else {
         return 0;
     };
@@ -755,10 +775,15 @@ pub fn sweep_stale_adaptive_dirs(output_dir: &Path) -> usize {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with(".afflux-media-")
-            && entry.file_type().is_ok_and(|t| t.is_dir())
-            && std::fs::remove_dir_all(&path).is_ok()
-        {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let is_legacy = name.starts_with(".afflux-media-");
+        let is_orphan_stage = name
+            .strip_prefix(".afflux-stage-")
+            .and_then(|rest| rest.parse::<u64>().ok())
+            .is_some_and(|id| !keep_ids.contains(&id));
+        if (is_legacy || is_orphan_stage) && std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -766,11 +791,16 @@ pub fn sweep_stale_adaptive_dirs(output_dir: &Path) -> usize {
 }
 
 /// RAII guard that removes a staging directory even if the owning task is cancelled or panics.
+/// Call [`StagingDirGuard::disarm`] on Pause/Shutdown to preserve cached segments for resume.
 struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
     fn new(dir: PathBuf) -> Self {
         Self(Some(dir))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
     }
 
     async fn cleanup(mut self) {
@@ -1513,7 +1543,13 @@ async fn download_track_source(
 }
 
 fn pick_adaptive_output_name(req: &AdaptiveDownloadRequest, audio_only: bool) -> String {
-    let target_ext = if audio_only { "m4a" } else { "mp4" };
+    let target_ext = if audio_only {
+        "m4a"
+    } else if req.save_as_mkv {
+        "mkv"
+    } else {
+        "mp4"
+    };
     let ensure_ext = |raw: &str| -> String {
         let lower = raw.to_ascii_lowercase();
         let stem = if let Some((s, ext)) = raw.rsplit_once('.') {
@@ -1528,7 +1564,10 @@ fn pick_adaptive_output_name(req: &AdaptiveDownloadRequest, audio_only: bool) ->
         } else {
             raw
         };
-        if !audio_only && lower.ends_with(".mp4") {
+        if !audio_only && !req.save_as_mkv && lower.ends_with(".mp4") {
+            return raw.to_string();
+        }
+        if !audio_only && req.save_as_mkv && lower.ends_with(".mkv") {
             return raw.to_string();
         }
         if audio_only && lower.ends_with(".m4a") {
@@ -1647,12 +1686,18 @@ pub async fn download_and_mux_adaptive_cancellable(
         req.user_agent.as_deref(),
     );
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let work_dir = req.output_dir.join(format!(".afflux-media-{unique}"));
+    let work_dir = match &req.stage_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            req.output_dir.join(format!(".afflux-media-{unique}"))
+        }
+    };
     fs::create_dir_all(&work_dir).await?;
+    let is_persistent_stage = req.stage_dir.is_some();
     let guard = StagingDirGuard::new(work_dir.clone());
     let shared_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
@@ -1670,11 +1715,25 @@ pub async fn download_and_mux_adaptive_cancellable(
             shared_bytes.clone(),
             progress.clone(),
             limiter.clone(),
-        ) => res?,
+        ) => match res {
+            Ok(v) => v,
+            Err(err) => {
+                if is_persistent_stage {
+                    guard.disarm();
+                }
+                return Err(err);
+            }
+        },
         sig = wait_stop_signal(stop_rx.as_mut()) => {
-            guard.cleanup().await;
-            return Err(CoreError::Internal(if sig == crate::ControlSignal::Cancel {
-                "canceled".into()
+            if sig == crate::ControlSignal::Cancel {
+                guard.cleanup().await;
+                return Err(CoreError::Internal("canceled".into()));
+            }
+            if is_persistent_stage {
+                guard.disarm();
+            }
+            return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                "paused".into()
             } else {
                 "daemon stopped before mux completed".into()
             }));
@@ -1714,11 +1773,25 @@ pub async fn download_and_mux_adaptive_cancellable(
                 shared_bytes,
                 progress,
                 limiter,
-            ) => res?,
+            ) => match res {
+                Ok(v) => v,
+                Err(err) => {
+                    if is_persistent_stage {
+                        guard.disarm();
+                    }
+                    return Err(err);
+                }
+            },
             sig = wait_stop_signal(stop_rx.as_mut()) => {
-                guard.cleanup().await;
-                return Err(CoreError::Internal(if sig == crate::ControlSignal::Cancel {
-                    "canceled".into()
+                if sig == crate::ControlSignal::Cancel {
+                    guard.cleanup().await;
+                    return Err(CoreError::Internal("canceled".into()));
+                }
+                if is_persistent_stage {
+                    guard.disarm();
+                }
+                return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                    "paused".into()
                 } else {
                     "daemon stopped before mux completed".into()
                 }));
@@ -1729,33 +1802,255 @@ pub async fn download_and_mux_adaptive_cancellable(
         auto_audio
     };
 
+    // Fetch selected subtitles (stop-aware, bounded count + aggregate byte budget).
+    const MAX_SUBTITLE_COUNT: usize = 16;
+    const MAX_SINGLE_SUBTITLE_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_TOTAL_SUBTITLE_BYTES: usize = 20 * 1024 * 1024;
+    let mut remaining_sub_budget = MAX_TOTAL_SUBTITLE_BYTES;
+    let mut downloaded_subs: Vec<(PathBuf, String, String)> = Vec::new();
+    for (idx, sub) in req.subtitles.iter().take(MAX_SUBTITLE_COUNT).enumerate() {
+        if remaining_sub_budget == 0 {
+            tracing::warn!("subtitle aggregate byte budget reached; skipping remaining tracks");
+            break;
+        }
+        let Ok(sub_url) = validate_http_url(&sub.url) else {
+            continue;
+        };
+        let safe_ext = match sub.ext.trim().to_ascii_lowercase().as_str() {
+            "srt" => "srt",
+            "ass" => "ass",
+            "sub" => "sub",
+            _ => "vtt",
+        };
+        let safe_lang: String = sub
+            .language
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(16)
+            .collect();
+        let lang = if safe_lang.is_empty() {
+            format!("sub{idx}")
+        } else {
+            safe_lang
+        };
+        let sub_path = work_dir.join(format!("sub-{idx}-{lang}.{safe_ext}"));
+        let cap = remaining_sub_budget.min(MAX_SINGLE_SUBTITLE_BYTES);
+        let fetched = tokio::select! {
+            res = fetch_bounded_asset(&video_client, sub_url.as_str(), cap) => res,
+            sig = wait_stop_signal(stop_rx.as_mut()) => {
+                if sig == crate::ControlSignal::Cancel {
+                    guard.cleanup().await;
+                    return Err(CoreError::Internal("canceled".into()));
+                }
+                if is_persistent_stage {
+                    guard.disarm();
+                }
+                return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                    "paused".into()
+                } else {
+                    "daemon stopped before mux completed".into()
+                }));
+            }
+        };
+        match fetched {
+            Ok(bytes) if !bytes.is_empty() => {
+                remaining_sub_budget = remaining_sub_budget.saturating_sub(bytes.len());
+                if fs::write(&sub_path, &bytes).await.is_ok() {
+                    downloaded_subs.push((sub_path, lang, safe_ext.to_string()));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(lang, error = %e, "subtitle fetch skipped");
+            }
+        }
+    }
+
+    // Fetch optional thumbnail (stop-aware, bounded 10 MiB, sniff JPEG/PNG magic bytes;
+    // unsupported formats like WebP or fetch errors are skipped without failing the video).
+    let thumbnail_path = if let Some(ref thumb_raw) = req.thumbnail_url {
+        match validate_http_url(thumb_raw) {
+            Ok(thumb_url) => {
+                let fetched = tokio::select! {
+                    res = fetch_bounded_asset(&video_client, thumb_url.as_str(), 10 * 1024 * 1024) => res,
+                    sig = wait_stop_signal(stop_rx.as_mut()) => {
+                        if sig == crate::ControlSignal::Cancel {
+                            guard.cleanup().await;
+                            return Err(CoreError::Internal("canceled".into()));
+                        }
+                        if is_persistent_stage {
+                            guard.disarm();
+                        }
+                        return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+                            "paused".into()
+                        } else {
+                            "daemon stopped before mux completed".into()
+                        }));
+                    }
+                };
+                match fetched {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let sniffed_ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                            Some("jpg")
+                        } else if bytes
+                            .starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'])
+                        {
+                            Some("png")
+                        } else {
+                            None
+                        };
+                        if let Some(ext) = sniffed_ext {
+                            let t_path = work_dir.join(format!("thumb.{ext}"));
+                            if fs::write(&t_path, &bytes).await.is_ok() {
+                                Some(t_path)
+                            } else {
+                                None
+                            }
+                        } else {
+                            tracing::warn!(
+                                "thumbnail format unsupported for embed (only JPEG/PNG); skipping"
+                            );
+                            None
+                        }
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "thumbnail fetch failed; skipping embed");
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let final_audio_only = effective_audio_only && audio_path.is_none();
     let desired_name = pick_adaptive_output_name(req, final_audio_only);
-    let staged_out = work_dir.join(if final_audio_only {
-        "muxed.m4a"
+    let out_ext = if final_audio_only {
+        "m4a"
+    } else if req.save_as_mkv {
+        "mkv"
     } else {
-        "muxed.mp4"
-    });
-    run_ffmpeg_mux_cancellable(
-        mgr,
-        &MuxRequest {
-            video_path,
-            audio_path,
-            subtitles: Vec::new(),
-            thumbnail_path: None,
-            title: None,
-            artist: None,
-            output_path: staged_out.clone(),
-            overwrite: true,
-            audio_only: final_audio_only,
-        },
-        stop_rx.as_mut(),
-    )
-    .await?;
+        "mp4"
+    };
+    let staged_out = work_dir.join(format!("muxed.{out_ext}"));
+    let mux_subs = if req.save_as_mkv && !final_audio_only {
+        downloaded_subs
+            .iter()
+            .map(|(p, lang, _)| (p.clone(), Some(lang.clone())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_thumb = thumbnail_path.is_some();
+    let mux_req = MuxRequest {
+        video_path,
+        audio_path,
+        subtitles: mux_subs,
+        thumbnail_path,
+        title: req.filename.clone(),
+        artist: None,
+        output_path: staged_out.clone(),
+        overwrite: true,
+        audio_only: final_audio_only,
+    };
+    let mut mux_res = run_ffmpeg_mux_cancellable(mgr, &mux_req, stop_rx.as_mut()).await;
+    // Best-effort thumbnail retry: if mux fails with a thumbnail attached and no stop signal
+    // arrived, retry once without the thumbnail so cover-art quirks never fail the video.
+    if mux_res.is_err()
+        && has_thumb
+        && stop_rx
+            .as_ref()
+            .is_none_or(|r| *r.borrow() == crate::ControlSignal::Run)
+    {
+        tracing::warn!("ffmpeg mux failed with thumbnail attached; retrying without thumbnail");
+        let mut fallback = mux_req;
+        fallback.thumbnail_path = None;
+        mux_res = run_ffmpeg_mux_cancellable(mgr, &fallback, stop_rx.as_mut()).await;
+    }
+    if let Err(err) = mux_res {
+        let sig = stop_rx.as_ref().map(|r| *r.borrow());
+        if sig == Some(crate::ControlSignal::Cancel) {
+            guard.cleanup().await;
+        } else if is_persistent_stage {
+            guard.disarm();
+        }
+        return Err(err);
+    }
+
+    // Re-check control signal right before publishing so a late Cancel/Pause never publishes.
+    if let Some(sig) = stop_rx.as_ref().map(|r| *r.borrow())
+        && sig != crate::ControlSignal::Run
+    {
+        if sig == crate::ControlSignal::Cancel {
+            guard.cleanup().await;
+            return Err(CoreError::Internal("canceled".into()));
+        }
+        if is_persistent_stage {
+            guard.disarm();
+        }
+        return Err(CoreError::Internal(if sig == crate::ControlSignal::Pause {
+            "paused".into()
+        } else {
+            "daemon stopped before publish".into()
+        }));
+    }
 
     let published = publish_no_replace(&req.output_dir, &staged_out, &desired_name);
+    if let Ok(ref video_out) = published
+        && !req.save_as_mkv
+        && !downloaded_subs.is_empty()
+    {
+        let stem = video_out
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("afflux-media");
+        for (sub_path, lang, ext) in downloaded_subs {
+            let sidecar_name = format!("{stem}.{lang}.{ext}");
+            if let Err(e) = publish_no_replace(&req.output_dir, &sub_path, &sidecar_name) {
+                tracing::warn!(lang, error = %e, "failed to save sidecar subtitle");
+            }
+        }
+    }
     guard.cleanup().await;
     published
+}
+
+async fn fetch_bounded_asset(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| CoreError::from_reqwest(&e))?;
+    if !resp.status().is_success() {
+        return Err(CoreError::Internal(format!(
+            "asset fetch returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(CoreError::InvalidRequest("asset exceeds size limit".into()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CoreError::from_reqwest(&e))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::InvalidRequest("asset exceeds size limit".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Opt-outable GitHub Releases latest-version check result (no telemetry).
@@ -2153,6 +2448,10 @@ mod tests {
             referer: None,
             user_agent: None,
             proxy_url: None,
+            stage_dir: None,
+            save_as_mkv: false,
+            subtitles: Vec::new(),
+            thumbnail_url: None,
         };
         assert_eq!(
             pick_adaptive_output_name(&base(Some("Lecture 1.2 - Intro"), false), false),
@@ -2162,6 +2461,9 @@ mod tests {
             pick_adaptive_output_name(&base(Some("clip.mkv"), false), false),
             "clip.mp4"
         );
+        let mut mkv_req = base(Some("clip.mp4"), false);
+        mkv_req.save_as_mkv = true;
+        assert_eq!(pick_adaptive_output_name(&mkv_req, false), "clip.mkv");
         assert_eq!(
             pick_adaptive_output_name(&base(Some("podcast.ep1"), true), true),
             "podcast.ep1.m4a"
@@ -2187,11 +2489,18 @@ mod tests {
     fn sweep_stale_adaptive_dirs_removes_only_staging_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let stale = tmp.path().join(".afflux-media-12345");
+        let orphan_stage = tmp.path().join(".afflux-stage-99");
+        let kept_stage = tmp.path().join(".afflux-stage-42");
         let keep = tmp.path().join("my-folder");
         std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&orphan_stage).unwrap();
+        std::fs::create_dir_all(&kept_stage).unwrap();
         std::fs::create_dir_all(&keep).unwrap();
-        assert_eq!(sweep_stale_adaptive_dirs(tmp.path()), 1);
+        let keep_ids = std::collections::HashSet::from([42u64]);
+        assert_eq!(sweep_orphaned_adaptive_dirs(tmp.path(), &keep_ids), 2);
         assert!(!stale.exists());
+        assert!(!orphan_stage.exists());
+        assert!(kept_stage.is_dir());
         assert!(keep.is_dir());
     }
 
@@ -2201,5 +2510,36 @@ mod tests {
         let (retained, truncated) = read_drain_bounded(data.as_slice(), 1024).await.unwrap();
         assert_eq!(retained.len(), 1024);
         assert!(truncated);
+    }
+
+    #[tokio::test]
+    async fn fetch_bounded_asset_rejects_oversized_chunked_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      400\r\n",
+                )
+                .await;
+            let _ = sock.write_all(&vec![b'a'; 1024]).await;
+            let _ = sock.write_all(b"\r\n400\r\n").await;
+            let _ = sock.write_all(&vec![b'b'; 1024]).await;
+            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let client = Client::new();
+        let err = fetch_bounded_asset(&client, &format!("http://{addr}/big.vtt"), 1500)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::InvalidRequest);
     }
 }

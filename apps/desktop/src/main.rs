@@ -2,10 +2,10 @@
 
 use afflux_ipc::{
     AddDownloadRequest, AddMediaDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE,
-    DaemonSettings, DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode,
-    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, QueueInfo,
-    RefreshDownloadUrlRequest, ResponsePayload, UpsertQueueRequest, default_endpoint, read_json,
-    write_json,
+    DaemonSettings, DownloadEvent, DownloadInfo, DownloadState, EnqueueMediaRequest, Envelope,
+    ErrorCode, HandshakeRequest, IpcStream, ListDownloadsRequest, MediaSubtitleSpec,
+    PROTOCOL_VERSION, QueueInfo, RecordLiveStreamRequest, RefreshDownloadUrlRequest,
+    ResponsePayload, UpsertQueueRequest, default_endpoint, read_json, write_json,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,8 @@ mod ui {
 }
 
 use ui::{
-    DownloadRow, FilterChipRow, MainWindow, MediaTrackRow, QueueManageRow, SegmentBar, SidecarRow,
+    DownloadRow, FilterChipRow, MainWindow, MediaTrackRow, PlaylistItemRow, QueueManageRow,
+    SegmentBar, SidecarRow, SubtitleOptionRow,
 };
 
 const SPARKLINE_LEN: usize = 40;
@@ -114,6 +115,16 @@ enum UiCmd {
         audio_only: bool,
         headers: BTreeMap<String, String>,
         audio_headers: BTreeMap<String, String>,
+        save_as_mkv: bool,
+        subtitles: Vec<MediaSubtitleSpec>,
+        thumbnail_url: Option<String>,
+    },
+    EnqueueMediaBatch(Vec<String>),
+    ExtractPlaylist(String),
+    RecordLiveStream {
+        url: String,
+        max_secs: u64,
+        max_bytes: u64,
     },
     Pause(u64),
     Resume(u64),
@@ -153,6 +164,24 @@ struct MediaTrackMeta {
 }
 
 #[derive(Clone)]
+struct MediaSubtitleChoice {
+    language: String,
+    label: String,
+    url: String,
+    ext: String,
+    selected: bool,
+}
+
+#[derive(Clone)]
+struct PlaylistChoice {
+    id: String,
+    title: String,
+    url: String,
+    duration: String,
+    selected: bool,
+}
+
+#[derive(Clone)]
 struct SharedViewState {
     downloads: BTreeMap<u64, DownloadInfo>,
     queues: Vec<QueueInfo>,
@@ -160,6 +189,9 @@ struct SharedViewState {
     media_source_url: String,
     media_title: Option<String>,
     media_best_audio_url: Option<String>,
+    media_thumbnail_url: Option<String>,
+    media_subtitle_options: Vec<MediaSubtitleChoice>,
+    playlist_items: Vec<PlaylistChoice>,
     speeds: VecDeque<u64>,
     selected_id: Option<u64>,
     active_filter: String,
@@ -180,6 +212,9 @@ impl Default for SharedViewState {
             media_source_url: String::new(),
             media_title: None,
             media_best_audio_url: None,
+            media_thumbnail_url: None,
+            media_subtitle_options: Vec::new(),
+            playlist_items: Vec::new(),
             speeds: VecDeque::from(vec![0u64; SPARKLINE_LEN]),
             selected_id: None,
             active_filter: "all".into(),
@@ -880,6 +915,8 @@ fn main() {
                 g.media_source_url.clear();
                 g.media_title = None;
                 g.media_best_audio_url = None;
+                g.media_thumbnail_url = None;
+                g.media_subtitle_options.clear();
             }
             if let Some(win) = w.upgrade() {
                 let trimmed = prefill_url.trim().to_string();
@@ -888,6 +925,12 @@ fn main() {
                 win.set_media_title(SharedString::default());
                 win.set_media_meta(SharedString::default());
                 win.set_media_subtitles(SharedString::default());
+                win.set_media_is_live(false);
+                win.set_media_has_thumbnail(false);
+                win.set_media_save_mkv(false);
+                win.set_media_embed_thumbnail(false);
+                win.set_media_show_live_controls(false);
+                win.set_media_subtitle_options(ModelRc::from(Rc::new(VecModel::default())));
                 win.set_media_tracks(ModelRc::from(Rc::new(VecModel::default())));
                 win.set_media_loading(false);
                 win.set_show_media_dialog(true);
@@ -915,18 +958,188 @@ fn main() {
                 g.media_source_url.clear();
                 g.media_title = None;
                 g.media_best_audio_url = None;
+                g.media_thumbnail_url = None;
+                g.media_subtitle_options.clear();
             }
             if let Some(win) = w.upgrade() {
                 win.set_media_error(SharedString::default());
                 win.set_media_title(SharedString::default());
                 win.set_media_meta(SharedString::default());
                 win.set_media_subtitles(SharedString::default());
+                win.set_media_is_live(false);
+                win.set_media_has_thumbnail(false);
+                win.set_media_subtitle_options(ModelRc::from(Rc::new(VecModel::default())));
                 win.set_media_tracks(ModelRc::from(Rc::new(VecModel::default())));
                 win.set_media_loading(true);
                 if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                     win.set_media_loading(false);
                     win.set_media_error("Command queue full — please retry.".into());
                 }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_media_subtitle(move |idx| {
+            let rows = if let Ok(mut g) = st.lock() {
+                if let Some(item) = g.media_subtitle_options.get_mut(idx as usize) {
+                    item.selected = !item.selected;
+                }
+                g.media_subtitle_options
+                    .iter()
+                    .map(|s| SubtitleOptionRow {
+                        language: s.language.clone().into(),
+                        label: s.label.clone().into(),
+                        url: s.url.clone().into(),
+                        ext: s.ext.clone().into(),
+                        selected: s.selected,
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                return;
+            };
+            if let Some(win) = w.upgrade() {
+                win.set_media_subtitle_options(ModelRc::from(Rc::new(VecModel::from(rows))));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_record_live_stream(move |url, max_mins, max_gib| {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                if !win.get_connected() {
+                    win.set_media_error("Not connected to affluxd.".into());
+                    return;
+                }
+                let mins = max_mins
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(120)
+                    .clamp(1, 24 * 60);
+                let gib = max_gib.trim().parse::<u64>().unwrap_or(10).clamp(1, 100);
+                if enqueue(
+                    &tx,
+                    UiCmd::RecordLiveStream {
+                        url: trimmed,
+                        max_secs: mins.saturating_mul(60),
+                        max_bytes: gib.saturating_mul(1024 * 1024 * 1024),
+                    },
+                    Some(&win),
+                ) {
+                    win.set_show_media_dialog(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_load_playlist(move |url| {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Ok(mut g) = st.lock() {
+                g.playlist_items.clear();
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_playlist_error(SharedString::default());
+                win.set_playlist_title(SharedString::default());
+                win.set_playlist_items(ModelRc::from(Rc::new(VecModel::default())));
+                win.set_playlist_loading(true);
+                win.set_show_playlist_dialog(true);
+                if !enqueue(&tx, UiCmd::ExtractPlaylist(trimmed), Some(&win)) {
+                    win.set_playlist_loading(false);
+                    win.set_playlist_error("Command queue full — please retry.".into());
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_playlist_item(move |idx| {
+            let rows = if let Ok(mut g) = st.lock() {
+                if let Some(it) = g.playlist_items.get_mut(idx as usize) {
+                    it.selected = !it.selected;
+                }
+                g.playlist_items
+                    .iter()
+                    .map(|p| PlaylistItemRow {
+                        id: p.id.clone().into(),
+                        title: p.title.clone().into(),
+                        url: p.url.clone().into(),
+                        duration: p.duration.clone().into(),
+                        selected: p.selected,
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                return;
+            };
+            if let Some(win) = w.upgrade() {
+                win.set_playlist_items(ModelRc::from(Rc::new(VecModel::from(rows))));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_set_all_playlist_items(move |selected| {
+            let rows = if let Ok(mut g) = st.lock() {
+                for it in &mut g.playlist_items {
+                    it.selected = selected;
+                }
+                g.playlist_items
+                    .iter()
+                    .map(|p| PlaylistItemRow {
+                        id: p.id.clone().into(),
+                        title: p.title.clone().into(),
+                        url: p.url.clone().into(),
+                        duration: p.duration.clone().into(),
+                        selected: p.selected,
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                return;
+            };
+            if let Some(win) = w.upgrade() {
+                win.set_playlist_items(ModelRc::from(Rc::new(VecModel::from(rows))));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_queue_selected_playlist(move || {
+            let urls: Vec<String> = st
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.playlist_items
+                        .iter()
+                        .filter(|p| p.selected)
+                        .map(|p| p.url.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if urls.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                if !enqueue(&tx, UiCmd::EnqueueMediaBatch(urls), Some(&win)) {
+                    win.set_playlist_error("Command queue full — please retry.".into());
+                    return;
+                }
+                win.set_show_playlist_dialog(false);
+                win.set_show_media_dialog(false);
             }
         });
     }
@@ -944,7 +1157,17 @@ fn main() {
                     win.set_media_error("Not connected to affluxd.".into());
                     return;
                 }
-                let (meta_opt, source_url, title, best_audio, best_audio_headers) = st
+                let save_as_mkv = win.get_media_save_mkv();
+                let embed_thumb = win.get_media_embed_thumbnail();
+                let (
+                    meta_opt,
+                    source_url,
+                    title,
+                    best_audio,
+                    best_audio_headers,
+                    selected_subs,
+                    thumb_url,
+                ) = st
                     .lock()
                     .ok()
                     .map(|g| {
@@ -954,18 +1177,42 @@ fn main() {
                             .and_then(|au| g.media_track_meta.get(au.trim()))
                             .map(|m| m.headers.clone())
                             .unwrap_or_default();
+                        let subs: Vec<MediaSubtitleSpec> = g
+                            .media_subtitle_options
+                            .iter()
+                            .filter(|s| s.selected)
+                            .map(|s| MediaSubtitleSpec {
+                                language: s.language.clone(),
+                                url: s.url.clone(),
+                                ext: s.ext.clone(),
+                            })
+                            .collect();
                         (
                             g.media_track_meta.get(&u).cloned(),
                             g.media_source_url.clone(),
                             g.media_title.clone(),
                             ba,
                             bh,
+                            subs,
+                            g.media_thumbnail_url.clone(),
                         )
                     })
-                    .unwrap_or((None, String::new(), None, None, BTreeMap::new()));
-                let needs_mux = meta_opt
-                    .as_ref()
-                    .is_some_and(|m| m.is_manifest || m.kind == "video");
+                    .unwrap_or((
+                        None,
+                        String::new(),
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        Vec::new(),
+                        None,
+                    ));
+                let has_extras = save_as_mkv
+                    || !selected_subs.is_empty()
+                    || (embed_thumb && thumb_url.is_some());
+                let needs_mux = has_extras
+                    || meta_opt
+                        .as_ref()
+                        .is_some_and(|m| m.is_manifest || m.kind == "video");
                 let headers = meta_opt
                     .as_ref()
                     .map(|m| m.headers.clone())
@@ -991,6 +1238,9 @@ fn main() {
                         } else {
                             BTreeMap::new()
                         },
+                        save_as_mkv,
+                        subtitles: selected_subs,
+                        thumbnail_url: if embed_thumb { thumb_url } else { None },
                     }
                 } else {
                     UiCmd::AddDownload {
@@ -1250,6 +1500,9 @@ async fn ipc_worker(
             g.media_source_url.clear();
             g.media_title = None;
             g.media_best_audio_url = None;
+            g.media_thumbnail_url = None;
+            g.media_subtitle_options.clear();
+            g.playlist_items.clear();
         }
         update_ui(&weak, |win| {
             win.set_connected(false);
@@ -1372,6 +1625,7 @@ async fn ipc_worker(
         // cannot overwrite newer modal state; keep HashSet only for additive media adds.
         let mut refresh_req_id: Option<u64> = None;
         let mut extract_req_id: Option<u64> = None;
+        let mut playlist_req_id: Option<u64> = None;
         let mut media_add_req_ids = std::collections::HashSet::<u64>::new();
         let mut sidecar_req_id: Option<u64> = None;
         let mut update_req_id: Option<u64> = None;
@@ -1623,6 +1877,12 @@ async fn ipc_worker(
                                             win.set_media_loading(false);
                                             win.set_media_error(msg.into());
                                         });
+                                    } else if playlist_req_id == Some(id) {
+                                        playlist_req_id = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_playlist_loading(false);
+                                            win.set_playlist_error(msg.into());
+                                        });
                                     } else if sidecar_req_id == Some(id) {
                                         sidecar_req_id = None;
                                         update_ui(&weak, move |win| {
@@ -1796,19 +2056,105 @@ async fn ipc_worker(
                                             queueable,
                                         });
                                     }
+                                    let is_live = info.is_live;
+                                    let has_thumb = info.thumbnail_url.is_some();
+                                    let sub_choices: Vec<MediaSubtitleChoice> = info
+                                        .subtitle_tracks
+                                        .into_iter()
+                                        .map(|s| {
+                                            let label = s
+                                                .name
+                                                .filter(|n| !n.trim().is_empty())
+                                                .map(|n| format!("{} ({})", n, s.language))
+                                                .unwrap_or_else(|| s.language.clone());
+                                            MediaSubtitleChoice {
+                                                language: s.language,
+                                                label,
+                                                url: s.url,
+                                                ext: s.ext,
+                                                selected: false,
+                                            }
+                                        })
+                                        .collect();
+                                    let sub_rows: Vec<SubtitleOptionRow> = sub_choices
+                                        .iter()
+                                        .map(|s| SubtitleOptionRow {
+                                            language: s.language.clone().into(),
+                                            label: s.label.clone().into(),
+                                            url: s.url.clone().into(),
+                                            ext: s.ext.clone().into(),
+                                            selected: s.selected,
+                                        })
+                                        .collect();
                                     if let Ok(mut g) = state.lock() {
                                         g.media_track_meta = track_meta;
                                         g.media_source_url = info.source_url;
                                         g.media_title = info.title;
                                         g.media_best_audio_url = best_audio_url;
+                                        g.media_thumbnail_url = info.thumbnail_url;
+                                        g.media_subtitle_options = sub_choices;
                                     }
                                     update_ui(&weak, move |win| {
                                         win.set_media_loading(false);
                                         win.set_media_title(title.into());
                                         win.set_media_meta(meta.into());
                                         win.set_media_subtitles(subs.into());
+                                        win.set_media_is_live(is_live);
+                                        win.set_media_has_thumbnail(has_thumb);
+                                        win.set_media_subtitle_options(ModelRc::from(Rc::new(
+                                            VecModel::from(sub_rows),
+                                        )));
                                         win.set_media_tracks(ModelRc::from(Rc::new(
                                             VecModel::from(tracks),
+                                        )));
+                                    });
+                                }
+                                ResponsePayload::PlaylistInfo(pl) => {
+                                    if playlist_req_id != Some(id) {
+                                        continue;
+                                    }
+                                    playlist_req_id = None;
+                                    let pl_title = pl
+                                        .title
+                                        .unwrap_or_else(|| "Playlist Checklist".into());
+                                    let choices: Vec<PlaylistChoice> = pl
+                                        .items
+                                        .into_iter()
+                                        .map(|it| {
+                                            let dur = it
+                                                .duration_ms
+                                                .map(|ms| {
+                                                    let s = ms / 1000;
+                                                    format!("{}:{:02}", s / 60, s % 60)
+                                                })
+                                                .unwrap_or_default();
+                                            PlaylistChoice {
+                                                id: it.id,
+                                                title: it.title.unwrap_or_else(|| it.url.clone()),
+                                                url: it.url,
+                                                duration: dur,
+                                                selected: true,
+                                            }
+                                        })
+                                        .collect();
+                                    let rows: Vec<PlaylistItemRow> = choices
+                                        .iter()
+                                        .map(|p| PlaylistItemRow {
+                                            id: p.id.clone().into(),
+                                            title: p.title.clone().into(),
+                                            url: p.url.clone().into(),
+                                            duration: p.duration.clone().into(),
+                                            selected: p.selected,
+                                        })
+                                        .collect();
+                                    if let Ok(mut g) = state.lock() {
+                                        g.playlist_items = choices;
+                                    }
+                                    update_ui(&weak, move |win| {
+                                        win.set_playlist_loading(false);
+                                        win.set_playlist_title(pl_title.into());
+                                        win.set_playlist_items(ModelRc::from(Rc::new(
+                                            VecModel::from(rows),
                                         )));
                                     });
                                 }
@@ -1817,8 +2163,7 @@ async fn ipc_worker(
                                 | ResponsePayload::Schedule(_)
                                 | ResponsePayload::ScheduleList(_)
                                 | ResponsePayload::Category(_)
-                                | ResponsePayload::CategoryList(_)
-                                | ResponsePayload::PlaylistInfo(_) => {}
+                                | ResponsePayload::CategoryList(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {
@@ -1986,6 +2331,9 @@ async fn ipc_worker(
                             audio_only,
                             headers,
                             audio_headers,
+                            save_as_mkv,
+                            subtitles,
+                            thumbnail_url,
                         } => {
                             if let Some(req_id) = send_req(
                                 &mut writer,
@@ -2001,12 +2349,63 @@ async fn ipc_worker(
                                     cookies: None,
                                     referer: None,
                                     user_agent: None,
+                                    save_as_mkv,
+                                    subtitles,
+                                    thumbnail_url,
                                 }),
                             )
                             .await
                             {
                                 media_add_req_ids.insert(req_id);
                             }
+                        }
+                        UiCmd::EnqueueMediaBatch(urls) => {
+                            for url in urls {
+                                let _ = send_req(
+                                    &mut writer,
+                                    &mut next_id,
+                                    Command::EnqueueMedia(EnqueueMediaRequest {
+                                        url,
+                                        cookies: None,
+                                        referer: None,
+                                        user_agent: None,
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        UiCmd::ExtractPlaylist(url) => {
+                            playlist_req_id = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::ExtractPlaylist { url },
+                            )
+                            .await;
+                            if playlist_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_playlist_loading(false);
+                                    win.set_playlist_error("Failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::RecordLiveStream {
+                            url,
+                            max_secs,
+                            max_bytes,
+                        } => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::RecordLiveStream(RecordLiveStreamRequest {
+                                    url,
+                                    filename: None,
+                                    max_secs: Some(max_secs),
+                                    max_bytes: Some(max_bytes),
+                                    referer: None,
+                                    user_agent: None,
+                                }),
+                            )
+                            .await;
                         }
                         UiCmd::Pause(id) => {
                             let _ = send_req(&mut writer, &mut next_id, Command::PauseDownload { id }).await;

@@ -82,6 +82,41 @@ pub fn delete_os_proxy_secret() -> Result<(), KeyError> {
     }
 }
 
+/// Selected subtitle track persisted inside encrypted [`AdaptiveAuthState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptiveSubtitleSpec {
+    pub language: String,
+    pub url: String,
+    #[serde(default = "default_sub_ext")]
+    pub ext: String,
+}
+
+fn default_sub_ext() -> String {
+    "vtt".to_string()
+}
+
+/// Adaptive HLS/DASH resume state stored exclusively inside encrypted [`AuthBlob`]
+/// (or session-only RAM when no OS keyring is available). Never plaintext on disk.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AdaptiveAuthState {
+    pub source_url: String,
+    pub video_url: String,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub audio_only: bool,
+    #[serde(default)]
+    pub save_as_mkv: bool,
+    #[serde(default)]
+    pub audio_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub subtitles: Vec<AdaptiveSubtitleSpec>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+}
+
 /// Sensitive request credentials stored exclusively in encrypted `auth_blob`
 /// (or session-only RAM when no OS keyring is available).
 #[derive(Clone, Serialize, Deserialize)]
@@ -95,6 +130,8 @@ pub struct AuthBlob {
     pub referer: Option<String>,
     #[serde(default)]
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub adaptive: Option<AdaptiveAuthState>,
 }
 
 impl fmt::Debug for AuthBlob {
@@ -105,6 +142,7 @@ impl fmt::Debug for AuthBlob {
             .field("has_cookies", &self.cookies.is_some())
             .field("has_referer", &self.referer.is_some())
             .field("has_user_agent", &self.user_agent.is_some())
+            .field("has_adaptive", &self.adaptive.is_some())
             .finish()
     }
 }
@@ -115,6 +153,7 @@ impl AuthBlob {
             || self.cookies.is_some()
             || self.referer.is_some()
             || self.user_agent.is_some()
+            || self.adaptive.is_some()
             || self.url != crate::redact::sanitize_url_for_storage(&self.url)
     }
 }
@@ -399,6 +438,7 @@ mod tests {
             cookies: Some("sid=123".into()),
             referer: Some("https://example.com".into()),
             user_agent: Some("Afflux/0.1".into()),
+            adaptive: None,
         };
 
         let encrypted = store.protect(7, &blob).unwrap().expect("should encrypt");
@@ -471,6 +511,7 @@ mod tests {
             cookies: Some("sid=topsecret".into()),
             referer: None,
             user_agent: None,
+            adaptive: None,
         };
         assert_eq!(store.protect(1, &blob).unwrap(), None);
         assert_eq!(store.load(1, None).unwrap().cookies, blob.cookies);
@@ -488,6 +529,7 @@ mod tests {
             cookies: Some("sid=topsecretval".into()),
             referer: None,
             user_agent: None,
+            adaptive: None,
         };
         let dbg = format!("{blob:?}");
         assert!(!dbg.contains("supersecret"));
@@ -503,5 +545,52 @@ mod tests {
         assert_eq!(hex.len(), 64);
         assert_eq!(decode_key_hex(&hex).unwrap(), key);
         assert!(decode_key_hex("short").is_err());
+    }
+
+    #[test]
+    fn adaptive_auth_state_encrypts_and_redacts_urls() {
+        let provider = MemoryKeyProvider::random().unwrap();
+        let store = AuthStore::from_provider(&provider);
+        let blob = AuthBlob {
+            url: "https://example.com/watch?v=abc".into(),
+            headers: BTreeMap::from([("X-Stream".into(), "tok-video".into())]),
+            cookies: None,
+            referer: Some("https://example.com".into()),
+            user_agent: None,
+            adaptive: Some(AdaptiveAuthState {
+                source_url: "https://example.com/watch?v=abc".into(),
+                video_url: "https://cdn.example.com/seg.m3u8?sig=secret-vid".into(),
+                audio_url: Some("https://cdn.example.com/aud.m3u8?sig=secret-aud".into()),
+                filename: Some("clip".into()),
+                audio_only: false,
+                save_as_mkv: true,
+                audio_headers: BTreeMap::from([("X-Audio".into(), "tok-aud".into())]),
+                subtitles: vec![AdaptiveSubtitleSpec {
+                    language: "en".into(),
+                    url: "https://cdn.example.com/en.vtt?sig=sub-tok".into(),
+                    ext: "vtt".into(),
+                }],
+                thumbnail_url: Some("https://img.example.com/t.jpg?sig=thumb".into()),
+            }),
+        };
+        assert!(blob.has_sensitive_data());
+        let dbg = format!("{blob:?}");
+        assert!(!dbg.contains("secret-vid"));
+        assert!(!dbg.contains("secret-aud"));
+        assert!(!dbg.contains("sub-tok"));
+
+        let enc = store.protect(42, &blob).unwrap().expect("encrypted");
+        let raw = String::from_utf8_lossy(&enc);
+        assert!(!raw.contains("secret-vid"));
+        assert!(!raw.contains("secret-aud"));
+        assert!(!raw.contains("tok-aud"));
+
+        let reloaded = AuthStore::from_provider(&provider);
+        let dec = reloaded.load(42, Some(&enc)).expect("decrypts");
+        let adapt = dec.adaptive.expect("adaptive state preserved");
+        assert!(adapt.save_as_mkv);
+        assert_eq!(adapt.subtitles.len(), 1);
+        assert_eq!(adapt.subtitles[0].language, "en");
+        assert!(reloaded.load(43, Some(&enc)).is_none());
     }
 }

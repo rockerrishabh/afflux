@@ -654,6 +654,9 @@ async fn main() {
             cookies: None,
             referer: None,
             user_agent: None,
+            save_as_mkv: false,
+            subtitles: Vec::new(),
+            thumbnail_url: None,
         }),
         Cmd::DaemonStatus => Command::GetDaemonStatus,
         Cmd::Settings => Command::GetSettings,
@@ -1034,6 +1037,7 @@ mod tests {
             uploader: None,
             duration_ms: Some(1000),
             is_live: false,
+            thumbnail_url: None,
             video_tracks: vec![MediaTrackView {
                 id: "v1".into(),
                 kind: "muxed".into(),
@@ -1047,6 +1051,7 @@ mod tests {
             }],
             audio_tracks: Vec::new(),
             subtitle_languages: Vec::new(),
+            subtitle_tracks: Vec::new(),
         };
 
         let redacted = redact_media_info(info);
