@@ -74,17 +74,28 @@ async fn spawn_range_server(payload: Arc<Vec<u8>>, latency_ms: u64) -> String {
             };
             let data = payload.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let Ok(n) = sock.read(&mut buf).await else {
-                    return;
+                const MAX_HEADER_BYTES: usize = 16 * 1024;
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    if buf.len() >= MAX_HEADER_BYTES {
+                        return;
+                    }
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
                 };
-                if n == 0 {
-                    return;
-                }
                 if latency_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(latency_ms)).await;
                 }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = String::from_utf8_lossy(&buf[..header_end]);
                 let is_head = req.starts_with("HEAD ");
                 let total = data.len();
                 let mut range = None;

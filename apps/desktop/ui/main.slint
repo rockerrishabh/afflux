@@ -380,8 +380,25 @@ export component MainWindow inherits Window {
 
     // Remove / Delete history modal
     in-out property <bool> show-remove-dialog: false;
+    in-out property <string> remove-target-id: "";
     in property <string> remove-target-label: "";
+    in-out property <string> remove-error: "";
     in-out property <bool> remove-delete-file: false;
+    in-out property <length> table-scroll-y: 0px;
+    property <length> table-visible-h: 360px;
+
+    public function ensure-row-visible(idx: int) {
+        let row-h = root.compact-mode ? 28px : 40px;
+        let top = idx * row-h;
+        let bot = top + row-h;
+        let cur-top = -root.table-scroll-y;
+        let vis-h = Math.max(row-h, root.table-visible-h);
+        if (top < cur-top) {
+            root.table-scroll-y = -top;
+        } else if (bot > cur-top + vis-h) {
+            root.table-scroll-y = -(bot - vis-h);
+        }
+    }
 
     // Batch Import modal
     in-out property <bool> show-batch-dialog: false;
@@ -588,57 +605,64 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Text {
-                        text: "STATUS";
-                        font-size: 10px;
-                        font-weight: 600;
-                        letter-spacing: 0.8px;
-                        color: root.fg-muted;
-                        horizontal-alignment: left;
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+
+                            Text {
+                                text: "STATUS";
+                                font-size: 10px;
+                                font-weight: 600;
+                                letter-spacing: 0.8px;
+                                color: root.fg-muted;
+                                horizontal-alignment: left;
+                            }
+
+                            SidebarItem { label: "All Downloads"; count: root.count-all; dark: root.dark-mode; active: root.active-filter == "all" && root.active-category == "" && root.active-queue-id == ""; clicked => { root.filter-changed("all"); root.category-changed(""); root.queue-filter-changed(""); } }
+                            SidebarItem { label: "Downloading"; count: root.count-downloading; dark: root.dark-mode; active: root.active-filter == "downloading"; clicked => { root.filter-changed("downloading"); } }
+                            SidebarItem { label: "Queued"; count: root.count-queued; dark: root.dark-mode; active: root.active-filter == "queued"; clicked => { root.filter-changed("queued"); } }
+                            SidebarItem { label: "Paused"; count: root.count-paused; dark: root.dark-mode; active: root.active-filter == "paused"; clicked => { root.filter-changed("paused"); } }
+                            SidebarItem { label: "Completed"; count: root.count-completed; dark: root.dark-mode; active: root.active-filter == "completed"; clicked => { root.filter-changed("completed"); } }
+                            SidebarItem { label: "Failed / Changed"; count: root.count-failed; dark: root.dark-mode; active: root.active-filter == "failed"; clicked => { root.filter-changed("failed"); } }
+
+                            if root.category-filters.length > 0 : Rectangle { height: 6px; }
+                            if root.category-filters.length > 0 : Text {
+                                text: "CATEGORIES";
+                                font-size: 10px;
+                                font-weight: 600;
+                                letter-spacing: 0.8px;
+                                color: root.fg-muted;
+                                horizontal-alignment: left;
+                            }
+                            for cat in root.category-filters : SidebarItem {
+                                label: cat.label;
+                                count: cat.count;
+                                dark: root.dark-mode;
+                                active: root.active-category == cat.key;
+                                clicked => { root.category-changed(root.active-category == cat.key ? "" : cat.key); }
+                            }
+
+                            if root.queue-filters.length > 0 : Rectangle { height: 6px; }
+                            if root.queue-filters.length > 0 : Text {
+                                text: "QUEUES";
+                                font-size: 10px;
+                                font-weight: 600;
+                                letter-spacing: 0.8px;
+                                color: root.fg-muted;
+                                horizontal-alignment: left;
+                            }
+                            for qf in root.queue-filters : SidebarItem {
+                                label: qf.label;
+                                count: qf.count;
+                                dark: root.dark-mode;
+                                active: root.active-queue-id == qf.key;
+                                clicked => { root.queue-filter-changed(root.active-queue-id == qf.key ? "" : qf.key); }
+                            }
+                        }
                     }
 
-                    SidebarItem { label: "All Downloads"; count: root.count-all; dark: root.dark-mode; active: root.active-filter == "all" && root.active-category == "" && root.active-queue-id == ""; clicked => { root.filter-changed("all"); root.category-changed(""); root.queue-filter-changed(""); } }
-                    SidebarItem { label: "Downloading"; count: root.count-downloading; dark: root.dark-mode; active: root.active-filter == "downloading"; clicked => { root.filter-changed("downloading"); } }
-                    SidebarItem { label: "Queued"; count: root.count-queued; dark: root.dark-mode; active: root.active-filter == "queued"; clicked => { root.filter-changed("queued"); } }
-                    SidebarItem { label: "Paused"; count: root.count-paused; dark: root.dark-mode; active: root.active-filter == "paused"; clicked => { root.filter-changed("paused"); } }
-                    SidebarItem { label: "Completed"; count: root.count-completed; dark: root.dark-mode; active: root.active-filter == "completed"; clicked => { root.filter-changed("completed"); } }
-                    SidebarItem { label: "Failed / Changed"; count: root.count-failed; dark: root.dark-mode; active: root.active-filter == "failed"; clicked => { root.filter-changed("failed"); } }
-
-                    if root.category-filters.length > 0 : Rectangle { height: 6px; }
-                    if root.category-filters.length > 0 : Text {
-                        text: "CATEGORIES";
-                        font-size: 10px;
-                        font-weight: 600;
-                        letter-spacing: 0.8px;
-                        color: root.fg-muted;
-                        horizontal-alignment: left;
-                    }
-                    for cat in root.category-filters : SidebarItem {
-                        label: cat.label;
-                        count: cat.count;
-                        dark: root.dark-mode;
-                        active: root.active-category == cat.key;
-                        clicked => { root.category-changed(root.active-category == cat.key ? "" : cat.key); }
-                    }
-
-                    if root.queue-filters.length > 0 : Rectangle { height: 6px; }
-                    if root.queue-filters.length > 0 : Text {
-                        text: "QUEUES";
-                        font-size: 10px;
-                        font-weight: 600;
-                        letter-spacing: 0.8px;
-                        color: root.fg-muted;
-                        horizontal-alignment: left;
-                    }
-                    for qf in root.queue-filters : SidebarItem {
-                        label: qf.label;
-                        count: qf.count;
-                        dark: root.dark-mode;
-                        active: root.active-queue-id == qf.key;
-                        clicked => { root.queue-filter-changed(root.active-queue-id == qf.key ? "" : qf.key); }
-                    }
-
-                    Rectangle { vertical-stretch: 1; }
                     Rectangle { height: 1px; background: root.border; }
 
                     SidebarItem { label: "Batch Import"; dark: root.dark-mode; clicked => { root.show-batch-dialog = true; } }
@@ -896,6 +920,7 @@ export component MainWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
                             background: root.theme-mode == "amoled" ? #000000 : (root.dark-mode ? #10161d : #ffffff);
+                            changed height => { root.table-visible-h = self.height; }
 
                             if root.rows.length == 0 : VerticalLayout {
                                 alignment: center;
@@ -915,7 +940,8 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            if root.rows.length > 0 : ScrollView {
+                            if root.rows.length > 0 : table-scroll := ScrollView {
+                                content-y <=> root.table-scroll-y;
                                 VerticalLayout {
                                     alignment: start;
                                     for row[idx] in root.rows : Rectangle {
@@ -1370,11 +1396,20 @@ export component MainWindow inherits Window {
                         checked <=> root.remove-delete-file;
                     }
                     Text { text: "Active or queued downloads must be paused or canceled first."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+                    if root.remove-error != "" : Text { text: root.remove-error; font-size: 11px; color: #f87171; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        ActionButton { label: "Keep"; dark: root.dark-mode; clicked => { root.show-remove-dialog = false; } }
+                        ActionButton {
+                            label: "Keep";
+                            dark: root.dark-mode;
+                            clicked => {
+                                root.remove-target-id = "";
+                                root.remove-error = "";
+                                root.show-remove-dialog = false;
+                            }
+                        }
                         ActionButton {
                             label: root.remove-delete-file ? "Remove & Delete File" : "Remove";
                             danger: true;
@@ -1772,8 +1807,8 @@ export component MainWindow inherits Window {
                                                 Text { text: qr.name; font-size: 12px; font-weight: 600; color: root.fg; overflow: elide; }
                                                 Text { text: qr.meta; font-size: 10px; color: root.fg-muted; overflow: elide; }
                                             }
-                                            ActionButton { label: "Pause"; ghost: true; dark: root.dark-mode; clicked => { root.pause-queue(qr.id); } }
-                                            ActionButton { label: "Resume"; ghost: true; dark: root.dark-mode; clicked => { root.resume-queue(qr.id); } }
+                                            if qr.enabled : ActionButton { label: "Pause Queue"; ghost: true; dark: root.dark-mode; clicked => { root.pause-queue(qr.id); } }
+                                            if !qr.enabled : ActionButton { label: "Resume Queue"; ghost: true; dark: root.dark-mode; clicked => { root.resume-queue(qr.id); } }
                                             if qr.id != "1" : ActionButton { label: "Delete"; danger: true; ghost: true; dark: root.dark-mode; clicked => { root.delete-queue(qr.id); } }
                                         }
                                     }

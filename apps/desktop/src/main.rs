@@ -31,14 +31,10 @@ use ui::{
 const SPARKLINE_LEN: usize = 40;
 const MAX_BATCH_URLS: usize = 500;
 
-fn default_theme_mode() -> String {
-    "dark".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPrefs {
     dark_mode: bool,
-    #[serde(default = "default_theme_mode")]
+    #[serde(default)]
     theme_mode: String,
     #[serde(default)]
     compact_mode: bool,
@@ -54,7 +50,7 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             dark_mode: true,
-            theme_mode: default_theme_mode(),
+            theme_mode: "dark".into(),
             compact_mode: false,
             show_details: true,
         }
@@ -109,6 +105,7 @@ enum UiCmd {
         filename: Option<String>,
         headers: BTreeMap<String, String>,
     },
+    AddBatch(Vec<String>),
     AddMediaDownload {
         source_url: String,
         video_url: String,
@@ -445,6 +442,7 @@ fn main() {
                     }
                     win.set_selected_id(row.id);
                     refresh_ui_model(&win, &st);
+                    win.invoke_ensure_row_visible(next_idx as i32);
                 }
             }
         });
@@ -475,27 +473,26 @@ fn main() {
         window.on_submit_batch(move |raw| {
             let expanded = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
             if let Some(win) = w.upgrade() {
-                let mut sent = 0usize;
-                for url in expanded {
-                    if enqueue(
-                        &tx,
-                        UiCmd::AddDownload {
-                            url,
-                            filename: None,
-                            headers: BTreeMap::new(),
-                        },
-                        Some(&win),
-                    ) {
-                        sent += 1;
-                    } else {
-                        break;
-                    }
+                if expanded.is_empty() {
+                    win.set_batch_preview_text("No valid http:// or https:// URLs found.".into());
+                    return;
                 }
-                win.set_show_batch_dialog(false);
-                win.set_batch_input(SharedString::default());
-                win.set_status_banner(
-                    format!("Queued {sent} download(s) from batch import.").into(),
-                );
+                if !win.get_connected() {
+                    win.set_batch_preview_text("Not connected to affluxd — batch not sent.".into());
+                    return;
+                }
+                let count = expanded.len();
+                if enqueue(&tx, UiCmd::AddBatch(expanded), Some(&win)) {
+                    win.set_show_batch_dialog(false);
+                    win.set_batch_input(SharedString::default());
+                    win.set_status_banner(
+                        format!("Queued {count} download(s) from batch import.").into(),
+                    );
+                } else {
+                    win.set_batch_preview_text(
+                        "Command queue full — batch not sent. Please retry.".into(),
+                    );
+                }
             }
         });
     }
@@ -510,8 +507,9 @@ fn main() {
                     .lock()
                     .ok()
                     .and_then(|g| g.downloads.get(&id).and_then(|d| d.final_path.clone()))
+                && let Err(err) = open_local_path(Path::new(&path))
             {
-                let _ = open_local_path(Path::new(&path));
+                win.set_status_banner(format!("Could not open file: {err}").into());
             }
         });
     }
@@ -531,8 +529,9 @@ fn main() {
                         Some(d.output_dir.clone())
                     }
                 })
+                && let Err(err) = open_local_path(Path::new(&folder))
             {
-                let _ = open_local_path(Path::new(&folder));
+                win.set_status_banner(format!("Could not open folder: {err}").into());
             }
         });
     }
@@ -552,7 +551,9 @@ fn main() {
                             .map(|d| format!("#{} — {}", d.id, d.filename))
                     })
                     .unwrap_or_else(|| format!("#{id}"));
+                win.set_remove_target_id(id.to_string().into());
                 win.set_remove_target_label(label.into());
+                win.set_remove_error(SharedString::default());
                 win.set_remove_delete_file(false);
                 win.set_show_remove_dialog(true);
             }
@@ -563,10 +564,21 @@ fn main() {
         let tx = cmd_tx.clone();
         window.on_confirm_remove(move |delete_file| {
             if let Some(win) = w.upgrade() {
-                if let Some(id) = parse_selected_id(&win) {
-                    enqueue(&tx, UiCmd::Remove { id, delete_file }, Some(&win));
+                if !win.get_connected() {
+                    win.set_remove_error("Not connected to affluxd — could not remove.".into());
+                    return;
                 }
-                win.set_show_remove_dialog(false);
+                let Ok(id) = win.get_remove_target_id().trim().parse::<u64>() else {
+                    win.set_remove_error("No target download selected.".into());
+                    return;
+                };
+                if enqueue(&tx, UiCmd::Remove { id, delete_file }, Some(&win)) {
+                    win.set_remove_target_id(SharedString::default());
+                    win.set_remove_error(SharedString::default());
+                    win.set_show_remove_dialog(false);
+                } else {
+                    win.set_remove_error("Command queue full — please retry.".into());
+                }
             }
         });
     }
@@ -2109,11 +2121,77 @@ async fn ipc_worker(
                             )
                             .await;
                         }
+                        UiCmd::AddBatch(urls) => {
+                            for url in urls {
+                                let _ = send_req(
+                                    &mut writer,
+                                    &mut next_id,
+                                    Command::AddDownload(AddDownloadRequest {
+                                        url,
+                                        output_dir: None,
+                                        filename: None,
+                                        connections: None,
+                                        overwrite_mode: None,
+                                        post_action: None,
+                                        expected_checksum: None,
+                                        speed_limit_bps: 0,
+                                        category: None,
+                                        queue_id: None,
+                                        priority: 0,
+                                        headers: BTreeMap::new(),
+                                        cookies: None,
+                                        referer: None,
+                                        user_agent: None,
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
                         UiCmd::PauseQueue(queue_id) => {
+                            let existing = state
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.queues.iter().find(|q| q.id == queue_id).cloned());
+                            if let Some(q) = existing {
+                                let _ = send_req(
+                                    &mut writer,
+                                    &mut next_id,
+                                    Command::UpsertQueue(UpsertQueueRequest {
+                                        id: Some(q.id),
+                                        name: q.name,
+                                        max_concurrent: q.max_concurrent,
+                                        speed_limit_bps: q.speed_limit_bps,
+                                        enabled: false,
+                                        post_action: q.post_action,
+                                    }),
+                                )
+                                .await;
+                            }
                             let _ = send_req(&mut writer, &mut next_id, Command::PauseQueue { queue_id }).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
                         }
                         UiCmd::ResumeQueue(queue_id) => {
+                            let existing = state
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.queues.iter().find(|q| q.id == queue_id).cloned());
+                            if let Some(q) = existing {
+                                let _ = send_req(
+                                    &mut writer,
+                                    &mut next_id,
+                                    Command::UpsertQueue(UpsertQueueRequest {
+                                        id: Some(q.id),
+                                        name: q.name,
+                                        max_concurrent: q.max_concurrent,
+                                        speed_limit_bps: q.speed_limit_bps,
+                                        enabled: true,
+                                        post_action: q.post_action,
+                                    }),
+                                )
+                                .await;
+                            }
                             let _ = send_req(&mut writer, &mut next_id, Command::ResumeQueue { queue_id }).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
                         }
                         UiCmd::DeleteQueue(id) => {
                             let _ = send_req(&mut writer, &mut next_id, Command::DeleteQueue { id }).await;
@@ -2675,12 +2753,32 @@ fn open_local_path(path: &Path) -> std::io::Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn().map(|_| ())
+    let child = cmd.spawn()?;
+    #[cfg(unix)]
+    let _ = std::thread::Builder::new()
+        .name("afflux-reap-open".into())
+        .spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_light_mode_pref_stays_light() {
+        let prefs: UiPrefs = serde_json::from_str(r#"{"dark_mode":false}"#).unwrap();
+        assert_eq!(
+            normalize_theme_mode(&prefs.theme_mode, prefs.dark_mode),
+            "light"
+        );
+        assert_eq!(UiPrefs::default().theme_mode, "dark");
+    }
 
     #[test]
     fn batch_import_expands_ranges_and_enforces_cap() {
