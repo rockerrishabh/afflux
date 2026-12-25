@@ -1212,7 +1212,7 @@ async fn ipc_worker(
                                             } else if it.installed {
                                                 "Outdated / Unverified".into()
                                             } else if it.system_path.is_some() {
-                                                "System (PATH)".into()
+                                                "On PATH (unverified)".into()
                                             } else {
                                                 "Missing".into()
                                             };
@@ -1220,7 +1220,7 @@ async fn ipc_worker(
                                                 name: it.kind.into(),
                                                 version: version.into(),
                                                 status,
-                                                verified: it.verified || it.system_path.is_some(),
+                                                verified: it.verified,
                                             }
                                         })
                                         .collect();

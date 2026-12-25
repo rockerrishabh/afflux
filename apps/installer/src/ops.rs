@@ -155,7 +155,7 @@ fn is_allowed_binary_name(name: &str) -> bool {
 }
 
 fn is_allowed_doc_name(name: &str) -> bool {
-    EXTRA_DOCS.contains(&name)
+    EXTRA_DOCS.contains(&name) || name == "io.afflux.png"
 }
 
 fn is_safe_child_path(parent: &Path, candidate: &Path, expected_filename: Option<&str>) -> bool {
@@ -597,6 +597,20 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
                 if !opts.dry_run {
                     fs::remove_file(&p)
                         .map_err(|e| format!("remove old shortcut {}: {e}", p.display()))?;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if !opts.register_autostart
+            && !opts.create_shortcut
+            && prev.docs.iter().any(|d| d == "io.afflux.png")
+        {
+            let p = paths.install_dir.join("io.afflux.png");
+            if is_safe_child_path(&paths.install_dir, &p, Some("io.afflux.png")) && p.exists() {
+                actions.push(format!("Remove unused icon {}", p.display()));
+                if !opts.dry_run {
+                    fs::remove_file(&p)
+                        .map_err(|e| format!("remove old icon {}: {e}", p.display()))?;
                 }
             }
         }

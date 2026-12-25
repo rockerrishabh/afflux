@@ -1,4 +1,66 @@
-import { CheckBox, Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { CheckBox, VerticalBox } from "std-widgets.slint";
+
+component SetupButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> ghost: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 8px;
+    border-width: fs.has-focus
+        ? 2px
+        : (root.ghost ? 0px : 1px);
+    border-color: fs.has-focus
+        ? #5DE4C7
+        : root.danger
+            ? (ta.has-hover ? #991B1B : #2C3D4D)
+            : root.primary
+                ? (root.enabled ? #5DE4C7 : #2C3D4D)
+                : #2C3D4D;
+    background: !root.enabled && root.primary
+        ? #1C2934
+        : root.primary
+            ? (ta.pressed ? #35C4A6 : ta.has-hover ? #4AD7B9 : #5DE4C7)
+            : root.danger
+                ? (ta.has-hover ? #3B1D20 : #1C2934)
+                : root.ghost
+                    ? (ta.has-hover ? #1C2934 : transparent)
+                    : #1C2934;
+
+    Text {
+        text: root.label;
+        color: root.primary
+            ? (root.enabled ? #0B1F1A : #8BA0AE)
+            : root.danger
+                ? #FCA5A5
+                : #EEF5F8;
+        font-size: 12px;
+        font-weight: root.primary ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
+    }
+}
 
 component StepPill inherits Rectangle {
     in property <string> label;
@@ -248,63 +310,28 @@ export component InstallerWindow inherits Window {
                     spacing: 10px;
                     alignment: end;
 
-                    if root.already-installed && !root.finished : Rectangle {
+                    if root.already-installed && !root.finished : SetupButton {
                         width: 86px;
-                        height: 36px;
-                        border-radius: 8px;
-                        background: ta-un.has-hover ? #3B1D20 : #1C2934;
-                        border-width: 1px;
-                        border-color: ta-un.has-hover ? #991B1B : #2C3D4D;
-                        Text {
-                            text: "Uninstall";
-                            color: #FCA5A5;
-                            font-size: 12px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        ta-un := TouchArea {
-                            enabled: !root.busy;
-                            clicked => { root.uninstall-clicked(); }
-                        }
+                        label: "Uninstall";
+                        danger: true;
+                        enabled: !root.busy;
+                        clicked => { root.uninstall-clicked(); }
                     }
 
-                    Rectangle {
+                    SetupButton {
                         width: 78px;
-                        height: 36px;
-                        border-radius: 8px;
-                        background: ta-close.has-hover ? #1C2934 : transparent;
-                        Text {
-                            text: root.finished ? "Close" : "Cancel";
-                            color: #EEF5F8;
-                            font-size: 12px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        ta-close := TouchArea {
-                            enabled: !root.busy;
-                            clicked => { root.close-clicked(); }
-                        }
+                        label: root.finished ? "Close" : "Cancel";
+                        ghost: true;
+                        enabled: !root.busy;
+                        clicked => { root.close-clicked(); }
                     }
 
-                    if !root.finished : Rectangle {
+                    if !root.finished : SetupButton {
                         width: 132px;
-                        height: 36px;
-                        border-radius: 8px;
-                        background: root.busy ? #1C2934 : (ta-go.pressed ? #35C4A6 : ta-go.has-hover ? #4AD7B9 : #5DE4C7);
-                        Text {
-                            text: root.busy ? "Installing…" : (root.already-installed ? "Update / Repair" : "Install →");
-                            color: root.busy ? #8BA0AE : #0B1F1A;
-                            font-size: 12px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        ta-go := TouchArea {
-                            enabled: !root.busy;
-                            clicked => { root.install-clicked(); }
-                        }
+                        label: root.busy ? "Installing…" : (root.already-installed ? "Update / Repair" : "Install →");
+                        primary: true;
+                        enabled: !root.busy;
+                        clicked => { root.install-clicked(); }
                     }
                 }
             }
