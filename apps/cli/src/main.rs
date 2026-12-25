@@ -1,7 +1,8 @@
 use afflux_ipc::{
-    AddDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DownloadState, Envelope,
-    HandshakeRequest, IpcStream, ListDownloadsRequest, MediaInfoView, PROTOCOL_VERSION,
-    RefreshDownloadUrlRequest, ResponsePayload, default_endpoint, read_json, write_json,
+    AddDownloadRequest, AddMediaDownloadRequest, ChecksumSpec, ClientKind, Command,
+    DEFAULT_MAX_FRAME_SIZE, DownloadState, EnqueueMediaRequest, Envelope, HandshakeRequest,
+    IpcStream, ListDownloadsRequest, MediaInfoView, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
+    ResponsePayload, default_endpoint, read_json, write_json,
 };
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -41,6 +42,18 @@ enum Cmd {
         filename: Option<String>,
         #[arg(long)]
         connections: Option<u8>,
+        /// Optional expected checksum: sha256:<hex> or md5:<hex>.
+        #[arg(long)]
+        checksum: Option<String>,
+        /// Optional per-download speed limit in bytes/sec (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        speed_limit: u64,
+        /// Optional category override (e.g. Video, Audio, Compressed).
+        #[arg(long)]
+        category: Option<String>,
+        /// Queue priority (higher starts sooner on restart).
+        #[arg(long, default_value_t = 0)]
+        priority: i32,
         #[arg(long)]
         cookie: Option<String>,
         #[arg(long)]
@@ -48,7 +61,7 @@ enum Cmd {
         #[arg(long)]
         user_agent: Option<String>,
     },
-    /// List downloads (paginated).
+    /// List downloads (paginated, filterable by state/category/search).
     List {
         #[arg(long)]
         cursor: Option<u64>,
@@ -56,6 +69,10 @@ enum Cmd {
         limit: u32,
         #[arg(long)]
         state: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
     },
     /// Show status for a single download ID.
     Status { id: u64 },
@@ -65,6 +82,36 @@ enum Cmd {
     Resume { id: u64 },
     /// Cancel a download and remove its `.part` file.
     Cancel { id: u64 },
+    /// Remove a non-active download record from history (optionally deleting the file).
+    Remove {
+        id: u64,
+        #[arg(long)]
+        delete_file: bool,
+    },
+    /// Enqueue a media page or adaptive manifest URL (same path as browser handoff).
+    EnqueueMedia {
+        url: String,
+        #[arg(long)]
+        referer: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// Download and mux an adaptive HLS/DASH stream or video+audio track pair.
+    AddMedia {
+        video_url: String,
+        #[arg(long)]
+        source_url: Option<String>,
+        #[arg(long)]
+        audio_url: Option<String>,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        audio_only: bool,
+    },
+    /// Show daemon status (version, IPC version, keyring state).
+    DaemonStatus,
+    /// Show current daemon settings.
+    Settings,
     /// Replace the URL/credentials of an expired paused or failed download.
     RefreshLink {
         id: u64,
@@ -113,6 +160,26 @@ enum Cmd {
 enum SidecarAction {
     Status,
     Install,
+    Remove,
+}
+
+fn parse_checksum(raw: &str) -> Result<ChecksumSpec, String> {
+    let (algo, hex) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| "expected checksum format sha256:<hex> or md5:<hex>".to_string())?;
+    let hex = hex.trim().to_ascii_lowercase();
+    match algo.trim().to_ascii_lowercase().as_str() {
+        "sha256" if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(ChecksumSpec::Sha256(hex))
+        }
+        "md5" if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(ChecksumSpec::Md5(hex))
+        }
+        _ => Err(format!(
+            "invalid checksum '{raw}' (expected sha256:<64 hex> or md5:<32 hex>)"
+        )),
+    }
 }
 
 fn absolutize_path(p: PathBuf) -> PathBuf {
@@ -234,6 +301,7 @@ fn register_nmh(
         }
     }
 
+    let has_firefox = firefox_id.is_some();
     if let Some(gecko_id) = firefox_id {
         let manifest = serde_json::json!({
             "name": NMH_HOST_NAME,
@@ -250,7 +318,7 @@ fn register_nmh(
         }
     }
 
-    if chromium_origins.is_empty() && !dry_run {
+    if chromium_origins.is_empty() && !has_firefox && !dry_run {
         println!(
             "Tip: pass --chrome-id / --edge-id / --firefox-id to generate browser-specific manifests."
         );
@@ -364,27 +432,49 @@ async fn main() {
             output_dir,
             filename,
             connections,
+            checksum,
+            speed_limit,
+            category,
+            priority,
             cookie,
             referer,
             user_agent,
-        } => Command::AddDownload(AddDownloadRequest {
-            url,
-            // Resolve against the CLI's working directory, not the daemon's:
-            // the daemon would otherwise interpret "." relative to its own cwd.
-            output_dir: output_dir.map(|p| absolutize_path(p).to_string_lossy().into_owned()),
-            filename,
-            connections,
-            overwrite_mode: None,
-            post_action: None,
-            headers: BTreeMap::new(),
-            cookies: cookie,
-            referer,
-            user_agent,
-        }),
+        } => {
+            let expected_checksum = match checksum {
+                Some(raw) => match parse_checksum(&raw) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            Command::AddDownload(AddDownloadRequest {
+                url,
+                // Resolve against the CLI's working directory, not the daemon's:
+                // the daemon would otherwise interpret "." relative to its own cwd.
+                output_dir: output_dir.map(|p| absolutize_path(p).to_string_lossy().into_owned()),
+                filename,
+                connections,
+                overwrite_mode: None,
+                post_action: None,
+                expected_checksum,
+                speed_limit_bps: speed_limit,
+                category,
+                priority,
+                headers: BTreeMap::new(),
+                cookies: cookie,
+                referer,
+                user_agent,
+            })
+        }
         Cmd::List {
             cursor,
             limit,
             state,
+            category,
+            search,
         } => {
             let filter = match state {
                 Some(s) => match parse_state(&s) {
@@ -400,12 +490,45 @@ async fn main() {
                 cursor,
                 limit: Some(limit),
                 filter,
+                category,
+                search,
             })
         }
         Cmd::Status { id } => Command::GetDownload { id },
         Cmd::Pause { id } => Command::PauseDownload { id },
         Cmd::Resume { id } => Command::ResumeDownload { id },
         Cmd::Cancel { id } => Command::CancelDownload { id },
+        Cmd::Remove { id, delete_file } => Command::RemoveDownload { id, delete_file },
+        Cmd::EnqueueMedia {
+            url,
+            referer,
+            user_agent,
+        } => Command::EnqueueMedia(EnqueueMediaRequest {
+            url,
+            cookies: None,
+            referer,
+            user_agent,
+        }),
+        Cmd::AddMedia {
+            video_url,
+            source_url,
+            audio_url,
+            filename,
+            audio_only,
+        } => Command::AddMediaDownload(AddMediaDownloadRequest {
+            source_url: source_url.unwrap_or_else(|| video_url.clone()),
+            video_url,
+            audio_url,
+            filename,
+            audio_only,
+            headers: BTreeMap::new(),
+            audio_headers: BTreeMap::new(),
+            cookies: None,
+            referer: None,
+            user_agent: None,
+        }),
+        Cmd::DaemonStatus => Command::GetDaemonStatus,
+        Cmd::Settings => Command::GetSettings,
         Cmd::RefreshLink {
             id,
             url,
@@ -426,6 +549,7 @@ async fn main() {
         Cmd::Sidecars { action } => match action {
             SidecarAction::Status => Command::GetSidecarStatus,
             SidecarAction::Install => Command::InstallSidecars,
+            SidecarAction::Remove => Command::RemoveSidecars,
         },
         Cmd::Extract { url } => Command::ExtractMedia { url },
         Cmd::CheckUpdate { force } => Command::CheckForUpdates { force },

@@ -839,6 +839,7 @@ async fn stream_direct_track(
     shared_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     offset: u64,
     progress: Option<&AdaptiveProgressCb>,
+    limiter: Option<&crate::limiter::SpeedLimiter>,
 ) -> Result<u64, CoreError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -893,6 +894,9 @@ async fn stream_direct_track(
         written = written.saturating_add(bytes.len() as u64);
         if written > MAX_DIRECT_TRACK_BYTES {
             return Err(CoreError::InvalidRequest("track exceeds size limit".into()));
+        }
+        if let Some(lim) = limiter {
+            lim.acquire(bytes.len()).await;
         }
         file.write_all(&bytes).await?;
         let total_done = offset.saturating_add(written);
@@ -965,6 +969,7 @@ async fn download_track_source(
     tag: &str,
     shared_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     progress: Option<AdaptiveProgressCb>,
+    limiter: Option<crate::limiter::SpeedLimiter>,
 ) -> Result<(PathBuf, Option<PathBuf>, bool), CoreError> {
     use crate::media::dash::{DashManifest, parse_mpd, select_dash_tracks};
     use crate::media::hls::{HlsMediaType, HlsPlaylist, parse_m3u8, select_variant};
@@ -987,6 +992,7 @@ async fn download_track_source(
             &shared_bytes,
             offset,
             progress.as_ref(),
+            limiter.as_ref(),
         )
         .await?;
         return Ok((dest, None, audio_only_hint));
@@ -1243,14 +1249,16 @@ pub async fn download_and_mux_adaptive(
     mgr: &SidecarManager,
     req: &AdaptiveDownloadRequest,
 ) -> Result<PathBuf, CoreError> {
-    download_and_mux_adaptive_tracked(mgr, req, None).await
+    download_and_mux_adaptive_tracked(mgr, req, None, None).await
 }
 
-/// Same as [`download_and_mux_adaptive`], reporting live byte progress via `progress`.
+/// Same as [`download_and_mux_adaptive`], reporting live byte progress via `progress`
+/// and honoring an optional global [`crate::limiter::SpeedLimiter`] on direct tracks.
 pub async fn download_and_mux_adaptive_tracked(
     mgr: &SidecarManager,
     req: &AdaptiveDownloadRequest,
     progress: Option<AdaptiveProgressCb>,
+    limiter: Option<crate::limiter::SpeedLimiter>,
 ) -> Result<PathBuf, CoreError> {
     let _ = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
     let video_origin = validate_http_url(&req.video_url)?;
@@ -1297,6 +1305,7 @@ pub async fn download_and_mux_adaptive_tracked(
         "main",
         shared_bytes.clone(),
         progress.clone(),
+        limiter.clone(),
     )
     .await?;
 
@@ -1331,6 +1340,7 @@ pub async fn download_and_mux_adaptive_tracked(
             "audio",
             shared_bytes,
             progress,
+            limiter,
         )
         .await?;
         Some(a_path)

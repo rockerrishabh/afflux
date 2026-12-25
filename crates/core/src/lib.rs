@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod checksum;
 pub mod db;
+pub mod disk;
 pub mod engine;
 pub mod error;
 pub mod http_parse;
@@ -20,6 +21,7 @@ pub use auth::{
 };
 pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
 pub use db::{CURRENT_SCHEMA_VERSION, Database, DbDurability, DownloadRecord, DownloadState};
+pub use disk::{available_disk_bytes, ensure_disk_space};
 pub use engine::{
     AddDownloadOptions, ControlSignal, DownloadEngine, EngineConfig, EngineEvent,
     RefreshLinkRequest,

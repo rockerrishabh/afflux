@@ -217,6 +217,11 @@ fn event_from_engine(ev: &EngineEvent) -> ProgressEvent {
             downloaded_bytes: *total_bytes,
             ..base
         },
+        EngineEvent::Removed { id } => ProgressEvent {
+            kind: "removed".into(),
+            id: *id,
+            ..base
+        },
     }
 }
 
