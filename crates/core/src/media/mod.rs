@@ -228,6 +228,19 @@ impl Default for MediaDownloaderConfig {
     }
 }
 
+/// Returns true when `raw` is an HTTP(S) URL whose pathname ends in `.m3u8` or `.mpd`
+/// (correctly ignoring query strings and `#fragment` components).
+pub fn is_adaptive_manifest_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let lower = parsed.path().to_ascii_lowercase();
+    lower.ends_with(".m3u8") || lower.ends_with(".mpd")
+}
+
 /// Ensures a URL uses `http` or `https` (blocks `file:`, `javascript:`, `data:`, etc.).
 pub fn validate_http_url(raw: &str) -> Result<Url, CoreError> {
     let trimmed = raw.trim();

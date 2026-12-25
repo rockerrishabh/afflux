@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 4 when sidecar provisioning, update checking, and metadata extraction
-/// commands/responses were added (PR #11): a v3 daemon must reject the handshake
-/// with `VersionMismatch`.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// Bumped to 5 when desktop/CLI-only `AddMediaDownload` (adaptive HLS/DASH muxing)
+/// was added: a v4 daemon must reject the handshake with `VersionMismatch`.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -106,11 +105,32 @@ pub struct RefreshDownloadUrlRequest {
     pub user_agent: Option<String>,
 }
 
-/// Hands a media page URL (e.g. YouTube) to `affluxd`'s extractor pipeline.
+/// Hands a media page URL (e.g. YouTube) or direct HLS/DASH manifest URL to `affluxd`.
 /// Deliberately carries no output directory, overwrite mode, or post-download action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnqueueMediaRequest {
     pub url: String,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+/// Trusted desktop/CLI request to download and mux an adaptive HLS/DASH stream or
+/// explicit video + audio track pair using the provisioned `ffmpeg` sidecar.
+/// Excluded from the `afflux-nmh` allowlist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddMediaDownloadRequest {
+    pub source_url: String,
+    pub video_url: String,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cookies: Option<String>,
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
@@ -146,6 +166,7 @@ pub enum Command {
     Ping,
     AddDownload(AddDownloadRequest),
     EnqueueMedia(EnqueueMediaRequest),
+    AddMediaDownload(AddMediaDownloadRequest),
     ExtractMedia {
         url: String,
     },
@@ -740,6 +761,18 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::ExtractMedia {
             url: "https://www.youtube.com/watch?v=abc".into()
         }));
+        assert!(!is_allowed_for_nmh(&Command::AddMediaDownload(
+            AddMediaDownloadRequest {
+                source_url: "https://example.com/watch".into(),
+                video_url: "https://cdn.example.com/v.m3u8".into(),
+                audio_url: None,
+                filename: Some("video.mp4".into()),
+                headers: BTreeMap::new(),
+                cookies: None,
+                referer: None,
+                user_agent: None,
+            }
+        )));
         assert!(!is_allowed_for_nmh(&Command::PauseAll));
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));

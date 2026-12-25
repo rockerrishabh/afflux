@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use afflux_ipc::{
-    AddDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DownloadEvent,
-    DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeRequest, IpcStream,
-    ListDownloadsRequest, PROTOCOL_VERSION, RefreshDownloadUrlRequest, ResponsePayload,
-    default_endpoint, read_json, write_json,
+    AddDownloadRequest, AddMediaDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE,
+    DaemonSettings, DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode,
+    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
+    ResponsePayload, default_endpoint, read_json, write_json,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,13 @@ enum UiCmd {
         filename: Option<String>,
         headers: BTreeMap<String, String>,
     },
+    AddMediaDownload {
+        source_url: String,
+        video_url: String,
+        audio_url: Option<String>,
+        filename: Option<String>,
+        headers: BTreeMap<String, String>,
+    },
     Pause(u64),
     Resume(u64),
     Cancel(u64),
@@ -103,9 +110,19 @@ enum UiCmd {
 }
 
 #[derive(Clone)]
+struct MediaTrackMeta {
+    headers: BTreeMap<String, String>,
+    kind: String,
+    is_manifest: bool,
+}
+
+#[derive(Clone)]
 struct SharedViewState {
     downloads: BTreeMap<u64, DownloadInfo>,
-    media_track_headers: BTreeMap<String, BTreeMap<String, String>>,
+    media_track_meta: BTreeMap<String, MediaTrackMeta>,
+    media_source_url: String,
+    media_title: Option<String>,
+    media_best_audio_url: Option<String>,
     speeds: VecDeque<u64>,
     selected_id: Option<u64>,
     active_filter: String,
@@ -117,7 +134,10 @@ impl Default for SharedViewState {
     fn default() -> Self {
         Self {
             downloads: BTreeMap::new(),
-            media_track_headers: BTreeMap::new(),
+            media_track_meta: BTreeMap::new(),
+            media_source_url: String::new(),
+            media_title: None,
+            media_best_audio_url: None,
             speeds: VecDeque::from(vec![0u64; SPARKLINE_LEN]),
             selected_id: None,
             active_filter: "all".into(),
@@ -502,7 +522,10 @@ fn main() {
         let st = view_state.clone();
         window.on_open_media_dialog(move |prefill_url| {
             if let Ok(mut g) = st.lock() {
-                g.media_track_headers.clear();
+                g.media_track_meta.clear();
+                g.media_source_url.clear();
+                g.media_title = None;
+                g.media_best_audio_url = None;
             }
             if let Some(win) = w.upgrade() {
                 let trimmed = prefill_url.trim().to_string();
@@ -534,7 +557,10 @@ fn main() {
                 return;
             }
             if let Ok(mut g) = st.lock() {
-                g.media_track_headers.clear();
+                g.media_track_meta.clear();
+                g.media_source_url.clear();
+                g.media_title = None;
+                g.media_best_audio_url = None;
             }
             if let Some(win) = w.upgrade() {
                 win.set_media_error(SharedString::default());
@@ -563,20 +589,46 @@ fn main() {
                     win.set_media_error("Not connected to affluxd.".into());
                     return;
                 }
-                let headers = st
+                let (meta_opt, source_url, title, best_audio) = st
                     .lock()
                     .ok()
-                    .and_then(|g| g.media_track_headers.get(&u).cloned())
+                    .map(|g| {
+                        (
+                            g.media_track_meta.get(&u).cloned(),
+                            g.media_source_url.clone(),
+                            g.media_title.clone(),
+                            g.media_best_audio_url.clone(),
+                        )
+                    })
+                    .unwrap_or((None, String::new(), None, None));
+                let needs_mux = meta_opt
+                    .as_ref()
+                    .is_some_and(|m| m.is_manifest || m.kind == "video");
+                let headers = meta_opt
+                    .as_ref()
+                    .map(|m| m.headers.clone())
                     .unwrap_or_default();
-                if enqueue(
-                    &tx,
+                let cmd = if needs_mux {
+                    let is_video_only = meta_opt.as_ref().is_some_and(|m| m.kind == "video");
+                    UiCmd::AddMediaDownload {
+                        source_url: if source_url.is_empty() {
+                            u.clone()
+                        } else {
+                            source_url
+                        },
+                        video_url: u,
+                        audio_url: is_video_only.then_some(best_audio).flatten(),
+                        filename: title,
+                        headers,
+                    }
+                } else {
                     UiCmd::AddDownload {
                         url: u,
                         filename: None,
                         headers,
-                    },
-                    Some(&win),
-                ) {
+                    }
+                };
+                if enqueue(&tx, cmd, Some(&win)) {
                     win.set_show_media_dialog(false);
                 }
             }
@@ -761,7 +813,10 @@ async fn ipc_worker(
 
     loop {
         if let Ok(mut g) = state.lock() {
-            g.media_track_headers.clear();
+            g.media_track_meta.clear();
+            g.media_source_url.clear();
+            g.media_title = None;
+            g.media_best_audio_url = None;
         }
         update_ui(&weak, |win| {
             win.set_connected(false);
@@ -878,6 +933,7 @@ async fn ipc_worker(
         // "Connected" for a half-initialized session.
         let mut refresh_req_id: Option<u64> = None;
         let mut extract_req_id: Option<u64> = None;
+        let mut media_add_req_id: Option<u64> = None;
         let mut sidecar_req_id: Option<u64> = None;
         let mut update_req_id: Option<u64> = None;
         let mut settings_save_req_id: Option<u64> = None;
@@ -1032,7 +1088,15 @@ async fn ipc_worker(
                                     }
                                 }
                                 ResponsePayload::Ok => {
-                                    if refresh_req_id == Some(id) {
+                                    if media_add_req_id == Some(id) {
+                                        media_add_req_id = None;
+                                        banner_deadline = Some(Instant::now() + Duration::from_secs(6));
+                                        update_ui(&weak, |win| {
+                                            win.set_status_banner(
+                                                "Adaptive media download started — muxing with ffmpeg into your downloads folder.".into(),
+                                            );
+                                        });
+                                    } else if refresh_req_id == Some(id) {
                                         refresh_req_id = None;
                                         update_ui(&weak, |win| {
                                             win.set_show_refresh_dialog(false);
@@ -1145,6 +1209,7 @@ async fn ipc_worker(
                                     extract_req_id = None;
                                     let title = info
                                         .title
+                                        .clone()
                                         .unwrap_or_else(|| "Untitled media".into());
                                     let dur = info
                                         .duration_ms
@@ -1158,18 +1223,31 @@ async fn ipc_worker(
                                         .unwrap_or_else(|| "Unknown".into());
                                     let meta = format!("{uploader} · {dur}");
                                     let subs = info.subtitle_languages.join(", ");
+                                    let best_audio_url = info
+                                        .audio_tracks
+                                        .iter()
+                                        .max_by_key(|t| t.bandwidth_bps.unwrap_or(0))
+                                        .map(|t| t.url.clone());
                                     let mut tracks = Vec::new();
-                                    let mut track_headers = BTreeMap::new();
+                                    let mut track_meta = BTreeMap::new();
                                     for t in info.video_tracks.into_iter().chain(info.audio_tracks) {
                                         let trimmed_url = t.url.trim().to_string();
-                                        if !t.headers.is_empty() {
-                                            track_headers.insert(trimmed_url, t.headers);
-                                        }
                                         let lower_url = t.url.to_ascii_lowercase();
-                                        let url_path = lower_url.split('?').next().unwrap_or(&lower_url);
+                                        let url_path = lower_url
+                                            .split(['?', '#'])
+                                            .next()
+                                            .unwrap_or(&lower_url);
                                         let is_manifest = url_path.ends_with(".m3u8") || url_path.ends_with(".mpd");
                                         let is_video_only = t.kind == "video";
-                                        let queueable = !is_manifest && !is_video_only;
+                                        track_meta.insert(
+                                            trimmed_url,
+                                            MediaTrackMeta {
+                                                headers: t.headers,
+                                                kind: t.kind.clone(),
+                                                is_manifest,
+                                            },
+                                        );
+                                        let queueable = true;
                                         let res = match (t.width, t.height) {
                                             (Some(w), Some(h)) => format!("{w}×{h}"),
                                             _ => String::new(),
@@ -1180,9 +1258,9 @@ async fn ipc_worker(
                                             .unwrap_or_default();
                                         let codec = t.codecs.unwrap_or_default();
                                         let note = if is_manifest {
-                                            "adaptive manifest (muxing pending)"
+                                            "adaptive (ffmpeg mux)"
                                         } else if is_video_only {
-                                            "video-only (no audio)"
+                                            "video + best audio (ffmpeg mux)"
                                         } else {
                                             ""
                                         };
@@ -1200,7 +1278,10 @@ async fn ipc_worker(
                                         });
                                     }
                                     if let Ok(mut g) = state.lock() {
-                                        g.media_track_headers = track_headers;
+                                        g.media_track_meta = track_meta;
+                                        g.media_source_url = info.source_url;
+                                        g.media_title = info.title;
+                                        g.media_best_audio_url = best_audio_url;
                                     }
                                     update_ui(&weak, move |win| {
                                         win.set_media_loading(false);
@@ -1334,6 +1415,29 @@ async fn ipc_worker(
                                 referer: None,
                                 user_agent: None,
                             })).await;
+                        }
+                        UiCmd::AddMediaDownload {
+                            source_url,
+                            video_url,
+                            audio_url,
+                            filename,
+                            headers,
+                        } => {
+                            media_add_req_id = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::AddMediaDownload(AddMediaDownloadRequest {
+                                    source_url,
+                                    video_url,
+                                    audio_url,
+                                    filename,
+                                    headers,
+                                    cookies: None,
+                                    referer: None,
+                                    user_agent: None,
+                                }),
+                            )
+                            .await;
                         }
                         UiCmd::Pause(id) => {
                             let _ = send_req(&mut writer, &mut next_id, Command::PauseDownload { id }).await;

@@ -1,10 +1,12 @@
-use afflux_core::media::extractor::ExtractOptions;
+use afflux_core::media::extractor::{ExtractOptions, SidecarKind};
 use afflux_core::media::sidecar_provision::{
-    SidecarStatusReport, UpstreamSidecarManifest, check_github_release_update,
-    current_platform_key, inspect_sidecar_status, install_sidecars, open_local_sidecar_manager,
-    run_yt_dlp_extract,
+    AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
+    check_github_release_update, current_platform_key, download_and_mux_adaptive,
+    inspect_sidecar_status, install_sidecars, open_local_sidecar_manager, run_yt_dlp_extract,
 };
-use afflux_core::media::{MediaDownloaderConfig, MediaInfo, build_media_http_client};
+use afflux_core::media::{
+    MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
+};
 use afflux_core::{
     AddDownloadOptions, CoreError, DbDurability, DownloadEngine, DownloadRecord,
     DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
@@ -691,10 +693,42 @@ async fn process_envelope(
                     return Some(Envelope::response_err(
                         id,
                         ErrorCode::ExtractorUnavailable,
-                        "Media extractor (yt-dlp + yt-dlp-ejs + QuickJS) is not installed yet",
+                        "Media sidecars are not installed yet (open Settings → Install Sidecars)",
                     ));
                 }
             };
+            let cur_settings = settings.snapshot();
+            // Direct HLS/DASH manifests skip yt-dlp and go straight to adaptive download + ffmpeg mux.
+            if is_adaptive_manifest_url(&req.url) {
+                if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "ffmpeg sidecar is required for adaptive HLS/DASH streams (Settings → Install Sidecars)",
+                    ));
+                }
+                let adaptive_req = AdaptiveDownloadRequest {
+                    source_url: req.url.clone(),
+                    video_url: req.url,
+                    audio_url: None,
+                    output_dir: PathBuf::from(cur_settings.default_download_dir),
+                    filename: None,
+                    headers: std::collections::BTreeMap::new(),
+                    cookies: None,
+                    referer: req.referer,
+                    user_agent: req.user_agent,
+                };
+                tokio::spawn(async move {
+                    match download_and_mux_adaptive(&mgr, &adaptive_req).await {
+                        Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
+                        Err(err) => tracing::warn!(
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "adaptive media download failed"
+                        ),
+                    }
+                });
+                return Some(Envelope::response_ok(id, ResponsePayload::Ok));
+            }
             let opts = ExtractOptions {
                 referer: req.referer.clone(),
                 user_agent: req.user_agent.clone(),
@@ -704,58 +738,146 @@ async fn process_envelope(
                 Ok(i) => i,
                 Err(err) => return Some(map_core_err(id, err)),
             };
-            // Only directly enqueue progressive muxed HTTP/HTTPS formats here (never
-            // adaptive HLS/DASH manifest URLs or silent video-only streams).
-            let is_manifest_url = |u: &str| {
-                let lower = u.to_ascii_lowercase();
-                let path = lower.split('?').next().unwrap_or(&lower);
-                path.ends_with(".m3u8") || path.ends_with(".mpd")
-            };
+            // Prefer progressive muxed HTTP/HTTPS formats (handled by the main resumable engine).
             let picked = info
                 .video_tracks
                 .iter()
                 .filter(|t| {
-                    t.kind == afflux_core::media::MediaStreamKind::Muxed && !is_manifest_url(&t.url)
+                    t.kind == afflux_core::media::MediaStreamKind::Muxed
+                        && !is_adaptive_manifest_url(&t.url)
                 })
-                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)))
-                .or_else(|| info.audio_tracks.iter().find(|t| !is_manifest_url(&t.url)));
-            let Some(track) = picked else {
+                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+            if let Some(track) = picked {
+                let dl_opts = AddDownloadOptions {
+                    url: track.url.clone(),
+                    output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
+                    // Leave filename unset so the engine derives the real extension from the probe.
+                    filename: None,
+                    connections: Some(cur_settings.default_connections),
+                    conflict_mode: afflux_core::ConflictMode::AutoRename,
+                    priority: 0,
+                    expected_checksum: None,
+                    speed_limit_bps: 0,
+                    headers: track.headers.clone(),
+                    cookies: None,
+                    referer: req.referer,
+                    user_agent: req.user_agent,
+                };
+                return match engine.add_download(dl_opts).await {
+                    Ok(dl_id) => match engine.get(dl_id).await {
+                        Ok(Some(rec)) => Some(Envelope::response_ok(
+                            id,
+                            ResponsePayload::Download(map_record(rec)),
+                        )),
+                        _ => Some(Envelope::response_err(
+                            id,
+                            ErrorCode::Internal,
+                            "media download created but could not be loaded",
+                        )),
+                    },
+                    Err(err) => Some(map_core_err(id, err)),
+                };
+            }
+            // Fall back to adaptive/separated tracks + ffmpeg mux when no progressive muxed track exists.
+            let best_video = info
+                .video_tracks
+                .iter()
+                .max_by_key(|t| (t.height.unwrap_or(0), t.bandwidth_bps.unwrap_or(0)));
+            let best_audio = info
+                .audio_tracks
+                .iter()
+                .max_by_key(|t| t.bandwidth_bps.unwrap_or(0));
+            let Some(primary) = best_video.or(best_audio) else {
                 return Some(Envelope::response_err(
                     id,
                     ErrorCode::NotFound,
-                    "no progressive muxed non-DRM format available (use desktop picker for adaptive streams)",
+                    "no playable non-DRM format available",
                 ));
             };
-            let cur_settings = settings.snapshot();
-            let dl_opts = AddDownloadOptions {
-                url: track.url.clone(),
-                output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
-                // Leave filename unset so the engine derives the real extension from the probe.
-                filename: None,
-                connections: Some(cur_settings.default_connections),
-                conflict_mode: afflux_core::ConflictMode::AutoRename,
-                priority: 0,
-                expected_checksum: None,
-                speed_limit_bps: 0,
-                headers: track.headers.clone(),
+            if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::ExtractorUnavailable,
+                    "ffmpeg sidecar is required for adaptive streams (Settings → Install Sidecars)",
+                ));
+            }
+            let audio_url = best_video
+                .is_some()
+                .then(|| best_audio.map(|a| a.url.clone()))
+                .flatten();
+            let adaptive_req = AdaptiveDownloadRequest {
+                source_url: req.url,
+                video_url: primary.url.clone(),
+                audio_url,
+                output_dir: PathBuf::from(cur_settings.default_download_dir),
+                filename: info.title.clone(),
+                headers: primary.headers.clone(),
                 cookies: None,
                 referer: req.referer,
                 user_agent: req.user_agent,
             };
-            match engine.add_download(dl_opts).await {
-                Ok(dl_id) => match engine.get(dl_id).await {
-                    Ok(Some(rec)) => Some(Envelope::response_ok(
-                        id,
-                        ResponsePayload::Download(map_record(rec)),
-                    )),
-                    _ => Some(Envelope::response_err(
-                        id,
-                        ErrorCode::Internal,
-                        "media download created but could not be loaded",
-                    )),
-                },
-                Err(err) => Some(map_core_err(id, err)),
+            tokio::spawn(async move {
+                match download_and_mux_adaptive(&mgr, &adaptive_req).await {
+                    Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
+                    Err(err) => tracing::warn!(
+                        error = %redact_urls_in_text(&err.to_string()),
+                        "adaptive media download failed"
+                    ),
+                }
+            });
+            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+        }
+        Command::AddMediaDownload(req) => {
+            if let Err(err) = afflux_core::media::validate_http_url(&req.source_url) {
+                return Some(map_core_err(id, err));
             }
+            if let Err(err) = afflux_core::media::validate_http_url(&req.video_url) {
+                return Some(map_core_err(id, err));
+            }
+            if let Some(a) = &req.audio_url
+                && let Err(err) = afflux_core::media::validate_http_url(a)
+            {
+                return Some(map_core_err(id, err));
+            }
+            let mgr = match open_local_sidecar_manager(sidecar_dir) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::ExtractorUnavailable,
+                        "ffmpeg sidecar is not installed (open Settings → Install Sidecars)",
+                    ));
+                }
+            };
+            if mgr.resolve_verified(SidecarKind::Ffmpeg).is_err() {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::ExtractorUnavailable,
+                    "ffmpeg sidecar is required for adaptive HLS/DASH muxing (Settings → Install Sidecars)",
+                ));
+            }
+            let cur_settings = settings.snapshot();
+            let adaptive_req = AdaptiveDownloadRequest {
+                source_url: req.source_url,
+                video_url: req.video_url,
+                audio_url: req.audio_url,
+                output_dir: PathBuf::from(cur_settings.default_download_dir),
+                filename: req.filename,
+                headers: req.headers,
+                cookies: req.cookies,
+                referer: req.referer,
+                user_agent: req.user_agent,
+            };
+            tokio::spawn(async move {
+                match download_and_mux_adaptive(&mgr, &adaptive_req).await {
+                    Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
+                    Err(err) => tracing::warn!(
+                        error = %redact_urls_in_text(&err.to_string()),
+                        "adaptive media download failed"
+                    ),
+                }
+            });
+            Some(Envelope::response_ok(id, ResponsePayload::Ok))
         }
         Command::ExtractMedia { url } => {
             if let Err(err) = afflux_core::media::validate_http_url(&url) {

@@ -11,12 +11,12 @@
 use crate::checksum::file_sha256_hex;
 use crate::error::CoreError;
 use crate::media::extractor::{
-    ExtractOptions, SidecarEntry, SidecarKind, SidecarManager, SidecarManifest,
-    build_yt_dlp_info_args, parse_yt_dlp_json, parse_yt_dlp_playlist_json,
+    ExtractOptions, MuxRequest, SidecarEntry, SidecarKind, SidecarManager, SidecarManifest,
+    build_ffmpeg_mux_args, build_yt_dlp_info_args, parse_yt_dlp_json, parse_yt_dlp_playlist_json,
 };
 use crate::media::{
-    MAX_MANIFEST_BYTES, MediaDownloaderConfig, MediaInfo, PlaylistInfo, fetch_bytes,
-    validate_http_url,
+    MAX_MANIFEST_BYTES, MediaDownloaderConfig, MediaInfo, PlaylistInfo, build_media_http_client,
+    fetch_bytes, validate_http_url,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,12 @@ const MAX_SIDECAR_DOWNLOAD_BYTES: usize = 350 * 1024 * 1024;
 
 /// Maximum time allowed for a single `yt-dlp --dump-single-json` metadata lookup.
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum time allowed for a single `ffmpeg` stream-copy mux operation.
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Safety cap for a single direct progressive track downloaded inside an adaptive pair.
+const MAX_DIRECT_TRACK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Filename for the verified local `SidecarManifest` written after provisioning completes.
 pub const LOCAL_MANIFEST_FILENAME: &str = "sidecar-manifest.json";
@@ -512,6 +518,402 @@ async fn run_yt_dlp_json(
 
     String::from_utf8(out_bytes)
         .map_err(|_| CoreError::InvalidRequest("yt-dlp output was not valid UTF-8".into()))
+}
+
+/// Request describing an adaptive HLS/DASH (or video+audio pair) download and `ffmpeg` mux.
+#[derive(Debug, Clone)]
+pub struct AdaptiveDownloadRequest {
+    pub source_url: String,
+    pub video_url: String,
+    pub audio_url: Option<String>,
+    pub output_dir: PathBuf,
+    pub filename: Option<String>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub cookies: Option<String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// Runs SHA-256-verified `ffmpeg` stream-copy muxing (no re-encoding, no shell).
+pub async fn run_ffmpeg_mux(mgr: &SidecarManager, req: &MuxRequest) -> Result<(), CoreError> {
+    let ffmpeg_path = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
+    let args = build_ffmpeg_mux_args(req)?;
+    let mut cmd = Command::new(&ffmpeg_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CoreError::ExtractorUnavailable(format!("failed to start ffmpeg: {e}")))?;
+    let child_pid = child.id();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Internal("missing ffmpeg stderr pipe".into()))?;
+    let err_task = tokio::spawn(read_bounded(stderr, 64 * 1024));
+
+    let status = match tokio::time::timeout(FFMPEG_TIMEOUT, child.wait()).await {
+        Ok(res) => res.map_err(|e| CoreError::Internal(format!("ffmpeg wait failed: {e}")))?,
+        Err(_) => {
+            terminate_process_tree(child_pid).await;
+            let _ = child.kill().await;
+            err_task.abort();
+            return Err(CoreError::NetworkTimeout("ffmpeg mux timed out".into()));
+        }
+    };
+    let err_bytes = err_task
+        .await
+        .map_err(|_| CoreError::Internal("ffmpeg stderr reader panicked".into()))??;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&err_bytes);
+        let safe_err = crate::redact::redact_urls_in_text(stderr_text.trim());
+        return Err(CoreError::Internal(format!(
+            "ffmpeg exited with status {status}: {safe_err}"
+        )));
+    }
+    Ok(())
+}
+
+fn build_adaptive_headers(req: &AdaptiveDownloadRequest) -> reqwest::header::HeaderMap {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (k, v) in &req.headers {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        let Ok(val) = reqwest::header::HeaderValue::from_str(v) else {
+            continue;
+        };
+        map.insert(name, val);
+    }
+    if let Some(cookie) = &req.cookies
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(cookie)
+    {
+        map.insert(reqwest::header::COOKIE, val);
+    }
+    if let Some(referer) = &req.referer
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(referer)
+    {
+        map.insert(reqwest::header::REFERER, val);
+    }
+    if let Some(ua) = &req.user_agent
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(ua)
+    {
+        map.insert(reqwest::header::USER_AGENT, val);
+    }
+    map
+}
+
+async fn stream_direct_track(
+    client: &Client,
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    credential_origin: &url::Url,
+    dest_path: &Path,
+) -> Result<u64, CoreError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let mut current = validate_http_url(url)?;
+    let mut resp = None;
+    for _ in 0..10 {
+        let mut req = client.get(current.clone());
+        let same_origin = current.scheme() == credential_origin.scheme()
+            && current.host_str() == credential_origin.host_str()
+            && current.port_or_known_default() == credential_origin.port_or_known_default();
+        if same_origin {
+            for (name, val) in headers {
+                req = req.header(name, val);
+            }
+        }
+        let r = req
+            .send()
+            .await
+            .map_err(|e| CoreError::Internal(format!("track request failed: {e}")))?;
+        if r.status().is_redirection() {
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| CoreError::InvalidRequest("redirect missing Location".into()))?;
+            let resolved = crate::media::resolve_http_ref(&current, loc)?;
+            current = validate_http_url(&resolved)?;
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+    let resp = resp.ok_or_else(|| CoreError::InvalidRequest("too many redirects".into()))?;
+    if !resp.status().is_success() {
+        return Err(CoreError::Internal(format!(
+            "track download failed with HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let mut file = fs::File::create(dest_path).await?;
+    let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| CoreError::Internal(format!("track read error: {e}")))?;
+        written = written.saturating_add(bytes.len() as u64);
+        if written > MAX_DIRECT_TRACK_BYTES {
+            return Err(CoreError::InvalidRequest("track exceeds size limit".into()));
+        }
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    Ok(written)
+}
+
+async fn download_track_source(
+    client: &Client,
+    cfg: &MediaDownloaderConfig,
+    raw_url: &str,
+    headers: &reqwest::header::HeaderMap,
+    work_dir: &Path,
+    tag: &str,
+) -> Result<(PathBuf, Option<PathBuf>), CoreError> {
+    use crate::media::dash::{DashManifest, parse_mpd, select_dash_tracks};
+    use crate::media::hls::{HlsMediaType, HlsPlaylist, parse_m3u8, select_variant};
+    use crate::media::{QualitySelector, fetch_manifest_text};
+
+    let parsed = validate_http_url(raw_url)?;
+    let lower_path = parsed.path().to_ascii_lowercase();
+    let is_hls = lower_path.ends_with(".m3u8");
+    let is_dash = lower_path.ends_with(".mpd");
+
+    if !is_hls && !is_dash {
+        let dest = work_dir.join(format!("{tag}.bin"));
+        stream_direct_track(client, parsed.as_str(), headers, &parsed, &dest).await?;
+        return Ok((dest, None));
+    }
+
+    let (text, final_manifest_url) = fetch_manifest_text(client, cfg, parsed.as_str()).await?;
+    if is_hls || text.trim_start().starts_with("#EXTM3U") {
+        let playlist = parse_m3u8(&text, final_manifest_url.as_str())?;
+        match playlist {
+            HlsPlaylist::Media(media) => {
+                let dest = work_dir.join(format!("{tag}.ts"));
+                crate::media::hls::download_hls_playlist(
+                    client,
+                    cfg,
+                    &media,
+                    &work_dir.join(format!("{tag}-segs")),
+                    &dest,
+                    Some(&parsed),
+                    None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                )
+                .await?;
+                Ok((dest, None))
+            }
+            HlsPlaylist::Master(master) => {
+                let variant = select_variant(&master, &QualitySelector::Best).ok_or_else(|| {
+                    CoreError::InvalidRequest("no playable HLS variant found".into())
+                })?;
+                let v_url = validate_http_url(&variant.uri)?;
+                let (v_text, v_final_url) =
+                    fetch_manifest_text(client, cfg, v_url.as_str()).await?;
+                let HlsPlaylist::Media(v_media) = parse_m3u8(&v_text, v_final_url.as_str())? else {
+                    return Err(CoreError::InvalidRequest(
+                        "nested HLS master playlists are not supported".into(),
+                    ));
+                };
+                let v_dest = work_dir.join(format!("{tag}-video.ts"));
+                crate::media::hls::download_hls_playlist(
+                    client,
+                    cfg,
+                    &v_media,
+                    &work_dir.join(format!("{tag}-vsegs")),
+                    &v_dest,
+                    Some(&parsed),
+                    None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                )
+                .await?;
+
+                let mut audio_dest = None;
+                if let Some(group) = &variant.audio_group {
+                    let rendition = master
+                        .renditions
+                        .iter()
+                        .find(|r| {
+                            r.media_type == HlsMediaType::Audio
+                                && r.group_id == *group
+                                && r.uri.is_some()
+                                && r.is_default
+                        })
+                        .or_else(|| {
+                            master.renditions.iter().find(|r| {
+                                r.media_type == HlsMediaType::Audio
+                                    && r.group_id == *group
+                                    && r.uri.is_some()
+                            })
+                        });
+                    if let Some(uri) = rendition.and_then(|r| r.uri.as_deref()) {
+                        let a_url = validate_http_url(uri)?;
+                        let (a_text, a_final_url) =
+                            fetch_manifest_text(client, cfg, a_url.as_str()).await?;
+                        if let HlsPlaylist::Media(a_media) =
+                            parse_m3u8(&a_text, a_final_url.as_str())?
+                        {
+                            let a_path = work_dir.join(format!("{tag}-audio.ts"));
+                            crate::media::hls::download_hls_playlist(
+                                client,
+                                cfg,
+                                &a_media,
+                                &work_dir.join(format!("{tag}-asegs")),
+                                &a_path,
+                                Some(&parsed),
+                                None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+                            )
+                            .await?;
+                            audio_dest = Some(a_path);
+                        }
+                    }
+                }
+                Ok((v_dest, audio_dest))
+            }
+        }
+    } else {
+        let manifest: DashManifest = parse_mpd(&text, final_manifest_url.as_str())?;
+        let (video_opt, audio_opt) = select_dash_tracks(&manifest, &QualitySelector::Best);
+        let Some(video_rep) = video_opt.or(audio_opt) else {
+            return Err(CoreError::InvalidRequest(
+                "no playable DASH representation".into(),
+            ));
+        };
+        let v_dest = work_dir.join(format!("{tag}-video.m4v"));
+        crate::media::dash::download_dash_representation(
+            client,
+            cfg,
+            video_rep,
+            &work_dir.join(format!("{tag}-vsegs")),
+            &v_dest,
+            Some(&parsed),
+            None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+        )
+        .await?;
+        let mut audio_dest = None;
+        if video_opt.is_some()
+            && let Some(audio_rep) = audio_opt
+        {
+            let a_dest = work_dir.join(format!("{tag}-audio.m4a"));
+            crate::media::dash::download_dash_representation(
+                client,
+                cfg,
+                audio_rep,
+                &work_dir.join(format!("{tag}-asegs")),
+                &a_dest,
+                Some(&parsed),
+                None::<std::sync::Arc<fn(crate::media::SegmentDownloadProgress)>>,
+            )
+            .await?;
+            audio_dest = Some(a_dest);
+        }
+        Ok((v_dest, audio_dest))
+    }
+}
+
+fn pick_adaptive_output_name(req: &AdaptiveDownloadRequest) -> String {
+    if let Some(name) = req
+        .filename
+        .as_deref()
+        .and_then(crate::http_parse::sanitize_filename)
+    {
+        if name.contains('.') {
+            return name;
+        }
+        return format!("{name}.mp4");
+    }
+    if let Ok(u) = url::Url::parse(&req.video_url)
+        && let Some(raw) = u.path_segments().and_then(|mut s| s.next_back())
+        && !raw.is_empty()
+    {
+        let stem = raw.rsplit_once('.').map(|(s, _)| s).unwrap_or(raw);
+        if let Some(clean) = crate::http_parse::sanitize_filename(&format!("{stem}.mp4")) {
+            return clean;
+        }
+    }
+    "afflux-media.mp4".into()
+}
+
+/// Downloads an adaptive HLS/DASH stream (or explicit video+audio pair) and muxes it
+/// with the verified `ffmpeg` sidecar into `req.output_dir`, cleaning up temp segments.
+pub async fn download_and_mux_adaptive(
+    mgr: &SidecarManager,
+    req: &AdaptiveDownloadRequest,
+) -> Result<PathBuf, CoreError> {
+    let _ = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
+    validate_http_url(&req.video_url)?;
+    if let Some(a) = &req.audio_url {
+        validate_http_url(a)?;
+    }
+
+    let cfg = MediaDownloaderConfig {
+        headers: req.headers.clone(),
+        cookies: req.cookies.clone(),
+        referer: req.referer.clone(),
+        user_agent: req.user_agent.clone(),
+        ..MediaDownloaderConfig::default()
+    };
+    let client = build_media_http_client(&cfg)?;
+    let headers = build_adaptive_headers(req);
+
+    let desired_name = pick_adaptive_output_name(req);
+    let final_path = crate::http_parse::resolve_safe_output_path(
+        &req.output_dir,
+        &desired_name,
+        crate::ConflictMode::AutoRename,
+    )
+    .map_err(|e| CoreError::Internal(format!("invalid output path: {e}")))?
+    .ok_or_else(|| CoreError::Internal("output path skipped unexpectedly".into()))?;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let work_dir = req.output_dir.join(format!(".afflux-media-{unique}"));
+    fs::create_dir_all(&work_dir).await?;
+
+    let result = async {
+        let (video_path, auto_audio) =
+            download_track_source(&client, &cfg, &req.video_url, &headers, &work_dir, "main")
+                .await?;
+        let audio_path = if let Some(explicit_audio) = &req.audio_url {
+            let (a_path, _) =
+                download_track_source(&client, &cfg, explicit_audio, &headers, &work_dir, "audio")
+                    .await?;
+            Some(a_path)
+        } else {
+            auto_audio
+        };
+
+        let staged_out = work_dir.join("muxed.mp4");
+        run_ffmpeg_mux(
+            mgr,
+            &MuxRequest {
+                video_path,
+                audio_path,
+                subtitles: Vec::new(),
+                thumbnail_path: None,
+                title: None,
+                artist: None,
+                output_path: staged_out.clone(),
+                overwrite: true,
+            },
+        )
+        .await?;
+
+        fs::rename(&staged_out, &final_path).await?;
+        Ok::<PathBuf, CoreError>(final_path)
+    }
+    .await;
+
+    let _ = fs::remove_dir_all(&work_dir).await;
+    result
 }
 
 /// Opt-outable GitHub Releases latest-version check result (no telemetry).
