@@ -11,6 +11,131 @@
 
 const AFFLUX_STORAGE_ENABLED = "afflux_enabled";
 const AFFLUX_STORAGE_BYPASS = "afflux_bypass_hosts";
+const MAX_MEDIA_PER_TAB = 50;
+const MIN_DIRECT_MEDIA_BYTES = 32 * 1024;
+const MAX_BATCH_LINKS = 100;
+
+const IGNORED_SEGMENT_EXT = new Set(["ts", "m4s", "cmfv", "cmfa", "vtt", "srt"]);
+const MANIFEST_EXT = new Set(["m3u8", "mpd"]);
+const VIDEO_EXT = new Set(["mp4", "webm", "mkv", "mov", "flv", "m4v", "avi"]);
+const AUDIO_EXT = new Set(["mp3", "m4a", "aac", "ogg", "opus", "flac", "wav"]);
+
+function extFromPathname(pathname) {
+  const seg = (pathname || "").split("/").pop() || "";
+  const dot = seg.lastIndexOf(".");
+  if (dot <= 0 || dot === seg.length - 1) return "";
+  return seg.slice(dot + 1).toLowerCase();
+}
+
+function isYouTubeUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h === "youtube.com" ||
+      h === "www.youtube.com" ||
+      h === "m.youtube.com" ||
+      h === "music.youtube.com" ||
+      h === "youtu.be"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function headerValue(headers, name) {
+  if (!Array.isArray(headers)) return "";
+  const target = name.toLowerCase();
+  for (const h of headers) {
+    if (h && typeof h.name === "string" && h.name.toLowerCase() === target) {
+      return typeof h.value === "string" ? h.value : "";
+    }
+  }
+  return "";
+}
+
+function classifyMediaResponse(details) {
+  if (!details || typeof details.tabId !== "number" || details.tabId < 0) return null;
+  let parsed;
+  try {
+    parsed = new URL(details.url || "");
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+
+  const statusCode = typeof details.statusCode === "number" ? details.statusCode : 200;
+  if (statusCode < 200 || statusCode >= 400) return null;
+
+  const ext = extFromPathname(parsed.pathname);
+  if (IGNORED_SEGMENT_EXT.has(ext)) return null;
+
+  const rawType = headerValue(details.responseHeaders, "content-type")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  let kind = null;
+  let isManifest = false;
+  if (
+    ext === "m3u8" ||
+    rawType === "application/vnd.apple.mpegurl" ||
+    rawType === "application/x-mpegurl"
+  ) {
+    kind = "hls";
+    isManifest = true;
+  } else if (ext === "mpd" || rawType === "application/dash+xml") {
+    kind = "dash";
+    isManifest = true;
+  } else if (VIDEO_EXT.has(ext) || rawType.startsWith("video/")) {
+    kind = "video";
+  } else if (AUDIO_EXT.has(ext) || rawType.startsWith("audio/")) {
+    kind = "audio";
+  } else {
+    return null;
+  }
+
+  let sizeBytes = null;
+  const contentRange = headerValue(details.responseHeaders, "content-range");
+  if (statusCode === 206 && contentRange) {
+    const m = /^bytes\s+(\d+)-\d+\/(\d+|\*)/i.exec(contentRange.trim());
+    if (!m) return null;
+    if (m[1] !== "0" && !isManifest) return null;
+    if (m[2] !== "*") sizeBytes = Number(m[2]);
+  } else {
+    const cl = headerValue(details.responseHeaders, "content-length");
+    if (cl && /^\d+$/.test(cl.trim())) {
+      sizeBytes = Number(cl.trim());
+    }
+  }
+
+  if (!isManifest && sizeBytes !== null && sizeBytes < MIN_DIRECT_MEDIA_BYTES) {
+    return null;
+  }
+
+  const seg = (parsed.pathname || "").split("/").filter(Boolean).pop() || "";
+  let filename = seg;
+  try {
+    filename = decodeURIComponent(seg);
+  } catch {
+    filename = seg;
+  }
+  if (!filename) filename = `${kind}-stream${isManifest ? `.${ext || kind}` : ""}`;
+
+  return {
+    url: parsed.href,
+    host: parsed.hostname,
+    filename: filename.slice(0, 120),
+    kind,
+    contentType: rawType || (MANIFEST_EXT.has(ext) ? `application/${ext}` : kind),
+    sizeBytes,
+    isManifest,
+    tabId: details.tabId,
+    timestamp: Date.now(),
+  };
+}
 
 class AffluxBackgroundImpl {
   api = null;
@@ -18,6 +143,7 @@ class AffluxBackgroundImpl {
   enabled = true;
   bypassHosts = new Set();
   downloads = new Map();
+  mediaByTab = new Map();
   subscribed = false;
   settingsReady = null;
 
@@ -76,10 +202,64 @@ class AffluxBackgroundImpl {
       });
     }
 
+    if (api.webRequest && api.webRequest.onHeadersReceived) {
+      api.webRequest.onHeadersReceived.addListener(
+        (details) => {
+          this.#onHeadersReceived(details);
+        },
+        {
+          urls: ["http://*/*", "https://*/*"],
+          types: ["media", "xmlhttprequest", "other", "sub_frame"],
+        },
+        ["responseHeaders"],
+      );
+    }
+
+    if (api.tabs) {
+      if (api.tabs.onRemoved) {
+        api.tabs.onRemoved.addListener((tabId) => {
+          this.mediaByTab.delete(tabId);
+        });
+      }
+      if (api.tabs.onUpdated) {
+        api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+          if (changeInfo && typeof changeInfo.url === "string") {
+            this.mediaByTab.delete(tabId);
+            this.#updateBadge(tabId);
+          }
+        });
+      }
+      if (api.tabs.onActivated) {
+        api.tabs.onActivated.addListener((info) => {
+          if (info && typeof info.tabId === "number") {
+            this.#updateBadge(info.tabId);
+          }
+        });
+      }
+    }
+
     api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       void this.#onRuntimeMessage(msg).then(sendResponse);
       return true;
     });
+  }
+
+  #onHeadersReceived(details) {
+    if (!this.enabled) return;
+    const item = classifyMediaResponse(details);
+    if (!item) return;
+    if (this.bypassHosts.has(item.host)) return;
+    let tabMap = this.mediaByTab.get(item.tabId);
+    if (!tabMap) {
+      tabMap = new Map();
+      this.mediaByTab.set(item.tabId, tabMap);
+    }
+    if (!tabMap.has(item.url) && tabMap.size >= MAX_MEDIA_PER_TAB) {
+      const oldestKey = tabMap.keys().next().value;
+      if (oldestKey !== undefined) tabMap.delete(oldestKey);
+    }
+    tabMap.set(item.url, item);
+    this.#updateBadge(item.tabId);
   }
 
   async #loadSettings() {
@@ -388,16 +568,56 @@ class AffluxBackgroundImpl {
     this.#notifyPopup();
   }
 
-  #updateBadge() {
+  #updateBadge(tabId = null) {
     const setBadge = this.api.action && this.api.action.setBadgeText;
     if (!setBadge) return;
+    const setBg = this.api.action && this.api.action.setBadgeBackgroundColor;
     let active = 0;
     for (const row of this.downloads.values()) {
       if (row.state === "downloading" || row.state === "probing") active += 1;
     }
-    void setBadge
-      .call(this.api.action, { text: active > 0 ? String(active) : "" })
-      .catch(() => {});
+    const tabCount =
+      tabId !== null && this.mediaByTab.has(tabId)
+        ? this.mediaByTab.get(tabId).size
+        : 0;
+    const text = active > 0 ? String(active) : tabCount > 0 ? String(tabCount) : "";
+    const color = active > 0 ? "#1a7f37" : "#2563eb";
+    const target = tabId !== null && active === 0 ? { text, tabId } : { text };
+    void setBadge.call(this.api.action, target).catch(() => {});
+    if (setBg && text) {
+      const bgTarget = tabId !== null && active === 0 ? { color, tabId } : { color };
+      void setBg.call(this.api.action, bgTarget).catch(() => {});
+    }
+  }
+
+  async #getCookiesForUrl(url) {
+    try {
+      const jar = await this.api.cookies.getAll({ url });
+      if (jar && jar.length > 0) {
+        return jar.map((c) => `${c.name}=${c.value}`).join("; ");
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async #sendDirectDownload(rawUrl, filename, referer) {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Only http/https URLs are supported");
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error("URLs with embedded credentials are not allowed");
+    }
+    const cookies = await this.#getCookiesForUrl(parsed.href);
+    return this.bridge.addDownload({
+      url: parsed.href,
+      filename: filename || null,
+      cookies,
+      referer: referer || null,
+      userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+    });
   }
 
   #notifyPopup() {
@@ -455,6 +675,118 @@ class AffluxBackgroundImpl {
         });
         return { bypassHosts: [...this.bypassHosts] };
       }
+      case "afflux:getContentConfig": {
+        const host = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
+        return {
+          enabled: this.enabled && !this.bypassHosts.has(host),
+        };
+      }
+      case "afflux:getTabMedia": {
+        const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+        const tabMap = this.mediaByTab.get(tabId);
+        const items = tabMap
+          ? [...tabMap.values()].sort((a, b) => b.timestamp - a.timestamp)
+          : [];
+        return { items };
+      }
+      case "afflux:clearTabMedia": {
+        const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+        this.mediaByTab.delete(tabId);
+        this.#updateBadge(tabId);
+        return { items: [] };
+      }
+      case "afflux:sendMediaItem": {
+        const url = typeof msg.url === "string" ? msg.url.trim() : "";
+        if (!url) return { ok: false, code: "invalid_request", message: "Missing media URL" };
+        try {
+          if (msg.isManifest || isYouTubeUrl(url)) {
+            await this.bridge.enqueueMedia({
+              url,
+              referer: msg.referer || null,
+              userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+            });
+            return { ok: true, mode: "media" };
+          }
+          await this.#sendDirectDownload(url, msg.filename || null, msg.referer || null);
+          try {
+            await this.#ensureSubscribed();
+          } catch {
+            this.subscribed = false;
+          }
+          return { ok: true, mode: "download" };
+        } catch (err) {
+          return {
+            ok: false,
+            code: (err && err.code) || "internal",
+            message: (err && err.message) || "Failed to send media to Afflux",
+          };
+        }
+      }
+      case "afflux:enqueueOverlayVideo": {
+        const pageUrl = typeof msg.pageUrl === "string" ? msg.pageUrl.trim() : "";
+        const src = typeof msg.src === "string" ? msg.src.trim() : "";
+        const needsExtractor =
+          !src ||
+          src.startsWith("blob:") ||
+          src.startsWith("mediasource:") ||
+          isYouTubeUrl(pageUrl) ||
+          /\.m3u8(\?|$)/i.test(src) ||
+          /\.mpd(\?|$)/i.test(src);
+        try {
+          if (needsExtractor) {
+            const target = pageUrl || src;
+            const parsed = new URL(target);
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+              return { ok: false, message: "Unsupported video URL" };
+            }
+            await this.bridge.enqueueMedia({
+              url: parsed.href,
+              referer: pageUrl || null,
+              userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+            });
+            return { ok: true, mode: "media" };
+          }
+          await this.#sendDirectDownload(src, null, pageUrl || null);
+          try {
+            await this.#ensureSubscribed();
+          } catch {
+            this.subscribed = false;
+          }
+          return { ok: true, mode: "download" };
+        } catch (err) {
+          return {
+            ok: false,
+            code: (err && err.code) || "internal",
+            message: (err && err.message) || "Failed to send video to Afflux",
+          };
+        }
+      }
+      case "afflux:sendBatchLinks": {
+        const links = Array.isArray(msg.links) ? msg.links.slice(0, MAX_BATCH_LINKS) : [];
+        const referer = typeof msg.referer === "string" ? msg.referer : null;
+        let queued = 0;
+        let failed = 0;
+        for (const item of links) {
+          const rawUrl = typeof item === "string" ? item : item && item.url;
+          const filename = item && typeof item === "object" ? item.filename || null : null;
+          if (!rawUrl || typeof rawUrl !== "string") {
+            failed += 1;
+            continue;
+          }
+          try {
+            await this.#sendDirectDownload(rawUrl, filename, referer);
+            queued += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+        try {
+          await this.#ensureSubscribed();
+        } catch {
+          this.subscribed = false;
+        }
+        return { ok: queued > 0, queued, failed };
+      }
       case "afflux:enqueueMedia": {
         const url = typeof msg.url === "string" ? msg.url.trim() : "";
         if (!url) return { ok: false, code: "invalid_request", message: "Missing page URL" };
@@ -484,3 +816,4 @@ class AffluxBackgroundImpl {
 }
 
 globalThis.AffluxBackground = new AffluxBackgroundImpl();
+globalThis.AffluxClassifyMedia = classifyMediaResponse;

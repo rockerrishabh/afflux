@@ -1,13 +1,21 @@
 {
   "manifest_version": 3,
   "name": "Afflux Download Manager",
-  "version": "0.1.0",
-  "description": "Send browser downloads to the Afflux download manager (affluxd via afflux-nmh).",
-  "permissions": ["downloads", "cookies", "storage", "nativeMessaging"],
+  "version": "0.2.0",
+  "description": "Send browser downloads, sniffed media streams, HTML5 videos, and batch links to Afflux (affluxd via afflux-nmh).",
+  "permissions": ["downloads", "cookies", "storage", "nativeMessaging", "webRequest", "tabs"],
   "host_permissions": ["*://*/*"],
   "background": {
     "scripts": ["bridge.js", "background.js", "bootstrap.js"]
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
   "browser_specific_settings": {
     "gecko": {
       "id": "io.afflux.extension",

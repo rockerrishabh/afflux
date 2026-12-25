@@ -33,21 +33,39 @@ Windows). No browser store listings are planned:
 
 ```text
 extensions/
-  shared/     bridge.js (NMH client), background.js (interception + state
-              cache), popup.html/.js/.css
+  shared/     bridge.js (NMH client), background.js (interception, media sniffer,
+              state cache), content.js (floating <video> overlay + link collector),
+              popup.html/.js/.css
   chromium/   manifest.json (MV3, pinned key), sw.js (service-worker bootstrap)
   firefox/    manifest.json (MV3, gecko.id), bootstrap.js
   build.mjs   copies shared + per-browser files into dist/<browser>/ (plain
               JS, no bundler)
+  package.mjs creates dist/afflux-chromium-vX.Y.Z.zip,
+              dist/afflux-firefox-vX.Y.Z.xpi, and dist/SHA256SUMS.txt
   dist/       generated, gitignored -- load THIS in the browser
 ```
 
-## Build & load
+## Build, package & load
 
 ```powershell
 cd extensions
 node build.mjs
+node package.mjs   # emits dist/afflux-chromium-vX.Y.Z.zip + dist/afflux-firefox-vX.Y.Z.xpi + SHA256SUMS.txt
 ```
+
+## Power features (v0.2)
+
+- **Media sniffer:** non-blocking `webRequest.onHeadersReceived` observer detects
+  HLS (`.m3u8`), DASH (`.mpd`), direct video (`.mp4`/`.webm`/etc., including `206`
+  byte-0 requests), and audio streams per tab, filters out segment chunks
+  (`.ts`/`.m4s`/tiny direct files), updates the toolbar badge count, and lets you
+  send detected streams or direct files from the popup.
+- **Floating `<video>` overlay:** closed Shadow DOM `"Download with Afflux"` pill
+  on hover over HTML5 `<video>` elements (`≥ 200×120`). Respects the global
+  interception toggle and per-site bypass list; dismissible per page.
+- **Grab all links:** scans `<a href>`, `<video>`, `<audio>`, and large `<img>`
+  URLs (`http:`/`https:` only, no embedded credentials, capped at 500), with
+  category filters and batch handoff (up to 100 selected links per click).
 
 - **Chrome/Edge:** `chrome://extensions` → Developer mode → *Load unpacked* →
   select `extensions/dist/chromium`. Keep the same folder (and the same

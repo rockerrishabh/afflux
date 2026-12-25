@@ -11,12 +11,29 @@ const els = {
   mediaHandoff: document.getElementById("media-handoff"),
   sendMedia: document.getElementById("send-media"),
   mediaStatus: document.getElementById("media-status"),
+  snifferSection: document.getElementById("sniffer-section"),
+  mediaCount: document.getElementById("media-count"),
+  clearMedia: document.getElementById("clear-media"),
+  mediaList: document.getElementById("media-list"),
+  snifferStatus: document.getElementById("sniffer-status"),
+  grabLinks: document.getElementById("grab-links"),
+  batchPanel: document.getElementById("batch-panel"),
+  linkFilters: document.getElementById("link-filters"),
+  selectAllLinks: document.getElementById("select-all-links"),
+  clearLinks: document.getElementById("clear-links"),
+  sendSelectedLinks: document.getElementById("send-selected-links"),
+  linksList: document.getElementById("links-list"),
+  batchStatus: document.getElementById("batch-status"),
   empty: document.getElementById("empty"),
   downloads: document.getElementById("downloads"),
 };
 
 let currentHostname = null;
 let currentTabUrl = null;
+let currentTabId = null;
+let grabbedLinks = [];
+let activeCategory = "all";
+const selectedUrls = new Set();
 
 function isYouTubePageUrl(raw) {
   try {
@@ -46,6 +63,103 @@ function formatBytes(n) {
     i += 1;
   }
   return `${v.toFixed(1)} ${units[i]}`;
+}
+
+function renderMedia(items) {
+  els.mediaList.replaceChildren();
+  els.mediaCount.textContent = String(items.length);
+  els.snifferSection.hidden = items.length === 0;
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.className = "media-item";
+
+    const info = document.createElement("div");
+    info.className = "media-info";
+
+    const title = document.createElement("div");
+    title.className = "download-title";
+    title.textContent = item.filename || item.kind;
+    info.appendChild(title);
+
+    const meta = document.createElement("div");
+    meta.className = "download-meta";
+    const size = item.sizeBytes ? ` · ${formatBytes(item.sizeBytes)}` : "";
+    const modeLabel = item.isManifest ? "stream" : "direct";
+    meta.textContent = `${item.kind.toUpperCase()} (${modeLabel}) · ${item.host}${size}`;
+    info.appendChild(meta);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Send";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      els.snifferStatus.hidden = false;
+      els.snifferStatus.textContent = "Sending to Afflux…";
+      try {
+        const res = await api.runtime.sendMessage({
+          type: "afflux:sendMediaItem",
+          url: item.url,
+          filename: item.filename,
+          isManifest: !!item.isManifest,
+          referer: currentTabUrl,
+        });
+        if (res && res.ok) {
+          els.snifferStatus.textContent =
+            res.mode === "media" ? "Sent stream to Afflux." : "Queued in Afflux.";
+          void refresh();
+        } else {
+          els.snifferStatus.textContent =
+            (res && res.message) || "Failed to send media.";
+        }
+      } catch {
+        els.snifferStatus.textContent = "Could not reach Afflux daemon.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    li.append(info, btn);
+    els.mediaList.appendChild(li);
+  }
+}
+
+function filteredLinks() {
+  if (activeCategory === "all") return grabbedLinks;
+  return grabbedLinks.filter((l) => l.category === activeCategory);
+}
+
+function updateSelectedCount() {
+  const n = selectedUrls.size;
+  els.sendSelectedLinks.textContent = `Send selected (${n})`;
+  els.sendSelectedLinks.disabled = n === 0;
+}
+
+function renderLinks() {
+  const rows = filteredLinks();
+  els.linksList.replaceChildren();
+  for (const link of rows.slice(0, 150)) {
+    const li = document.createElement("li");
+    li.className = "link-item";
+
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = selectedUrls.has(link.url);
+    cb.addEventListener("change", () => {
+      if (cb.checked) selectedUrls.add(link.url);
+      else selectedUrls.delete(link.url);
+      updateSelectedCount();
+    });
+
+    const text = document.createElement("span");
+    text.className = "link-text";
+    text.textContent = `[${link.category}] ${link.filename} (${link.host})`;
+
+    label.append(cb, text);
+    li.appendChild(label);
+    els.linksList.appendChild(li);
+  }
+  updateSelectedCount();
 }
 
 function renderDownloads(rows) {
@@ -110,8 +224,20 @@ function renderBypass(hosts) {
     li.append(name, remove);
     els.bypassList.appendChild(li);
   }
-  els.addBypass.disabled =
-    !currentHostname || hosts.includes(currentHostname);
+  els.addBypass.disabled = !currentHostname || hosts.includes(currentHostname);
+}
+
+async function refreshMedia() {
+  if (currentTabId === null) return;
+  try {
+    const res = await api.runtime.sendMessage({
+      type: "afflux:getTabMedia",
+      tabId: currentTabId,
+    });
+    renderMedia((res && res.items) || []);
+  } catch {
+    renderMedia([]);
+  }
 }
 
 async function refresh() {
@@ -149,6 +275,95 @@ els.addBypass.addEventListener("click", async () => {
   if (res) renderBypass(res.bypassHosts || []);
 });
 
+els.clearMedia.addEventListener("click", async () => {
+  if (currentTabId === null) return;
+  await api.runtime.sendMessage({
+    type: "afflux:clearTabMedia",
+    tabId: currentTabId,
+  });
+  els.snifferStatus.hidden = true;
+  renderMedia([]);
+});
+
+els.grabLinks.addEventListener("click", async () => {
+  if (currentTabId === null) return;
+  els.grabLinks.disabled = true;
+  els.batchPanel.hidden = false;
+  els.batchStatus.hidden = false;
+  els.batchStatus.textContent = "Scanning page…";
+  try {
+    const res = await api.tabs.sendMessage(currentTabId, {
+      type: "afflux:collectLinks",
+    });
+    grabbedLinks = (res && Array.isArray(res.links) && res.links) || [];
+    selectedUrls.clear();
+    els.batchStatus.textContent =
+      grabbedLinks.length > 0
+        ? `Found ${grabbedLinks.length} links.`
+        : "No downloadable links found on this page.";
+    renderLinks();
+  } catch {
+    grabbedLinks = [];
+    selectedUrls.clear();
+    els.batchStatus.textContent =
+      "Reload this tab after installing/updating the extension to scan links.";
+    renderLinks();
+  } finally {
+    els.grabLinks.disabled = false;
+  }
+});
+
+els.linkFilters.addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest("button[data-cat]");
+  if (!btn) return;
+  activeCategory = btn.dataset.cat || "all";
+  for (const child of els.linkFilters.querySelectorAll("button[data-cat]")) {
+    child.classList.toggle("active", child === btn);
+  }
+  renderLinks();
+});
+
+els.selectAllLinks.addEventListener("click", () => {
+  for (const link of filteredLinks().slice(0, 100)) {
+    selectedUrls.add(link.url);
+  }
+  renderLinks();
+});
+
+els.clearLinks.addEventListener("click", () => {
+  selectedUrls.clear();
+  renderLinks();
+});
+
+els.sendSelectedLinks.addEventListener("click", async () => {
+  if (selectedUrls.size === 0) return;
+  els.sendSelectedLinks.disabled = true;
+  els.batchStatus.hidden = false;
+  els.batchStatus.textContent = `Sending ${selectedUrls.size} link(s) to Afflux…`;
+  const byUrl = new Map(grabbedLinks.map((l) => [l.url, l]));
+  const links = [...selectedUrls].map((url) => {
+    const row = byUrl.get(url);
+    return { url, filename: row ? row.filename : null };
+  });
+  try {
+    const res = await api.runtime.sendMessage({
+      type: "afflux:sendBatchLinks",
+      links,
+      referer: currentTabUrl,
+    });
+    const q = (res && res.queued) || 0;
+    const f = (res && res.failed) || 0;
+    els.batchStatus.textContent =
+      f > 0 ? `Queued ${q}, failed ${f}.` : `Queued ${q} download(s) in Afflux.`;
+    selectedUrls.clear();
+    renderLinks();
+    void refresh();
+  } catch {
+    els.batchStatus.textContent = "Could not reach Afflux daemon.";
+    updateSelectedCount();
+  }
+});
+
 els.sendMedia.addEventListener("click", async () => {
   if (!currentTabUrl) return;
   els.sendMedia.disabled = true;
@@ -179,17 +394,21 @@ api.runtime.onMessage.addListener((msg) => {
 (async () => {
   try {
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
-    const url = tabs && tabs[0] && tabs[0].url;
-    if (url) {
-      currentTabUrl = url;
-      currentHostname = new URL(url).hostname || null;
+    const tab = tabs && tabs[0];
+    if (tab) {
+      currentTabId = typeof tab.id === "number" ? tab.id : null;
+      if (tab.url) {
+        currentTabUrl = tab.url;
+        currentHostname = new URL(tab.url).hostname || null;
+      }
     }
   } catch {
+    currentTabId = null;
     currentTabUrl = null;
     currentHostname = null;
   }
   els.currentHost.textContent = currentHostname || "";
   els.addBypass.disabled = !currentHostname;
   els.mediaHandoff.hidden = !currentTabUrl || !isYouTubePageUrl(currentTabUrl);
-  await refresh();
+  await Promise.all([refresh(), refreshMedia()]);
 })();

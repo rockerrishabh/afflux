@@ -1,5 +1,5 @@
 body {
-  width: 340px;
+  width: 360px;
   margin: 0;
   padding: 12px;
   font: 13px system-ui, sans-serif;
@@ -58,7 +58,9 @@ h2 {
 }
 
 #bypass-list,
-#downloads {
+#downloads,
+#media-list,
+#links-list {
   list-style: none;
   margin: 6px 0 0;
   padding: 0;
@@ -69,6 +71,116 @@ h2 {
   justify-content: space-between;
   align-items: center;
   padding: 2px 0;
+}
+
+.panel {
+  margin: 10px 0;
+  padding: 8px;
+  border: 1px solid #d8dee6;
+  border-radius: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .panel,
+  .media-handoff,
+  .download {
+    border-color: #30363d;
+  }
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-header h2 {
+  margin: 0;
+}
+
+.badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 11px;
+  color: #fff;
+  background: #2563eb;
+}
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: #3b82f6;
+  cursor: pointer;
+  padding: 2px 4px;
+  font-size: 12px;
+}
+
+.media-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px solid rgba(128, 128, 128, 0.25);
+}
+
+.media-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.chip {
+  padding: 2px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(128, 128, 128, 0.4);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+
+.batch-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#links-list {
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.link-item label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .download {

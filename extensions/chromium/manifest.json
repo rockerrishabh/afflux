@@ -1,14 +1,22 @@
 {
   "manifest_version": 3,
   "name": "Afflux Download Manager",
-  "version": "0.1.0",
-  "description": "Send browser downloads to the Afflux download manager (affluxd via afflux-nmh).",
+  "version": "0.2.0",
+  "description": "Send browser downloads, sniffed media streams, HTML5 videos, and batch links to Afflux (affluxd via afflux-nmh).",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAppE2yrWNlzE7bWIbfhH4XMrc07wLQKsyJ5XR1aic1++JEyW8GlBSMQpxEKKkIXQVtqlgjfQjJB00NvIFk1zU2mNSGlB+H4Ne8SBhjWKkjypUtfHJNm3f3Axc5HQlpYbg/j36jM5UxU08j6ijZki1R7/0ADLNz5JucfCl+LdpPiFUHFd9qmF/HGPZZ0Ywio0R0ZFzw5ico4PM44q9iDO34ybX5uW1wKrnfvsKqIkbnEpHqvTBO1bA+HJNSe19iXooxEoN1y8sZY3JzOb0zIuTfgb4rzleZu9EgpuljCSIUulEzwrV6o1eh4W8PjaIAf9KysYdunKw6fR0PDU26z6wXwIDAQAB",
-  "permissions": ["downloads", "cookies", "storage", "nativeMessaging"],
+  "permissions": ["downloads", "cookies", "storage", "nativeMessaging", "webRequest", "tabs"],
   "host_permissions": ["*://*/*"],
   "background": {
     "service_worker": "sw.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
   "action": {
     "default_title": "Afflux Download Manager",
     "default_popup": "popup.html"
