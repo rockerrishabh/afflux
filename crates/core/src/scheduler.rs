@@ -188,6 +188,7 @@ struct QueueLimit {
 #[derive(Debug)]
 struct Waiter {
     ticket: u64,
+    download_id: Option<u64>,
     priority: i32,
     host: String,
     queue_id: u64,
@@ -407,11 +408,41 @@ impl SlotScheduler {
             .active_global
     }
 
+    /// Updates the queue of an already-waiting download and immediately wakes eligible waiters.
+    pub fn requeue(&self, download_id: u64, new_queue_id: u64) {
+        let granted = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            for w in &mut st.waiters {
+                if !w.granted && w.download_id == Some(download_id) {
+                    w.queue_id = new_queue_id;
+                    changed = true;
+                }
+            }
+            changed && grant_next_waiters(&mut st)
+        };
+        if granted {
+            self.notify.notify_waiters();
+        }
+    }
+
     /// Acquires a slot honoring global, per-host, and per-queue concurrency limits
     /// in strict `(priority DESC, arrival ASC)` order. Cancel-safe across `.await`.
     pub async fn acquire(&self, host: &str, queue_id: u64, priority: i32) -> SlotPermit {
+        self.acquire_for(None, host, queue_id, priority).await
+    }
+
+    /// Same as [`Self::acquire`], additionally associating the waiter with a `download_id`
+    /// so [`Self::requeue`] can unblock it immediately when moved to another queue.
+    pub async fn acquire_for(
+        &self,
+        download_id: Option<u64>,
+        host: &str,
+        queue_id: u64,
+        priority: i32,
+    ) -> SlotPermit {
         let norm_host = host.to_ascii_lowercase();
-        let ticket = {
+        let (ticket, granted_other) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if can_grant(&st, &norm_host, queue_id) && st.waiters.is_empty() {
                 st.active_global += 1;
@@ -427,15 +458,19 @@ impl SlotScheduler {
             st.next_ticket += 1;
             st.waiters.push(Waiter {
                 ticket,
+                download_id,
                 priority,
                 host: norm_host.clone(),
                 queue_id,
                 granted: false,
                 canceled: false,
             });
-            grant_next_waiters(&mut st);
-            ticket
+            let granted = grant_next_waiters(&mut st);
+            (ticket, granted)
         };
+        if granted_other {
+            self.notify.notify_waiters();
+        }
 
         let mut guard = WaiterGuard {
             scheduler: self.clone(),
@@ -446,7 +481,11 @@ impl SlotScheduler {
         };
 
         loop {
+            // Enable the notification BEFORE inspecting shared state so a grant/notify
+            // racing between the check and `.await` cannot be lost.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pos) = st.waiters.iter().position(|w| w.ticket == ticket)

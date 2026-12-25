@@ -131,6 +131,7 @@ struct SharedViewState {
     active_filter: String,
     sort_column: String,
     sort_ascending: bool,
+    max_per_host: u32,
 }
 
 impl Default for SharedViewState {
@@ -146,6 +147,7 @@ impl Default for SharedViewState {
             active_filter: "all".into(),
             sort_column: "id".into(),
             sort_ascending: false,
+            max_per_host: 4,
         }
     }
 }
@@ -713,6 +715,7 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let st_save = view_state.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns, check_upd| {
             let kbps = match parse_speed_kbps(&speed_kbps) {
                 Some(v) => v,
@@ -769,7 +772,10 @@ fn main() {
                         global_speed_limit_bps: kbps.saturating_mul(1024),
                         proxy_url: non_empty(proxy.as_str()),
                         max_concurrent,
-                        max_per_host: 4,
+                        max_per_host: st_save
+                            .lock()
+                            .map(|g| g.max_per_host.max(1))
+                            .unwrap_or(4),
                         default_connections,
                         check_updates_enabled: check_upd,
                     }),
@@ -1163,6 +1169,9 @@ async fn ipc_worker(
                                     let was_save = settings_save_req_id == Some(id);
                                     if was_save {
                                         settings_save_req_id = None;
+                                    }
+                                    if let Ok(mut g) = state.lock() {
+                                        g.max_per_host = cfg.max_per_host.max(1);
                                     }
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());

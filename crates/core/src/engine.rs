@@ -189,6 +189,8 @@ struct EngineInner {
     auth: AuthStore,
     client: Client,
     global_limiter: SpeedLimiter,
+    queue_limiters: StdMutex<HashMap<u64, SpeedLimiter>>,
+    queue_base_limits: StdMutex<HashMap<u64, u64>>,
     scheduler: SlotScheduler,
     events: broadcast::Sender<EngineEvent>,
     active: Mutex<HashMap<u64, watch::Sender<ControlSignal>>>,
@@ -216,6 +218,8 @@ impl DownloadEngine {
                 auth,
                 client,
                 global_limiter,
+                queue_limiters: StdMutex::new(HashMap::new()),
+                queue_base_limits: StdMutex::new(HashMap::new()),
                 scheduler,
                 events,
                 active: Mutex::new(HashMap::new()),
@@ -259,21 +263,55 @@ impl DownloadEngine {
         self.inner.scheduler.clone()
     }
 
-    /// Refreshes per-queue concurrency and enabled limits inside the live scheduler from SQLite.
+    /// Refreshes per-queue concurrency, enabled state, and speed limits from SQLite.
     pub async fn sync_queues(&self) -> Result<(), CoreError> {
         let queues = self.inner.db.list_queues().await?;
         for q in queues {
             self.inner
                 .scheduler
                 .set_queue_limit(q.id, q.max_concurrent as usize, q.enabled);
+            if let Ok(mut base) = self.inner.queue_base_limits.lock() {
+                base.insert(q.id, q.speed_limit_bps);
+            }
+            self.set_queue_speed_limit(q.id, q.speed_limit_bps);
         }
         Ok(())
     }
 
-    /// Moves a download record to another queue and wakes the scheduler.
+    /// Returns the base (non-scheduled) speed limit stored for `queue_id`.
+    pub fn queue_base_speed_limit(&self, queue_id: u64) -> u64 {
+        self.inner
+            .queue_base_limits
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&queue_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Updates the live shared speed limiter for `queue_id`.
+    pub fn set_queue_speed_limit(&self, queue_id: u64, bytes_per_sec: u64) {
+        if let Ok(mut map) = self.inner.queue_limiters.lock() {
+            map.entry(queue_id)
+                .or_insert_with(|| SpeedLimiter::new(bytes_per_sec))
+                .set_limit(bytes_per_sec);
+        }
+    }
+
+    fn queue_limiter(&self, queue_id: u64) -> SpeedLimiter {
+        if let Ok(mut map) = self.inner.queue_limiters.lock() {
+            return map
+                .entry(queue_id)
+                .or_insert_with(|| SpeedLimiter::new(0))
+                .clone();
+        }
+        SpeedLimiter::new(0)
+    }
+
+    /// Moves a download record to another queue and immediately unblocks waiting slots.
     pub async fn move_to_queue(&self, id: u64, queue_id: u64) -> Result<(), CoreError> {
         self.inner.db.set_download_queue(id, queue_id).await?;
         let _ = self.sync_queues().await;
+        self.inner.scheduler.requeue(id, queue_id);
         Ok(())
     }
 
@@ -400,8 +438,30 @@ impl DownloadEngine {
         let initial_filename = explicit_filename
             .or_else(|| filename_from_url(&parsed))
             .unwrap_or_else(|| "download".into());
+        let categories = self.inner.db.list_categories().await.unwrap_or_default();
+        let file_ext = initial_filename
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase());
+        let matched_cat = if let Some(ref explicit_cat) = opts.category {
+            categories
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(explicit_cat.trim()))
+        } else if let Some(ref ext) = file_ext {
+            categories.iter().find(|c| {
+                c.extensions
+                    .split(',')
+                    .any(|e| e.trim().eq_ignore_ascii_case(ext))
+            })
+        } else {
+            None
+        };
         let output_dir = opts
             .output_dir
+            .or_else(|| {
+                matched_cat
+                    .and_then(|c| c.output_dir.as_deref())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| self.inner.config.default_output_dir.clone());
         let category = opts
             .category
@@ -409,6 +469,7 @@ impl DownloadEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .map(str::to_string)
+            .or_else(|| matched_cat.map(|c| c.name.clone()))
             .unwrap_or_else(|| category_for_filename(&initial_filename).to_string());
         let connections = opts
             .connections
@@ -418,7 +479,11 @@ impl DownloadEngine {
         if let Some(ref action) = opts.post_action {
             action.validate()?;
         }
-        let queue_id = opts.queue_id.max(1);
+        let queue_id = if opts.queue_id > 1 {
+            opts.queue_id
+        } else {
+            matched_cat.and_then(|c| c.queue_id).unwrap_or(1).max(1)
+        };
         if queue_id != 1 {
             let queues = self.inner.db.list_queues().await?;
             if !queues.iter().any(|q| q.id == queue_id) {
@@ -990,10 +1055,12 @@ impl DownloadEngine {
             (rec.host, rec.queue_id, rec.priority)
         };
         let _permit = {
-            let acquire = self
-                .inner
-                .scheduler
-                .acquire(&slot_host, slot_queue_id, slot_priority);
+            let acquire = self.inner.scheduler.acquire_for(
+                Some(id),
+                &slot_host,
+                slot_queue_id,
+                slot_priority,
+            );
             tokio::pin!(acquire);
             loop {
                 tokio::select! {
@@ -1338,6 +1405,7 @@ impl DownloadEngine {
 
         let shared_segs = Arc::new(Mutex::new(rec.segments.clone()));
         let per_dl_limiter = SpeedLimiter::new(rec.speed_limit_bps);
+        let queue_limiter = self.queue_limiter(rec.queue_id);
         let base_url = Url::parse(&auth.url)
             .map_err(|_| CoreError::InvalidRequest("invalid stored URL".into()))?;
         let checkpoint_gate = Arc::new(Mutex::new(CheckpointState {
@@ -1377,6 +1445,7 @@ impl DownloadEngine {
                 in_flight: in_flight.clone(),
                 next_lease_gen: next_lease_gen.clone(),
                 next_seg_index: next_seg_index.clone(),
+                queue_limiter: queue_limiter.clone(),
                 per_dl_limiter: per_dl_limiter.clone(),
                 checkpoint_gate: checkpoint_gate.clone(),
                 checkpoint_lock: checkpoint_lock.clone(),
@@ -1754,6 +1823,7 @@ struct WorkerContext {
     in_flight: Arc<Mutex<HashMap<u32, u64>>>,
     next_lease_gen: Arc<AtomicU64>,
     next_seg_index: Arc<StdMutex<u32>>,
+    queue_limiter: SpeedLimiter,
     per_dl_limiter: SpeedLimiter,
     checkpoint_gate: Arc<Mutex<CheckpointState>>,
     /// Serializes the whole snapshot -> sync -> DB-commit checkpoint sequence
@@ -2094,6 +2164,7 @@ async fn download_segment(
         }
 
         ctx.engine.inner.global_limiter.acquire(to_write).await;
+        ctx.queue_limiter.acquire(to_write).await;
         ctx.per_dl_limiter.acquire(to_write).await;
 
         file.write_all(&slice[..to_write])?;
@@ -2517,6 +2588,7 @@ mod tests {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             next_lease_gen: Arc::new(AtomicU64::new(1)),
             next_seg_index: Arc::new(StdMutex::new(1)),
+            queue_limiter: SpeedLimiter::new(0),
             per_dl_limiter: SpeedLimiter::new(0),
             checkpoint_gate: Arc::new(Mutex::new(CheckpointState {
                 last_flush: Instant::now(),

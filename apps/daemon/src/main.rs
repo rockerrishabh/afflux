@@ -246,13 +246,24 @@ impl PowerCoordinator {
         let Some(kind) = action.power_kind() else {
             return;
         };
+        // Subscribe BEFORE publishing the new generation and emitting PowerCountdown
+        // so a fast CancelPowerAction between broadcast and task poll cannot be lost.
+        let mut rx = self.cancel_tx.subscribe();
+        let prev_gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let my_gen = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         let _ = self.cancel_tx.send(my_gen);
-        let mut rx = self.cancel_tx.subscribe();
         let events_tx = self.events_tx.clone();
+        if prev_gen > 0 {
+            let _ = events_tx.send(DownloadEvent::Warning {
+                id: download_id,
+                message: format!(
+                    "Replacing earlier pending power action with {kind} ({POWER_ACTION_COUNTDOWN_SECS}s countdown)"
+                ),
+            });
+        }
         let _ = events_tx.send(DownloadEvent::PowerCountdown {
             id: download_id,
             action: kind.to_string(),
@@ -264,6 +275,7 @@ impl PowerCoordinator {
             seconds = POWER_ACTION_COUNTDOWN_SECS,
             "starting cancellable power post-action countdown"
         );
+        let generation = self.generation.clone();
         tokio::spawn(async move {
             let sleep =
                 tokio::time::sleep(std::time::Duration::from_secs(POWER_ACTION_COUNTDOWN_SECS));
@@ -271,6 +283,10 @@ impl PowerCoordinator {
             loop {
                 tokio::select! {
                     _ = &mut sleep => {
+                        if generation.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                            tracing::info!(id = download_id, action = kind, "power post-action superseded or canceled");
+                            break;
+                        }
                         let executor = OsPowerExecutor;
                         let res = match action {
                             PostAction::Sleep => executor.sleep(),
@@ -303,6 +319,9 @@ struct SettingsState {
     // overrides are intentionally NOT seeded here (see main).
     initial: Arc<Mutex<(Option<String>, u32)>>,
     keyring_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Private runtime proxy URL (CLI `--proxy` > OS keyring > `settings.json`).
+    /// Never persisted to `settings.json` or returned by `GetSettings`.
+    effective_proxy: Arc<Mutex<Option<String>>>,
 }
 
 impl SettingsState {
@@ -335,7 +354,22 @@ impl SettingsState {
             path,
             settings: Arc::new(Mutex::new(loaded)),
             keyring_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            effective_proxy: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn set_effective_proxy(&self, proxy: Option<String>) {
+        if let Ok(mut g) = self.effective_proxy.lock() {
+            *g = proxy;
+        }
+    }
+
+    fn effective_proxy(&self) -> Option<String> {
+        self.effective_proxy
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.snapshot().proxy_url)
     }
 
     fn snapshot(&self) -> DaemonSettings {
@@ -473,6 +507,8 @@ async fn main() {
         .clone()
         .or(keyring_proxy)
         .or(active_settings.proxy_url.clone());
+    settings_state.set_effective_proxy(config.proxy_url.clone());
+    let base_global_speed_override = args.speed_limit;
     // NOTE: `initial` deliberately stays at the loaded settings snapshot.
     // restart_required() compares saved-settings changes against that
     // baseline; seeding it with CLI overrides would make the desktop show a
@@ -520,69 +556,114 @@ async fn main() {
         tracing::warn!("Failed to sync queue limits from SQLite: {err}");
     }
 
-    match engine.resume_pending_on_startup().await {
-        Ok(n) if n > 0 => tracing::info!("Auto-resumed {n} pending download(s) on startup"),
-        Ok(_) => {}
-        Err(err) => tracing::warn!("Failed to auto-resume pending downloads: {err}"),
-    }
-
     let swept = sweep_stale_adaptive_dirs(&startup_output_dir);
     if swept > 0 {
         tracing::info!("Swept {swept} stale adaptive media staging dir(s)");
     }
     let adaptive_scheduler = engine.scheduler();
     let (daemon_events_tx, _) = broadcast::channel::<DownloadEvent>(64);
-    let power_coord = PowerCoordinator::new(daemon_events_tx);
+    let power_coord = PowerCoordinator::new(daemon_events_tx.clone());
 
-    // Background post-download action & queue-completion runner.
+    // Subscribe and spawn the post-download action runner BEFORE resuming pending
+    // downloads so fast completions at startup can never miss their action.
     {
         let eng_post = engine.clone();
         let pcoord = power_coord.clone();
+        let dev_tx = daemon_events_tx;
         let mut rx = engine.subscribe();
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let EngineEvent::Completed { id, final_path, .. } = ev
-                    && let Ok(Some(rec)) = eng_post.get(id).await
-                {
-                    let path = PathBuf::from(&final_path);
-                    if let Some(action) = rec.post_action {
-                        if action.is_power_action() {
-                            pcoord.schedule(id, action);
-                        } else if let Err(err) = execute_non_power_action(&action, &path) {
-                            tracing::warn!(id, error = %err, "post-download action failed");
+            let mut fired_empty_queues = std::collections::HashSet::<u64>::new();
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "post-download action runner lagged; continuing to process future completions"
+                        );
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                match ev {
+                    EngineEvent::Added { id, .. } => {
+                        if let Ok(Some(rec)) = eng_post.get(id).await {
+                            fired_empty_queues.remove(&rec.queue_id);
                         }
                     }
-                    // If the completed download's queue has no remaining active/queued items,
-                    // fire the queue-level post-download action (if any).
-                    if let Ok(remaining) = eng_post
-                        .db()
-                        .list_queue_download_ids(
-                            rec.queue_id,
-                            vec![
-                                CoreState::Queued,
-                                CoreState::Probing,
-                                CoreState::Downloading,
-                            ],
-                        )
-                        .await
-                        && remaining.is_empty()
-                        && let Ok(queues) = eng_post.db().list_queues().await
-                        && let Some(q) = queues.into_iter().find(|q| q.id == rec.queue_id)
-                        && let Some(q_action) = q.post_action
-                    {
-                        if q_action.is_power_action() {
-                            pcoord.schedule(id, q_action);
-                        } else if let Err(err) = execute_non_power_action(&q_action, &path) {
-                            tracing::warn!(
-                                queue_id = rec.queue_id,
-                                error = %err,
-                                "queue post-download action failed"
-                            );
+                    EngineEvent::Completed { id, final_path, .. } => {
+                        if let Ok(Some(rec)) = eng_post.get(id).await {
+                            let path = PathBuf::from(&final_path);
+                            if let Some(action) = rec.post_action {
+                                match action {
+                                    PostAction::Notify => {
+                                        tracing::info!(id, filename = %rec.filename, "post-download notify");
+                                        let _ = dev_tx.send(DownloadEvent::Warning {
+                                            id,
+                                            message: format!("Completed: {}", rec.filename),
+                                        });
+                                    }
+                                    a if a.is_power_action() => {
+                                        pcoord.schedule(id, a);
+                                    }
+                                    other => {
+                                        if let Err(err) = execute_non_power_action(&other, &path) {
+                                            tracing::warn!(id, error = %err, "post-download action failed");
+                                        }
+                                    }
+                                }
+                            }
+                            // Only fire a queue's post-action once per nonempty -> empty transition.
+                            if let Ok(remaining) = eng_post
+                                .db()
+                                .list_queue_download_ids(
+                                    rec.queue_id,
+                                    vec![
+                                        CoreState::Queued,
+                                        CoreState::Probing,
+                                        CoreState::Downloading,
+                                    ],
+                                )
+                                .await
+                                && remaining.is_empty()
+                                && fired_empty_queues.insert(rec.queue_id)
+                                && let Ok(queues) = eng_post.db().list_queues().await
+                                && let Some(q) = queues.into_iter().find(|q| q.id == rec.queue_id)
+                                && let Some(q_action) = q.post_action
+                            {
+                                match q_action {
+                                    PostAction::Notify => {
+                                        let _ = dev_tx.send(DownloadEvent::Warning {
+                                            id,
+                                            message: format!("Queue '{}' completed", q.name),
+                                        });
+                                    }
+                                    a if a.is_power_action() => {
+                                        pcoord.schedule(id, a);
+                                    }
+                                    other => {
+                                        if let Err(err) = execute_non_power_action(&other, &path) {
+                                            tracing::warn!(
+                                                queue_id = rec.queue_id,
+                                                error = %err,
+                                                "queue post-download action failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
         });
+    }
+
+    match engine.resume_pending_on_startup().await {
+        Ok(n) if n > 0 => tracing::info!("Auto-resumed {n} pending download(s) on startup"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!("Failed to auto-resume pending downloads: {err}"),
     }
 
     // Background time-window scheduler tick (evaluates every 30s).
@@ -590,7 +671,15 @@ async fn main() {
         let eng_sched = engine.clone();
         let sst_sched = settings_state.clone();
         tokio::spawn(async move {
-            let mut active_ids = std::collections::HashSet::<u64>::new();
+            #[derive(PartialEq, Eq)]
+            struct ActiveSchedMeta {
+                queue_id: Option<u64>,
+                action_on_start: ScheduleStartAction,
+                action_on_end: ScheduleEndAction,
+            }
+            let mut prev_active = std::collections::HashMap::<u64, ActiveSchedMeta>::new();
+            let mut last_global_cap: Option<u64> = None;
+            let mut last_queue_caps = std::collections::HashMap::<u64, u64>::new();
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 interval.tick().await;
@@ -598,8 +687,9 @@ async fn main() {
                     continue;
                 };
                 let (weekday, minute) = current_local_weekday_minute();
-                let mut now_active = std::collections::HashSet::<u64>::new();
-                let mut active_cap: Option<u64> = None;
+                let mut now_active = std::collections::HashMap::<u64, ActiveSchedMeta>::new();
+                let mut global_cap: Option<u64> = None;
+                let mut queue_caps = std::collections::HashMap::<u64, u64>::new();
 
                 for s in &schedules {
                     let is_on = is_schedule_active(
@@ -611,16 +701,29 @@ async fn main() {
                         minute,
                     );
                     if is_on {
-                        now_active.insert(s.id);
+                        let meta = ActiveSchedMeta {
+                            queue_id: s.queue_id,
+                            action_on_start: s.action_on_start,
+                            action_on_end: s.action_on_end,
+                        };
                         if s.speed_limit_bps > 0 {
-                            active_cap = Some(
-                                active_cap
-                                    .map_or(s.speed_limit_bps, |prev| prev.min(s.speed_limit_bps)),
-                            );
+                            match s.queue_id {
+                                None => {
+                                    global_cap =
+                                        Some(global_cap.map_or(s.speed_limit_bps, |p| {
+                                            p.min(s.speed_limit_bps)
+                                        }));
+                                }
+                                Some(qid) => {
+                                    queue_caps
+                                        .entry(qid)
+                                        .and_modify(|p| *p = (*p).min(s.speed_limit_bps))
+                                        .or_insert(s.speed_limit_bps);
+                                }
+                            }
                         }
-                        if !active_ids.contains(&s.id)
-                            && s.action_on_start == ScheduleStartAction::Resume
-                        {
+                        let newly_effective = prev_active.get(&s.id) != Some(&meta);
+                        if newly_effective && s.action_on_start == ScheduleStartAction::Resume {
                             match s.queue_id {
                                 Some(qid) => {
                                     let _ = eng_sched.resume_queue(qid).await;
@@ -630,10 +733,11 @@ async fn main() {
                                 }
                             }
                         }
-                    } else if active_ids.contains(&s.id)
-                        && s.action_on_end == ScheduleEndAction::Pause
+                        now_active.insert(s.id, meta);
+                    } else if let Some(prev) = prev_active.get(&s.id)
+                        && prev.action_on_end == ScheduleEndAction::Pause
                     {
-                        match s.queue_id {
+                        match prev.queue_id {
                             Some(qid) => {
                                 let _ = eng_sched.pause_queue(qid).await;
                             }
@@ -643,13 +747,27 @@ async fn main() {
                         }
                     }
                 }
-                if let Some(cap) = active_cap {
-                    eng_sched.set_global_speed_limit(cap);
-                } else if !active_ids.is_empty() && now_active.is_empty() {
-                    let base = sst_sched.snapshot().global_speed_limit_bps;
-                    eng_sched.set_global_speed_limit(base);
+                if global_cap != last_global_cap {
+                    let effective = global_cap.unwrap_or_else(|| {
+                        base_global_speed_override
+                            .unwrap_or_else(|| sst_sched.snapshot().global_speed_limit_bps)
+                    });
+                    eng_sched.set_global_speed_limit(effective);
+                    last_global_cap = global_cap;
                 }
-                active_ids = now_active;
+                for (qid, cap) in &queue_caps {
+                    if last_queue_caps.get(qid) != Some(cap) {
+                        eng_sched.set_queue_speed_limit(*qid, *cap);
+                    }
+                }
+                for qid in last_queue_caps.keys() {
+                    if !queue_caps.contains_key(qid) {
+                        let base = eng_sched.queue_base_speed_limit(*qid);
+                        eng_sched.set_queue_speed_limit(*qid, base);
+                    }
+                }
+                last_queue_caps = queue_caps;
+                prev_active = now_active;
             }
         });
     }
@@ -1014,7 +1132,7 @@ async fn process_envelope(
                     cookies: req.cookies,
                     referer: req.referer,
                     user_agent: req.user_agent,
-                    proxy_url: cur_settings.proxy_url,
+                    proxy_url: settings.effective_proxy(),
                 };
                 return spawn_tracked_adaptive(
                     id,
@@ -1028,6 +1146,7 @@ async fn process_envelope(
             let eng = engine.clone();
             let sem = adaptive_scheduler.clone();
             let tx = reply_tx.clone();
+            let eff_proxy = settings.effective_proxy();
             tokio::spawn(async move {
                 // Bound concurrent yt-dlp extractions across all clients so NMH/overlay
                 // traffic cannot spawn unbounded Python subprocesses.
@@ -1180,7 +1299,7 @@ async fn process_envelope(
                     cookies: None,
                     referer: req.referer,
                     user_agent: req.user_agent,
-                    proxy_url: cur_settings.proxy_url,
+                    proxy_url: eff_proxy,
                 };
                 if let Some(resp) = spawn_tracked_adaptive(id, &eng, mgr, sem, adaptive_req).await {
                     let _ = tx.send(resp).await;
@@ -1245,7 +1364,7 @@ async fn process_envelope(
                 cookies: req.cookies,
                 referer: req.referer,
                 user_agent: req.user_agent,
-                proxy_url: cur_settings.proxy_url,
+                proxy_url: settings.effective_proxy(),
             };
             spawn_tracked_adaptive(id, engine, mgr, adaptive_scheduler.clone(), adaptive_req).await
         }
@@ -1298,9 +1417,8 @@ async fn process_envelope(
                 Ok(u) => u,
                 Err(err) => return Some(map_core_err(id, err)),
             };
-            let cur_settings = settings.snapshot();
             let cfg = MediaDownloaderConfig {
-                proxy_url: cur_settings.proxy_url,
+                proxy_url: settings.effective_proxy(),
                 timeout: std::time::Duration::from_secs(120),
                 ..MediaDownloaderConfig::default()
             };
@@ -1350,7 +1468,7 @@ async fn process_envelope(
                 ));
             }
             let cfg = MediaDownloaderConfig {
-                proxy_url: cur_settings.proxy_url,
+                proxy_url: settings.effective_proxy(),
                 timeout: std::time::Duration::from_secs(15),
                 ..MediaDownloaderConfig::default()
             };
@@ -1823,7 +1941,7 @@ async fn spawn_tracked_adaptive(
 ) -> Option<Envelope> {
     let display_name = adaptive_output_filename(&adaptive_req);
     let audio_only = adaptive_req.audio_only && adaptive_req.audio_url.is_none();
-    let host_for_slot = url::Url::parse(&adaptive_req.source_url)
+    let host_for_slot = url::Url::parse(&adaptive_req.video_url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "adaptive".into());

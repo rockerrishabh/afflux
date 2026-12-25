@@ -197,13 +197,13 @@ enum QueueAction {
     Upsert {
         #[arg(long)]
         id: Option<u64>,
-        name: String,
-        #[arg(long, default_value_t = 3)]
-        max_concurrent: u32,
-        #[arg(long, default_value_t = 0)]
-        speed_limit: u64,
-        #[arg(long, default_value_t = true)]
-        enabled: bool,
+        name: Option<String>,
+        #[arg(long)]
+        max_concurrent: Option<u32>,
+        #[arg(long)]
+        speed_limit: Option<u64>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
         #[arg(long)]
         post_action: Option<String>,
     },
@@ -242,7 +242,7 @@ enum ScheduleAction {
         days_mask: u8,
         #[arg(long, default_value_t = 0)]
         speed_limit: u64,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         enabled: bool,
     },
     Delete {
@@ -681,7 +681,7 @@ async fn main() {
                 enabled,
                 post_action,
             } => {
-                let post_action = match post_action {
+                let parsed_post = match post_action {
                     Some(raw) => match parse_post_action(&raw) {
                         Ok(p) => Some(p),
                         Err(e) => {
@@ -691,14 +691,47 @@ async fn main() {
                     },
                     None => None,
                 };
-                Command::UpsertQueue(UpsertQueueRequest {
-                    id,
-                    name,
-                    max_concurrent,
-                    speed_limit_bps: speed_limit,
-                    enabled,
-                    post_action,
-                })
+                if let Some(target_id) = id {
+                    let existing = match send_command(&endpoint, Command::ListQueues).await {
+                        Ok(ResponsePayload::QueueList(list)) => {
+                            list.into_iter().find(|q| q.id == target_id)
+                        }
+                        Ok(ResponsePayload::Error(err)) => {
+                            eprintln!("error ({:?}): {}", err.code, err.message);
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                        _ => None,
+                    };
+                    let Some(base) = existing else {
+                        eprintln!("queue {target_id} not found");
+                        std::process::exit(1);
+                    };
+                    Command::UpsertQueue(UpsertQueueRequest {
+                        id: Some(target_id),
+                        name: name.unwrap_or(base.name),
+                        max_concurrent: max_concurrent.unwrap_or(base.max_concurrent),
+                        speed_limit_bps: speed_limit.unwrap_or(base.speed_limit_bps),
+                        enabled: enabled.unwrap_or(base.enabled),
+                        post_action: parsed_post.or(base.post_action),
+                    })
+                } else {
+                    let Some(q_name) = name else {
+                        eprintln!("queue name is required when creating a new queue");
+                        std::process::exit(2);
+                    };
+                    Command::UpsertQueue(UpsertQueueRequest {
+                        id: None,
+                        name: q_name,
+                        max_concurrent: max_concurrent.unwrap_or(3),
+                        speed_limit_bps: speed_limit.unwrap_or(0),
+                        enabled: enabled.unwrap_or(true),
+                        post_action: parsed_post,
+                    })
+                }
             }
             QueueAction::Delete { id } => Command::DeleteQueue { id },
             QueueAction::Move {

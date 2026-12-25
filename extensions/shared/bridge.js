@@ -174,14 +174,16 @@ class AffluxNativeBridge {
     });
   }
 
-  enqueueMedia({ url, cookies, referer, userAgent }) {
+  // yt-dlp metadata extraction can take up to YT_DLP_TIMEOUT (60s) on cold
+  // Windows start + EJS challenge, plus queue wait; keep timeout well above it.
+  enqueueMedia({ url, cookies, referer, userAgent }, timeoutMs = 90000) {
     return this.request({
       op: "enqueue_media",
       url,
       cookies: cookies ?? null,
       referer: referer ?? null,
       user_agent: userAgent ?? null,
-    });
+    }, timeoutMs);
   }
 
   getDownload(id, timeoutMs = 15000) {
