@@ -1070,6 +1070,7 @@ fn map_media_info(info: MediaInfo) -> MediaInfoView {
         height: t.height,
         bandwidth_bps: t.bandwidth_bps,
         url: t.url,
+        headers: t.headers,
     };
     MediaInfoView {
         source_url: info.source_url,
