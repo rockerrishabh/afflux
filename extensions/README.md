@@ -8,7 +8,9 @@ Windows). No browser store listings are planned:
   **fixed extension ID** derived from the manifest `key`.
   Current ID: `ofaldcikemkgclnjoeahegfohnaeoakp`
 - **Firefox:** **Mozilla-signed, self-hosted XPI** with
-  `gecko.id = io.afflux.extension` (submission to AMO is for signing only).
+  `gecko.id = {e4e3d1b1-a732-4909-b3e4-888d7a20f7de}` (submission to AMO is for signing only;
+  AMO rejects reverse-domain IDs). Pre-release installs used `io.afflux.extension`
+  and must be reinstalled once — the GUID is a new extension identity.
 - **Transport:** persistent `connectNative` port to `afflux-nmh` (no TCP port).
 - **Security boundary:** `afflux-nmh` enforces a strict command allowlist
   (handshake/ping/add/enqueue_media/get/list/subscribe only), strips target path/overwrite/
@@ -80,7 +82,7 @@ After building `afflux-nmh` / `afflux-cli` (release binaries), register the
 host in each browser profile (HKCU on Windows):
 
 ```powershell
-afflux-cli register-nmh --chrome-id ofaldcikemkgclnjoeahegfohnaeoakp --firefox-id io.afflux.extension
+afflux-cli register-nmh --chrome-id ofaldcikemkgclnjoeahegfohnaeoakp --firefox-id {e4e3d1b1-a732-4909-b3e4-888d7a20f7de}
 ```
 
 Use `--dry-run` first to print the manifests without writing them.

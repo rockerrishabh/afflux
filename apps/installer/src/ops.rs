@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const NMH_HOST_NAME: &str = "io.afflux.nmh";
 pub const CHROMIUM_EXTENSION_ID: &str = "ofaldcikemkgclnjoeahegfohnaeoakp";
-pub const FIREFOX_EXTENSION_ID: &str = "io.afflux.extension";
+pub const FIREFOX_EXTENSION_ID: &str = "{e4e3d1b1-a732-4909-b3e4-888d7a20f7de}";
 pub const MANIFEST_FILE: &str = "install-manifest.json";
 
 pub const DESKTOP_BINARIES: &[&str] = &[
