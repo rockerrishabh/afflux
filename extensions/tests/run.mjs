@@ -47,7 +47,7 @@ async function testBridgeWire() {
           assert.equal(msg.v, 6);
           assert.equal(cmd.protocol_version, 6);
           assert.equal(cmd.client, "nmh");
-          respond({ status: "handshake", protocol_version: 6, daemon_version: "0.2.0" });
+          respond({ status: "handshake", protocol_version: 6, daemon_version: "0.3.0" });
           break;
         case "add_download":
           assert.equal(cmd.url, "https://example.com/a.bin?token=SECRET");
@@ -119,7 +119,7 @@ async function testBridgeHandshakeRecovery() {
         const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 6, id: msg.id, payload }), 0);
         if (msg.command.op === "handshake") {
           if (behavior === "fail") respond({ status: "error", code: "version_mismatch", message: "Protocol version mismatch" });
-          else respond({ status: "handshake", protocol_version: 6, daemon_version: "0.2.0" });
+          else respond({ status: "handshake", protocol_version: 6, daemon_version: "0.3.0" });
         } else if (msg.command.op === "ping") {
           respond({ status: "pong" });
         } else {
@@ -174,7 +174,7 @@ async function makeBackgroundEnv(probeState) {
       sent.push(msg);
       const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 6, id: msg.id, payload }), 0);
       switch (msg.command.op) {
-        case "handshake": respond({ status: "handshake", protocol_version: 6, daemon_version: "0.2.0" }); break;
+        case "handshake": respond({ status: "handshake", protocol_version: 6, daemon_version: "0.3.0" }); break;
         case "ping": respond({ status: "pong" }); break;
         case "subscribe_events": respond({ status: "ok" }); break;
         case "add_download": respond({ status: "download", ...queuedView }); break;
