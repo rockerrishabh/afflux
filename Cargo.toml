@@ -24,7 +24,7 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "GPL-3.0-only"
 repository = "https://github.com/rockerrishabh/afflux"
 
@@ -95,6 +95,7 @@ rustls-platform-verifier = "0.7.1"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+trim-paths = "all"
 panic = "unwind"
 
 [profile.dev.package."*"]
