@@ -190,18 +190,35 @@ async function makeBackgroundEnv(probeState) {
   let onRemovedFn = null;
   let onUpdatedFn = null;
   let runtimeMsgFn = null;
-  const calls = { cancel: [], erase: [], badge: [] };
+  const calls = { cancel: [], erase: [], badge: [], runtimeSent: [] };
   const storageData = {};
+  const sessionData = {};
+  let resolveStorageGate = null;
   const fakeApi = {
     runtime: {
       connectNative: () => fakePort,
+      getURL: (path = "") => `chrome-extension://ofaldcikemkgclnjoeahegfohnaeoakp/${path}`,
       onMessage: { addListener: (fn) => { runtimeMsgFn = fn; } },
-      sendMessage: () => Promise.reject(new Error("no popup")),
+      sendMessage: (msg) => {
+        calls.runtimeSent.push(msg);
+        return Promise.reject(new Error("no popup"));
+      },
     },
     storage: {
       local: {
-        get: async (keys) => Object.fromEntries(keys.filter((k) => k in storageData).map((k) => [k, storageData[k]])),
+        get: async (keys) => {
+          if (resolveStorageGate) {
+            await new Promise((r) => {
+              resolveStorageGate.push(r);
+            });
+          }
+          return Object.fromEntries(keys.filter((k) => k in storageData).map((k) => [k, storageData[k]]));
+        },
         set: async (obj) => { Object.assign(storageData, obj); },
+      },
+      session: {
+        get: async (keys) => Object.fromEntries(keys.filter((k) => k in sessionData).map((k) => [k, sessionData[k]])),
+        set: async (obj) => { Object.assign(sessionData, obj); },
       },
       onChanged: { addListener: () => {} },
     },
@@ -237,7 +254,7 @@ async function makeBackgroundEnv(probeState) {
     triggerHeaders: (details) => onHeadersFn(details),
     triggerTabRemoved: (tabId) => onRemovedFn(tabId),
     triggerTabUpdated: (tabId, info) => onUpdatedFn(tabId, info),
-    sendMsg: (msg) => new Promise((resolve) => runtimeMsgFn(msg, {}, resolve)),
+    sendMsg: (msg, sender = {}) => new Promise((resolve) => runtimeMsgFn(msg, sender, resolve)),
     getState: () => new Promise((resolve) => runtimeMsgFn({ type: "afflux:getState" }, {}, resolve)),
   };
 }
@@ -371,12 +388,75 @@ async function testMediaSnifferAndPowerFeatures() {
     statusCode: 200,
     responseHeaders: [{ name: "Content-Type", value: "application/x-mpegurl" }],
   });
+  // Direct media with rotating query tokens dedupes by origin+pathname
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/clip.mp4?sig=1",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/clip.mp4?sig=2",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  // Chunk query param & googlevideo.com rejected
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://cdn.example.com/videoplayback?range=0-1000",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    }),
+    null,
+  );
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=22",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    }),
+    null,
+  );
+  await new Promise((r) => setTimeout(r, 20));
   const tabMedia = await env.sendMsg({ type: "afflux:getTabMedia", tabId: 7 });
-  assert.equal(tabMedia.items.length, 1);
-  assert.ok(env.calls.badge.some((b) => b.tabId === 7 && b.text === "1"));
+  assert.equal(tabMedia.items.length, 2);
+  assert.ok(env.calls.badge.some((b) => b.tabId === 7 && b.text === "2"));
+  assert.ok(env.calls.runtimeSent.some((m) => m.type === "afflux:media_changed" && m.tabId === 7));
 
   env.triggerTabUpdated(7, { url: "https://other.example.com/" });
   assert.equal((await env.sendMsg({ type: "afflux:getTabMedia", tabId: 7 })).items.length, 0);
+
+  // Page-host bypass suppresses CDN media initiated from bypassed site
+  await env.sendMsg({ type: "afflux:addBypass", host: "skip.example.com" });
+  env.triggerHeaders({
+    tabId: 9,
+    initiator: "https://skip.example.com",
+    url: "https://cdn.other.com/video.mp4",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await env.sendMsg({ type: "afflux:getTabMedia", tabId: 9 })).items.length, 0);
+
+  // Manifest-only sends fail honestly with unsupported_manifest (including fragment URLs)
+  const manifestSend = await env.sendMsg({
+    type: "afflux:sendMediaItem",
+    url: "https://cdn.example.com/live/master.m3u8?token=abc#frag",
+    isManifest: true,
+  });
+  assert.equal(manifestSend.ok, false);
+  assert.equal(manifestSend.code, "unsupported_manifest");
+
+  const overlayManifest = await env.sendMsg({
+    type: "afflux:enqueueOverlayVideo",
+    src: "https://cdn.example.com/vod/index.mpd?exp=1#t=5",
+    pageUrl: "https://site.example.com/watch",
+  });
+  assert.equal(overlayManifest.ok, false);
+  assert.equal(overlayManifest.code, "unsupported_manifest");
 
   // Overlay video routing: blob / YouTube -> enqueue_media; direct MP4 -> add_download
   const blobRes = await env.sendMsg({
@@ -395,7 +475,7 @@ async function testMediaSnifferAndPowerFeatures() {
   assert.equal(directRes.ok, true);
   assert.equal(directRes.mode, "download");
 
-  // Batch handoff validates URLs and counts queued/failed
+  // Batch handoff validates URLs, skips manifests, and reports oversized counts
   const batchRes = await env.sendMsg({
     type: "afflux:sendBatchLinks",
     referer: "https://site.example.com/files",
@@ -403,19 +483,29 @@ async function testMediaSnifferAndPowerFeatures() {
       { url: "https://site.example.com/a.zip", filename: "a.zip" },
       { url: "javascript:alert(1)", filename: "bad" },
       { url: "https://user:pass@site.example.com/b.zip", filename: "cred.zip" },
+      { url: "https://site.example.com/stream.m3u8?t=1#x", filename: "stream.m3u8" },
       { url: "https://site.example.com/c.pdf", filename: "c.pdf" },
     ],
   });
   assert.equal(batchRes.ok, true);
   assert.equal(batchRes.queued, 2);
   assert.equal(batchRes.failed, 2);
+  assert.equal(batchRes.skippedManifests, 1);
+  assert.equal(batchRes.skippedLimit, 0);
 
-  // Bypass host suppresses overlay config
-  await env.sendMsg({ type: "afflux:addBypass", host: "skip.example.com" });
-  assert.equal((await env.sendMsg({ type: "afflux:getContentConfig", host: "skip.example.com" })).enabled, false);
-  assert.equal((await env.sendMsg({ type: "afflux:getContentConfig", host: "allow.example.com" })).enabled, true);
+  // Content-script RPC isolation
+  const contentSender = { tab: { id: 1 }, url: "https://evil.example.com/" };
+  const blocked = await env.sendMsg({ type: "afflux:getState" }, contentSender);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "forbidden");
+  const blockedBatch = await env.sendMsg({ type: "afflux:sendBatchLinks", links: [] }, contentSender);
+  assert.equal(blockedBatch.ok, false);
+  assert.equal(blockedBatch.code, "forbidden");
+  const allowedCfg = await env.sendMsg({ type: "afflux:getContentConfig", host: "skip.example.com" }, contentSender);
+  assert.equal(allowedCfg.enabled, false);
+  assert.equal((await env.sendMsg({ type: "afflux:getContentConfig", host: "allow.example.com" }, contentSender)).enabled, true);
 
-  console.log("media sniffer / overlay / batch handoff: ok");
+  console.log("media sniffer / overlay / batch handoff / isolation: ok");
 }
 
 await testBridgeWire();

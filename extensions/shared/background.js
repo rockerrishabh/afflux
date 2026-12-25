@@ -19,12 +19,43 @@ const IGNORED_SEGMENT_EXT = new Set(["ts", "m4s", "cmfv", "cmfa", "vtt", "srt"])
 const MANIFEST_EXT = new Set(["m3u8", "mpd"]);
 const VIDEO_EXT = new Set(["mp4", "webm", "mkv", "mov", "flv", "m4v", "avi"]);
 const AUDIO_EXT = new Set(["mp3", "m4a", "aac", "ogg", "opus", "flac", "wav"]);
+const CHUNK_QUERY_PARAMS = new Set(["range", "rn", "sq", "bytestart", "byteend"]);
 
 function extFromPathname(pathname) {
   const seg = (pathname || "").split("/").pop() || "";
   const dot = seg.lastIndexOf(".");
   if (dot <= 0 || dot === seg.length - 1) return "";
   return seg.slice(dot + 1).toLowerCase();
+}
+
+function isManifestUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    return MANIFEST_EXT.has(extFromPathname(u.pathname));
+  } catch {
+    return false;
+  }
+}
+
+function hostFromUrl(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isChunkedMediaUrl(parsed) {
+  const host = parsed.hostname.toLowerCase();
+  if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) {
+    return true;
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (CHUNK_QUERY_PARAMS.has(key.toLowerCase())) return true;
+  }
+  return false;
 }
 
 function isYouTubeUrl(raw) {
@@ -71,6 +102,7 @@ function classifyMediaResponse(details) {
 
   const ext = extFromPathname(parsed.pathname);
   if (IGNORED_SEGMENT_EXT.has(ext)) return null;
+  if (isChunkedMediaUrl(parsed)) return null;
 
   const rawType = headerValue(details.responseHeaders, "content-type")
     .split(";")[0]
@@ -124,9 +156,18 @@ function classifyMediaResponse(details) {
   }
   if (!filename) filename = `${kind}-stream${isManifest ? `.${ext || kind}` : ""}`;
 
+  const pageHost =
+    hostFromUrl(details.initiator) ||
+    hostFromUrl(details.documentUrl) ||
+    hostFromUrl(details.originUrl) ||
+    "";
+  const dedupeKey = isManifest ? parsed.href : `${parsed.origin}${parsed.pathname}`;
+
   return {
     url: parsed.href,
-    host: parsed.hostname,
+    dedupeKey,
+    host: parsed.hostname.toLowerCase(),
+    pageHost,
     filename: filename.slice(0, 120),
     kind,
     contentType: rawType || (MANIFEST_EXT.has(ext) ? `application/${ext}` : kind),
@@ -137,6 +178,12 @@ function classifyMediaResponse(details) {
   };
 }
 
+const SESSION_MEDIA_KEY = "afflux_media_by_tab";
+const CONTENT_SCRIPT_ALLOWED_OPS = new Set([
+  "afflux:getContentConfig",
+  "afflux:enqueueOverlayVideo",
+]);
+
 class AffluxBackgroundImpl {
   api = null;
   bridge = null;
@@ -144,6 +191,8 @@ class AffluxBackgroundImpl {
   bypassHosts = new Set();
   downloads = new Map();
   mediaByTab = new Map();
+  tabHosts = new Map();
+  badgedTabs = new Set();
   subscribed = false;
   settingsReady = null;
 
@@ -205,7 +254,7 @@ class AffluxBackgroundImpl {
     if (api.webRequest && api.webRequest.onHeadersReceived) {
       api.webRequest.onHeadersReceived.addListener(
         (details) => {
-          this.#onHeadersReceived(details);
+          void this.settingsReady.then(() => this.#onHeadersReceived(details));
         },
         {
           urls: ["http://*/*", "https://*/*"],
@@ -219,27 +268,35 @@ class AffluxBackgroundImpl {
       if (api.tabs.onRemoved) {
         api.tabs.onRemoved.addListener((tabId) => {
           this.mediaByTab.delete(tabId);
+          this.tabHosts.delete(tabId);
+          this.badgedTabs.delete(tabId);
+          this.#persistSessionMedia();
         });
       }
       if (api.tabs.onUpdated) {
         api.tabs.onUpdated.addListener((tabId, changeInfo) => {
           if (changeInfo && typeof changeInfo.url === "string") {
+            const nextHost = hostFromUrl(changeInfo.url);
+            if (nextHost) this.tabHosts.set(tabId, nextHost);
             this.mediaByTab.delete(tabId);
-            this.#updateBadge(tabId);
+            this.#persistSessionMedia();
+            this.#clearTabBadgeOverride(tabId);
+            this.#syncBadges();
+            this.#notifyMediaChanged(tabId);
           }
         });
       }
       if (api.tabs.onActivated) {
         api.tabs.onActivated.addListener((info) => {
           if (info && typeof info.tabId === "number") {
-            this.#updateBadge(info.tabId);
+            this.#syncBadges();
           }
         });
       }
     }
 
-    api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-      void this.#onRuntimeMessage(msg).then(sendResponse);
+    api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      void this.#onRuntimeMessage(msg, sender).then(sendResponse);
       return true;
     });
   }
@@ -248,18 +305,44 @@ class AffluxBackgroundImpl {
     if (!this.enabled) return;
     const item = classifyMediaResponse(details);
     if (!item) return;
-    if (this.bypassHosts.has(item.host)) return;
+    const pageHost = item.pageHost || this.tabHosts.get(item.tabId) || "";
+    if (this.bypassHosts.has(item.host) || (pageHost && this.bypassHosts.has(pageHost))) {
+      return;
+    }
     let tabMap = this.mediaByTab.get(item.tabId);
     if (!tabMap) {
       tabMap = new Map();
       this.mediaByTab.set(item.tabId, tabMap);
     }
-    if (!tabMap.has(item.url) && tabMap.size >= MAX_MEDIA_PER_TAB) {
-      const oldestKey = tabMap.keys().next().value;
-      if (oldestKey !== undefined) tabMap.delete(oldestKey);
+    const key = item.dedupeKey || item.url;
+    if (!tabMap.has(key) && tabMap.size >= MAX_MEDIA_PER_TAB) {
+      // Prefer evicting the oldest non-manifest entry so adaptive manifests stay visible.
+      let evictKey = undefined;
+      for (const [k, v] of tabMap.entries()) {
+        if (!v.isManifest) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = tabMap.keys().next().value;
+      }
+      if (evictKey !== undefined) tabMap.delete(evictKey);
     }
-    tabMap.set(item.url, item);
-    this.#updateBadge(item.tabId);
+    tabMap.set(key, item);
+    this.#persistSessionMedia();
+    this.#syncBadges();
+    this.#notifyMediaChanged(item.tabId);
+  }
+
+  #persistSessionMedia() {
+    const session = this.api.storage && this.api.storage.session;
+    if (!session || !session.set) return;
+    const serialized = {};
+    for (const [tabId, tabMap] of this.mediaByTab.entries()) {
+      serialized[String(tabId)] = [...tabMap.entries()];
+    }
+    void session.set({ [SESSION_MEDIA_KEY]: serialized }).catch(() => {});
   }
 
   async #loadSettings() {
@@ -271,12 +354,35 @@ class AffluxBackgroundImpl {
       this.enabled = stored[AFFLUX_STORAGE_ENABLED] !== false;
       this.bypassHosts = new Set(
         Array.isArray(stored[AFFLUX_STORAGE_BYPASS])
-          ? stored[AFFLUX_STORAGE_BYPASS]
+          ? stored[AFFLUX_STORAGE_BYPASS].map((h) => String(h).toLowerCase())
           : [],
       );
     } catch {
       // Storage unavailable: keep defaults (enabled, no bypasses).
     }
+    const session = this.api.storage && this.api.storage.session;
+    if (session && session.get) {
+      try {
+        const res = await session.get([SESSION_MEDIA_KEY]);
+        const data = res && res[SESSION_MEDIA_KEY];
+        if (data && typeof data === "object") {
+          for (const [tabIdStr, entries] of Object.entries(data)) {
+            const tabId = Number(tabIdStr);
+            if (!Number.isInteger(tabId) || !Array.isArray(entries)) continue;
+            const tabMap = new Map();
+            for (const pair of entries) {
+              if (Array.isArray(pair) && pair.length === 2 && pair[1]) {
+                tabMap.set(pair[0], pair[1]);
+              }
+            }
+            if (tabMap.size > 0) this.mediaByTab.set(tabId, tabMap);
+          }
+        }
+      } catch {
+        // Ignore session storage errors.
+      }
+    }
+    this.#syncBadges();
   }
 
   // ---- interception -------------------------------------------------------
@@ -568,26 +674,71 @@ class AffluxBackgroundImpl {
     this.#notifyPopup();
   }
 
-  #updateBadge(tabId = null) {
+  #clearTabBadgeOverride(tabId) {
     const setBadge = this.api.action && this.api.action.setBadgeText;
     if (!setBadge) return;
-    const setBg = this.api.action && this.api.action.setBadgeBackgroundColor;
+    const active = this.#activeDownloadCount();
+    void setBadge
+      .call(this.api.action, { text: active > 0 ? String(active) : "", tabId })
+      .catch(() => {});
+    this.badgedTabs.delete(tabId);
+  }
+
+  #activeDownloadCount() {
     let active = 0;
     for (const row of this.downloads.values()) {
       if (row.state === "downloading" || row.state === "probing") active += 1;
     }
-    const tabCount =
-      tabId !== null && this.mediaByTab.has(tabId)
-        ? this.mediaByTab.get(tabId).size
-        : 0;
-    const text = active > 0 ? String(active) : tabCount > 0 ? String(tabCount) : "";
-    const color = active > 0 ? "#1a7f37" : "#2563eb";
-    const target = tabId !== null && active === 0 ? { text, tabId } : { text };
-    void setBadge.call(this.api.action, target).catch(() => {});
-    if (setBg && text) {
-      const bgTarget = tabId !== null && active === 0 ? { color, tabId } : { color };
-      void setBg.call(this.api.action, bgTarget).catch(() => {});
+    return active;
+  }
+
+  #syncBadges() {
+    const setBadge = this.api.action && this.api.action.setBadgeText;
+    if (!setBadge) return;
+    const setBg = this.api.action && this.api.action.setBadgeBackgroundColor;
+    const active = this.#activeDownloadCount();
+    if (active > 0) {
+      const text = String(active);
+      void setBadge.call(this.api.action, { text }).catch(() => {});
+      if (setBg) void setBg.call(this.api.action, { color: "#1a7f37" }).catch(() => {});
+      for (const tabId of this.badgedTabs) {
+        void setBadge.call(this.api.action, { text, tabId }).catch(() => {});
+        if (setBg) void setBg.call(this.api.action, { color: "#1a7f37", tabId }).catch(() => {});
+      }
+      return;
     }
+    void setBadge.call(this.api.action, { text: "" }).catch(() => {});
+    for (const [tabId, tabMap] of this.mediaByTab.entries()) {
+      if (tabMap.size > 0) {
+        this.badgedTabs.add(tabId);
+        void setBadge
+          .call(this.api.action, { text: String(tabMap.size), tabId })
+          .catch(() => {});
+        if (setBg) {
+          void setBg
+            .call(this.api.action, { color: "#2563eb", tabId })
+            .catch(() => {});
+        }
+      }
+    }
+    for (const tabId of [...this.badgedTabs]) {
+      const tabMap = this.mediaByTab.get(tabId);
+      if (!tabMap || tabMap.size === 0) {
+        void setBadge.call(this.api.action, { text: "", tabId }).catch(() => {});
+        this.badgedTabs.delete(tabId);
+      }
+    }
+  }
+
+  #updateBadge() {
+    this.#syncBadges();
+  }
+
+  #notifyMediaChanged(tabId) {
+    if (!this.api.runtime.sendMessage) return;
+    void this.api.runtime
+      .sendMessage({ type: "afflux:media_changed", tabId })
+      .catch(() => {});
   }
 
   async #getCookiesForUrl(url) {
@@ -629,10 +780,37 @@ class AffluxBackgroundImpl {
       });
   }
 
-  // ---- popup RPC ----------------------------------------------------------
+  // ---- popup / content RPC ------------------------------------------------
 
-  async #onRuntimeMessage(msg) {
+  async #onRuntimeMessage(msg, sender) {
     if (!msg || typeof msg.type !== "string") return undefined;
+
+    const isContentScript = !!(sender && sender.tab);
+    const extPrefix =
+      this.api.runtime && typeof this.api.runtime.getURL === "function"
+        ? this.api.runtime.getURL("")
+        : "";
+    if (isContentScript) {
+      if (!CONTENT_SCRIPT_ALLOWED_OPS.has(msg.type)) {
+        return {
+          ok: false,
+          code: "forbidden",
+          message: "RPC not allowed from content scripts",
+        };
+      }
+    } else if (
+      extPrefix &&
+      sender &&
+      typeof sender.url === "string" &&
+      !sender.url.startsWith(extPrefix)
+    ) {
+      return {
+        ok: false,
+        code: "forbidden",
+        message: "RPC allowed only from extension pages",
+      };
+    }
+
     await this.settingsReady;
     switch (msg.type) {
       case "afflux:getState": {
@@ -661,7 +839,7 @@ class AffluxBackgroundImpl {
       }
       case "afflux:addBypass": {
         if (msg.host) {
-          this.bypassHosts.add(msg.host);
+          this.bypassHosts.add(String(msg.host).toLowerCase());
           await this.api.storage.local.set({
             [AFFLUX_STORAGE_BYPASS]: [...this.bypassHosts],
           });
@@ -669,7 +847,7 @@ class AffluxBackgroundImpl {
         return { bypassHosts: [...this.bypassHosts] };
       }
       case "afflux:removeBypass": {
-        this.bypassHosts.delete(msg.host);
+        this.bypassHosts.delete(String(msg.host || "").toLowerCase());
         await this.api.storage.local.set({
           [AFFLUX_STORAGE_BYPASS]: [...this.bypassHosts],
         });
@@ -692,20 +870,31 @@ class AffluxBackgroundImpl {
       case "afflux:clearTabMedia": {
         const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
         this.mediaByTab.delete(tabId);
-        this.#updateBadge(tabId);
+        this.#persistSessionMedia();
+        this.#clearTabBadgeOverride(tabId);
+        this.#syncBadges();
+        this.#notifyMediaChanged(tabId);
         return { items: [] };
       }
       case "afflux:sendMediaItem": {
         const url = typeof msg.url === "string" ? msg.url.trim() : "";
         if (!url) return { ok: false, code: "invalid_request", message: "Missing media URL" };
         try {
-          if (msg.isManifest || isYouTubeUrl(url)) {
+          if (isYouTubeUrl(url)) {
             await this.bridge.enqueueMedia({
               url,
               referer: msg.referer || null,
               userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
             });
             return { ok: true, mode: "media" };
+          }
+          if (msg.isManifest || isManifestUrl(url)) {
+            return {
+              ok: false,
+              code: "unsupported_manifest",
+              message:
+                "Adaptive HLS/DASH streams must be opened in Afflux desktop's Media Extractor (copy URL).",
+            };
           }
           await this.#sendDirectDownload(url, msg.filename || null, msg.referer || null);
           try {
@@ -725,16 +914,18 @@ class AffluxBackgroundImpl {
       case "afflux:enqueueOverlayVideo": {
         const pageUrl = typeof msg.pageUrl === "string" ? msg.pageUrl.trim() : "";
         const src = typeof msg.src === "string" ? msg.src.trim() : "";
-        const needsExtractor =
-          !src ||
-          src.startsWith("blob:") ||
-          src.startsWith("mediasource:") ||
-          isYouTubeUrl(pageUrl) ||
-          /\.m3u8(\?|$)/i.test(src) ||
-          /\.mpd(\?|$)/i.test(src);
+        const isVirtualSrc =
+          !src || src.startsWith("blob:") || src.startsWith("mediasource:");
         try {
-          if (needsExtractor) {
-            const target = pageUrl || src;
+          if (!isVirtualSrc && isManifestUrl(src)) {
+            return {
+              ok: false,
+              code: "unsupported_manifest",
+              message: "Adaptive stream — copy URL into Afflux desktop Media Extractor",
+            };
+          }
+          if (isVirtualSrc || isYouTubeUrl(pageUrl)) {
+            const target = pageUrl;
             const parsed = new URL(target);
             if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
               return { ok: false, message: "Unsupported video URL" };
@@ -762,15 +953,22 @@ class AffluxBackgroundImpl {
         }
       }
       case "afflux:sendBatchLinks": {
-        const links = Array.isArray(msg.links) ? msg.links.slice(0, MAX_BATCH_LINKS) : [];
+        const rawLinks = Array.isArray(msg.links) ? msg.links : [];
+        const skippedLimit = Math.max(0, rawLinks.length - MAX_BATCH_LINKS);
+        const links = rawLinks.slice(0, MAX_BATCH_LINKS);
         const referer = typeof msg.referer === "string" ? msg.referer : null;
         let queued = 0;
         let failed = 0;
+        let skippedManifests = 0;
         for (const item of links) {
           const rawUrl = typeof item === "string" ? item : item && item.url;
           const filename = item && typeof item === "object" ? item.filename || null : null;
           if (!rawUrl || typeof rawUrl !== "string") {
             failed += 1;
+            continue;
+          }
+          if (isManifestUrl(rawUrl)) {
+            skippedManifests += 1;
             continue;
           }
           try {
@@ -785,7 +983,13 @@ class AffluxBackgroundImpl {
         } catch {
           this.subscribed = false;
         }
-        return { ok: queued > 0, queued, failed };
+        return {
+          ok: queued > 0,
+          queued,
+          failed,
+          skippedLimit,
+          skippedManifests,
+        };
       }
       case "afflux:enqueueMedia": {
         const url = typeof msg.url === "string" ? msg.url.trim() : "";

@@ -22,6 +22,10 @@ const els = {
   selectAllLinks: document.getElementById("select-all-links"),
   clearLinks: document.getElementById("clear-links"),
   sendSelectedLinks: document.getElementById("send-selected-links"),
+  linksPager: document.getElementById("links-pager"),
+  linksPrev: document.getElementById("links-prev"),
+  linksNext: document.getElementById("links-next"),
+  linksPageInfo: document.getElementById("links-page-info"),
   linksList: document.getElementById("links-list"),
   batchStatus: document.getElementById("batch-status"),
   empty: document.getElementById("empty"),
@@ -31,8 +35,11 @@ const els = {
 let currentHostname = null;
 let currentTabUrl = null;
 let currentTabId = null;
+const LINKS_PAGE_SIZE = 100;
+const MAX_BATCH_SUBMIT = 100;
 let grabbedLinks = [];
 let activeCategory = "all";
+let currentLinksPage = 0;
 const selectedUrls = new Set();
 
 function isYouTubePageUrl(raw) {
@@ -90,33 +97,49 @@ function renderMedia(items) {
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = "Send";
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      els.snifferStatus.hidden = false;
-      els.snifferStatus.textContent = "Sending to Afflux…";
-      try {
-        const res = await api.runtime.sendMessage({
-          type: "afflux:sendMediaItem",
-          url: item.url,
-          filename: item.filename,
-          isManifest: !!item.isManifest,
-          referer: currentTabUrl,
-        });
-        if (res && res.ok) {
+    if (item.isManifest) {
+      btn.textContent = "Copy URL";
+      btn.title = "Adaptive HLS/DASH stream — paste into Afflux desktop Media Extractor";
+      btn.addEventListener("click", async () => {
+        els.snifferStatus.hidden = false;
+        try {
+          await navigator.clipboard.writeText(item.url);
           els.snifferStatus.textContent =
-            res.mode === "media" ? "Sent stream to Afflux." : "Queued in Afflux.";
-          void refresh();
-        } else {
+            "Copied manifest URL — open Afflux desktop Media Extractor.";
+        } catch {
           els.snifferStatus.textContent =
-            (res && res.message) || "Failed to send media.";
+            "Clipboard unavailable — adaptive streams require Afflux desktop.";
         }
-      } catch {
-        els.snifferStatus.textContent = "Could not reach Afflux daemon.";
-      } finally {
-        btn.disabled = false;
-      }
-    });
+      });
+    } else {
+      btn.textContent = "Send";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        els.snifferStatus.hidden = false;
+        els.snifferStatus.textContent = "Sending to Afflux…";
+        try {
+          const res = await api.runtime.sendMessage({
+            type: "afflux:sendMediaItem",
+            url: item.url,
+            filename: item.filename,
+            isManifest: false,
+            referer: currentTabUrl,
+          });
+          if (res && res.ok) {
+            els.snifferStatus.textContent =
+              res.mode === "media" ? "Sent stream to Afflux." : "Queued in Afflux.";
+            void refresh();
+          } else {
+            els.snifferStatus.textContent =
+              (res && res.message) || "Failed to send media.";
+          }
+        } catch {
+          els.snifferStatus.textContent = "Could not reach Afflux daemon.";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
 
     li.append(info, btn);
     els.mediaList.appendChild(li);
@@ -130,14 +153,27 @@ function filteredLinks() {
 
 function updateSelectedCount() {
   const n = selectedUrls.size;
-  els.sendSelectedLinks.textContent = `Send selected (${n})`;
+  els.sendSelectedLinks.textContent =
+    n > MAX_BATCH_SUBMIT
+      ? `Send next ${MAX_BATCH_SUBMIT} (${n} selected)`
+      : `Send selected (${n})`;
   els.sendSelectedLinks.disabled = n === 0;
 }
 
 function renderLinks() {
   const rows = filteredLinks();
+  const totalPages = Math.max(1, Math.ceil(rows.length / LINKS_PAGE_SIZE));
+  if (currentLinksPage >= totalPages) currentLinksPage = totalPages - 1;
+  const start = currentLinksPage * LINKS_PAGE_SIZE;
+  const slice = rows.slice(start, start + LINKS_PAGE_SIZE);
+
+  els.linksPager.hidden = rows.length <= LINKS_PAGE_SIZE;
+  els.linksPrev.disabled = currentLinksPage <= 0;
+  els.linksNext.disabled = currentLinksPage >= totalPages - 1;
+  els.linksPageInfo.textContent = `${start + 1}–${start + slice.length} of ${rows.length}`;
+
   els.linksList.replaceChildren();
-  for (const link of rows.slice(0, 150)) {
+  for (const link of slice) {
     const li = document.createElement("li");
     li.className = "link-item";
 
@@ -296,6 +332,7 @@ els.grabLinks.addEventListener("click", async () => {
       type: "afflux:collectLinks",
     });
     grabbedLinks = (res && Array.isArray(res.links) && res.links) || [];
+    currentLinksPage = 0;
     selectedUrls.clear();
     els.batchStatus.textContent =
       grabbedLinks.length > 0
@@ -304,6 +341,7 @@ els.grabLinks.addEventListener("click", async () => {
     renderLinks();
   } catch {
     grabbedLinks = [];
+    currentLinksPage = 0;
     selectedUrls.clear();
     els.batchStatus.textContent =
       "Reload this tab after installing/updating the extension to scan links.";
@@ -317,14 +355,28 @@ els.linkFilters.addEventListener("click", (ev) => {
   const btn = ev.target && ev.target.closest("button[data-cat]");
   if (!btn) return;
   activeCategory = btn.dataset.cat || "all";
+  currentLinksPage = 0;
   for (const child of els.linkFilters.querySelectorAll("button[data-cat]")) {
     child.classList.toggle("active", child === btn);
   }
   renderLinks();
 });
 
+els.linksPrev.addEventListener("click", () => {
+  if (currentLinksPage > 0) {
+    currentLinksPage -= 1;
+    renderLinks();
+  }
+});
+
+els.linksNext.addEventListener("click", () => {
+  currentLinksPage += 1;
+  renderLinks();
+});
+
 els.selectAllLinks.addEventListener("click", () => {
-  for (const link of filteredLinks().slice(0, 100)) {
+  const start = currentLinksPage * LINKS_PAGE_SIZE;
+  for (const link of filteredLinks().slice(start, start + LINKS_PAGE_SIZE)) {
     selectedUrls.add(link.url);
   }
   renderLinks();
@@ -338,10 +390,11 @@ els.clearLinks.addEventListener("click", () => {
 els.sendSelectedLinks.addEventListener("click", async () => {
   if (selectedUrls.size === 0) return;
   els.sendSelectedLinks.disabled = true;
+  const batchUrls = [...selectedUrls].slice(0, MAX_BATCH_SUBMIT);
   els.batchStatus.hidden = false;
-  els.batchStatus.textContent = `Sending ${selectedUrls.size} link(s) to Afflux…`;
+  els.batchStatus.textContent = `Sending ${batchUrls.length} link(s) to Afflux…`;
   const byUrl = new Map(grabbedLinks.map((l) => [l.url, l]));
-  const links = [...selectedUrls].map((url) => {
+  const links = batchUrls.map((url) => {
     const row = byUrl.get(url);
     return { url, filename: row ? row.filename : null };
   });
@@ -351,11 +404,15 @@ els.sendSelectedLinks.addEventListener("click", async () => {
       links,
       referer: currentTabUrl,
     });
+    for (const url of batchUrls) selectedUrls.delete(url);
     const q = (res && res.queued) || 0;
     const f = (res && res.failed) || 0;
-    els.batchStatus.textContent =
-      f > 0 ? `Queued ${q}, failed ${f}.` : `Queued ${q} download(s) in Afflux.`;
-    selectedUrls.clear();
+    const m = (res && res.skippedManifests) || 0;
+    const parts = [`Queued ${q}`];
+    if (f > 0) parts.push(`failed ${f}`);
+    if (m > 0) parts.push(`skipped ${m} manifest(s)`);
+    if (selectedUrls.size > 0) parts.push(`${selectedUrls.size} still selected`);
+    els.batchStatus.textContent = `${parts.join(", ")}.`;
     renderLinks();
     void refresh();
   } catch {
@@ -389,6 +446,9 @@ els.sendMedia.addEventListener("click", async () => {
 
 api.runtime.onMessage.addListener((msg) => {
   if (msg && msg.type === "afflux:downloads_changed") void refresh();
+  if (msg && msg.type === "afflux:media_changed" && msg.tabId === currentTabId) {
+    void refreshMedia();
+  }
 });
 
 (async () => {

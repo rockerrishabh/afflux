@@ -8,7 +8,7 @@
 // Uses POSIX '/' paths in ZIP headers (required by Firefox XPI validation).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -146,6 +146,17 @@ const packages = [
     outName: `afflux-firefox-v${firefoxVer}.xpi`,
   },
 ];
+
+const distDir = join(root, "dist");
+for (const entry of readdirSync(distDir)) {
+  if (
+    /^afflux-chromium-v.*\.zip$/.test(entry) ||
+    /^afflux-firefox-v.*\.xpi$/.test(entry) ||
+    entry === "SHA256SUMS.txt"
+  ) {
+    rmSync(join(distDir, entry), { force: true });
+  }
+}
 
 const sums = [];
 for (const pkg of packages) {

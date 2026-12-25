@@ -119,10 +119,17 @@
   }
 
   function resolveVideoSource(video) {
-    const current = video.currentSrc || video.getAttribute("src") || "";
-    if (current) return current;
-    const source = video.querySelector("source[src]");
-    return source ? source.getAttribute("src") || "" : "";
+    const raw =
+      video.currentSrc ||
+      video.getAttribute("src") ||
+      (video.querySelector("source[src]")?.getAttribute("src") || "");
+    if (!raw) return "";
+    if (raw.startsWith("blob:") || raw.startsWith("mediasource:")) return raw;
+    try {
+      return new URL(raw, document.baseURI || location.href).href;
+    } catch {
+      return raw;
+    }
   }
 
   function ensureOverlay() {
@@ -341,7 +348,6 @@
 
   if (typeof MutationObserver !== "undefined") {
     const observer = new MutationObserver((mutations) => {
-      if (!overlayEnabled || dismissedForPage) return;
       for (const m of mutations) {
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1) continue;
