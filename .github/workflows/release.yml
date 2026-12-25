@@ -184,7 +184,7 @@ jobs:
           Categories=Network;FileTransfer;
           EOF
           chrome_nmh='{"name":"io.afflux.nmh","description":"Afflux Native Messaging Host","path":"/usr/lib/afflux/afflux-nmh","type":"stdio","allowed_origins":["chrome-extension://ofaldcikemkgclnjoeahegfohnaeoakp/"]}'
-          firefox_nmh='{"name":"io.afflux.nmh","description":"Afflux Native Messaging Host","path":"/usr/lib/afflux/afflux-nmh","type":"stdio","allowed_extensions":["io.afflux.extension"]}'
+          firefox_nmh='{"name":"io.afflux.nmh","description":"Afflux Native Messaging Host","path":"/usr/lib/afflux/afflux-nmh","type":"stdio","allowed_extensions":["{e4e3d1b1-a732-4909-b3e4-888d7a20f7de}"]}'
           for d in etc/opt/chrome etc/chromium etc/opt/edge; do
             printf '%s\n' "$chrome_nmh" > "$deb_root/$d/native-messaging-hosts/io.afflux.nmh.json"
           done
