@@ -638,6 +638,71 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// Converts an async `"Extracting…"` `Probing` job **in place** into a normal
+    /// resumable HTTP download (preserving `#id` and avoiding any `ffmpeg` requirement
+    /// for progressive muxed or direct audio tracks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_extracting_to_http(
+        &self,
+        id: u64,
+        track_url: &str,
+        filename: &str,
+        audio_only: bool,
+        headers: BTreeMap<String, String>,
+        cookies: Option<String>,
+        referer: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), CoreError> {
+        let parsed = Url::parse(track_url.trim())
+            .map_err(|_| CoreError::InvalidRequest("invalid media track URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidRequest(
+                "only http:// and https:// URLs are supported".into(),
+            ));
+        }
+        let host = parsed.host_str().unwrap_or("unknown").to_string();
+        let clean_url = sanitize_url_for_storage(parsed.as_str());
+        let safe_name = sanitize_filename(filename).unwrap_or_else(|| {
+            if audio_only {
+                "afflux-media.m4a".into()
+            } else {
+                "afflux-media.mp4".into()
+            }
+        });
+        let category = if audio_only { "Audio" } else { "Video" }.to_string();
+        let blob = AuthBlob {
+            url: parsed.to_string(),
+            headers,
+            cookies,
+            referer,
+            user_agent,
+        };
+        let has_auth_data = blob.has_sensitive_data();
+        let encrypted = self
+            .inner
+            .auth
+            .protect(id, &blob)
+            .map_err(CoreError::Internal)?;
+
+        // Release the placeholder extractor registration so `spawn_download_task` owns the slot.
+        self.inner.active.lock().await.remove(&id);
+        self.inner
+            .db
+            .promote_to_http(
+                id,
+                clean_url,
+                host,
+                safe_name,
+                category,
+                has_auth_data,
+                encrypted,
+            )
+            .await?;
+        self.emit_state(id, DownloadState::Queued, None, None);
+        self.spawn_download_task(id, false);
+        Ok(())
+    }
+
     /// Registers a tracked adaptive HLS/DASH mux job in SQLite and `active` so
     /// Desktop/CLI see live progress and can cancel it cleanly.
     pub async fn register_adaptive_job(

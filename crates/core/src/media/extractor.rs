@@ -333,18 +333,72 @@ pub const DEFAULT_LIVE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct LiveRecordRequest {
     pub stream_url: String,
+    pub audio_url: Option<String>,
     pub output_path: PathBuf,
     pub max_secs: u64,
     pub max_bytes: u64,
     pub overwrite: bool,
+    pub headers: BTreeMap<String, String>,
+    pub audio_headers: BTreeMap<String, String>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
+    pub proxy_url: Option<String>,
+}
+
+fn push_ffmpeg_input_headers(
+    args: &mut Vec<String>,
+    headers: &BTreeMap<String, String>,
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+) {
+    if let Some(ua) = user_agent
+        && !ua.contains(['\r', '\n', '\0'])
+    {
+        args.push("-user_agent".to_string());
+        args.push(ua.to_string());
+    }
+    let mut lines = Vec::new();
+    let mut has_referer = false;
+    for (k, v) in headers {
+        let name = k.trim();
+        let val = v.trim();
+        if name.is_empty()
+            || name.contains(['\r', '\n', '\0', ':'])
+            || val.contains(['\r', '\n', '\0'])
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("user-agent") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("referer") {
+            has_referer = true;
+        }
+        lines.push(format!("{name}: {val}\r\n"));
+    }
+    if !has_referer
+        && let Some(rf) = referer
+        && !rf.contains(['\r', '\n', '\0'])
+    {
+        lines.push(format!("Referer: {rf}\r\n"));
+    }
+    if !lines.is_empty() {
+        args.push("-headers".to_string());
+        args.push(lines.concat());
+    }
 }
 
 /// Builds a shell-free argv list for bounded live-stream recording using `ffmpeg`.
 /// Uses Matroska (`.mkv`) so stopping early or hitting a crash leaves a playable file.
+///
+/// NOTE: Any proxy credentials are intentionally NOT placed in argv — callers pass
+/// `http_proxy`/`https_proxy` through the child environment instead.
 pub fn build_ffmpeg_live_record_args(req: &LiveRecordRequest) -> Result<Vec<String>, CoreError> {
     let url = crate::media::validate_http_url(&req.stream_url)?;
+    let audio_url = match &req.audio_url {
+        Some(a) => Some(crate::media::validate_http_url(a)?),
+        None => None,
+    };
     let max_secs = req.max_secs.clamp(10, 24 * 60 * 60);
     let max_bytes = req.max_bytes.max(1024 * 1024);
 
@@ -352,20 +406,28 @@ pub fn build_ffmpeg_live_record_args(req: &LiveRecordRequest) -> Result<Vec<Stri
         "-hide_banner".to_string(),
         if req.overwrite { "-y" } else { "-n" }.to_string(),
     ];
-    if let Some(ua) = &req.user_agent
-        && !ua.contains(['\r', '\n'])
-    {
-        args.push("-user_agent".to_string());
-        args.push(ua.clone());
-    }
-    if let Some(rf) = &req.referer
-        && !rf.contains(['\r', '\n'])
-    {
-        args.push("-headers".to_string());
-        args.push(format!("Referer: {rf}\r\n"));
-    }
+    push_ffmpeg_input_headers(
+        &mut args,
+        &req.headers,
+        req.referer.as_deref(),
+        req.user_agent.as_deref(),
+    );
     args.push("-i".to_string());
     args.push(url.to_string());
+    if let Some(a_url) = audio_url {
+        push_ffmpeg_input_headers(
+            &mut args,
+            &req.audio_headers,
+            req.referer.as_deref(),
+            req.user_agent.as_deref(),
+        );
+        args.push("-i".to_string());
+        args.push(a_url.to_string());
+        args.push("-map".to_string());
+        args.push("0:v:0".to_string());
+        args.push("-map".to_string());
+        args.push("1:a:0".to_string());
+    }
     args.push("-c".to_string());
     args.push("copy".to_string());
     args.push("-t".to_string());
@@ -794,20 +856,35 @@ mod tests {
 
     #[test]
     fn live_record_args_enforce_caps_and_mkv_container() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Token".into(), "abc".into());
+        headers.insert("Bad\r\nHeader".into(), "evil".into());
+        let mut audio_headers = BTreeMap::new();
+        audio_headers.insert("X-Audio".into(), "xyz".into());
         let req = LiveRecordRequest {
             stream_url: "https://cdn.example.com/live/stream.m3u8".into(),
+            audio_url: Some("https://cdn.example.com/live/audio.m3u8".into()),
             output_path: PathBuf::from("/tmp/recording.mkv"),
             max_secs: DEFAULT_LIVE_MAX_SECS,
             max_bytes: DEFAULT_LIVE_MAX_BYTES,
-            overwrite: true,
+            overwrite: false,
+            headers,
+            audio_headers,
             referer: Some("https://example.com".into()),
             user_agent: Some("Afflux/0.3".into()),
+            proxy_url: Some("http://user:pass@proxy.local:8080".into()),
         };
         let argv = build_ffmpeg_live_record_args(&req).unwrap();
+        assert!(argv.contains(&"-n".to_string()));
         assert!(argv.windows(2).any(|w| w == ["-f", "matroska"]));
         assert!(argv.windows(2).any(|w| w == ["-t", "7200"]));
         assert!(argv.windows(2).any(|w| w == ["-fs", "10737418240"]));
         assert!(argv.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(argv.windows(2).any(|w| w == ["-map", "1:a:0"]));
+        assert!(argv.iter().any(|a| a.contains("X-Token: abc\r\n")));
+        assert!(argv.iter().any(|a| a.contains("X-Audio: xyz\r\n")));
+        assert!(!argv.iter().any(|a| a.contains("Bad")));
+        assert!(!argv.iter().any(|a| a.contains("pass@proxy.local")));
     }
 
     #[test]
