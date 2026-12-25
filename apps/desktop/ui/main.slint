@@ -51,41 +51,45 @@ component ActionButton inherits Rectangle {
     border-radius: 6px;
     border-width: root.ghost && !ta.has-hover ? 0px : 1px;
     border-color: !root.enabled
-        ? (root.dark ? #262b35 : #e2e5ea)
+        ? (root.dark ? #202d38 : #dce5e3)
         : root.primary
-            ? #3b82f6
+            ? (root.dark ? #5de4c7 : #0f766e)
             : root.danger
                 ? (root.dark ? #6e2b2e : #f5b8ba)
-                : (root.dark ? #323946 : #d1d5db);
+                : (root.dark ? #2b3c4b : #cbd7d4);
     background: !root.enabled
-        ? (root.ghost ? transparent : (root.dark ? #171a21 : #f1f3f5))
+        ? (root.ghost ? transparent : (root.dark ? #141d25 : #edf3f2))
         : root.primary
-            ? (ta.pressed ? #1d4ed8 : ta.has-hover ? #2563eb : #3b82f6)
+            ? (ta.pressed
+                ? (root.dark ? #3ecfb0 : #115e59)
+                : ta.has-hover
+                    ? (root.dark ? #7cebd3 : #0d9488)
+                    : (root.dark ? #5de4c7 : #0f766e))
             : root.danger
                 ? (ta.pressed ? #b91c1c : ta.has-hover ? #dc2626 : (root.dark ? #2c1a1d : #fef2f2))
                 : root.ghost
                     ? (ta.pressed
-                        ? (root.dark ? #262c38 : #e5e7eb)
+                        ? (root.dark ? #21303d : #dfe9e6)
                         : ta.has-hover
-                            ? (root.dark ? #1f242e : #eef0f3)
+                            ? (root.dark ? #19242e : #e9f1ef)
                             : transparent)
                     : (ta.pressed
-                        ? (root.dark ? #2b313e : #e5e7eb)
+                        ? (root.dark ? #263645 : #dfe9e6)
                         : ta.has-hover
-                            ? (root.dark ? #242a35 : #f3f4f6)
-                            : (root.dark ? #1c2029 : #ffffff));
+                            ? (root.dark ? #1f2e3b : #eef4f2)
+                            : (root.dark ? #1c2934 : #ffffff));
 
     Text {
         text: root.label;
         font-size: 12px;
         font-weight: root.primary ? 600 : 500;
         color: !root.enabled
-            ? (root.dark ? #525b6b : #9ca3af)
+            ? (root.dark ? #536677 : #8fa19d)
             : root.primary
-                ? #ffffff
+                ? (root.dark ? #0b1b18 : #ffffff)
                 : root.danger
                     ? (ta.has-hover ? #ffffff : (root.dark ? #f87171 : #b91c1c))
-                    : (root.dark ? #e5e7eb : #111827);
+                    : (root.dark ? #eef5f8 : #10201d);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -114,9 +118,9 @@ component SidebarItem inherits Rectangle {
     height: 32px;
     border-radius: 6px;
     background: root.active
-        ? (root.dark ? #232a36 : #e8effd)
+        ? (root.dark ? #14332c : #dff4ee)
         : ta.has-hover
-            ? (root.dark ? #1d222c : #f1f3f5)
+            ? (root.dark ? #19242e : #ecf3f1)
             : transparent;
 
     if root.active : Rectangle {
@@ -125,7 +129,7 @@ component SidebarItem inherits Rectangle {
         width: 3px;
         height: parent.height - 14px;
         border-radius: 2px;
-        background: root.dark ? #60a5fa : #2563eb;
+        background: root.dark ? #5de4c7 : #0f766e;
     }
 
     HorizontalLayout {
@@ -137,8 +141,8 @@ component SidebarItem inherits Rectangle {
             font-size: 12px;
             font-weight: root.active ? 600 : 400;
             color: root.active
-                ? (root.dark ? #f3f4f6 : #1d4ed8)
-                : (root.dark ? #9ca3af : #4b5563);
+                ? (root.dark ? #eef5f8 : #0b3d35)
+                : (root.dark ? #97adbe : #49605c);
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
@@ -148,8 +152,8 @@ component SidebarItem inherits Rectangle {
             font-size: 11px;
             font-weight: 500;
             color: root.active
-                ? (root.dark ? #93c5fd : #2563eb)
-                : (root.dark ? #6b7280 : #6b7280);
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : (root.dark ? #6a8093 : #69807b);
             vertical-alignment: center;
         }
     }
@@ -167,7 +171,7 @@ component SortHeader inherits Rectangle {
     callback clicked();
 
     height: 28px;
-    background: ta.has-hover ? (root.dark ? #1d222c : #eef0f3) : transparent;
+    background: ta.has-hover ? (root.dark ? #19242e : #e9f1ef) : transparent;
 
     HorizontalLayout {
         padding-left: 8px;
@@ -178,8 +182,8 @@ component SortHeader inherits Rectangle {
             font-size: 11px;
             font-weight: 600;
             color: root.active
-                ? (root.dark ? #60a5fa : #2563eb)
-                : (root.dark ? #8b94a5 : #6b7280);
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : (root.dark ? #8ca0b2 : #546a66);
             vertical-alignment: center;
         }
     }
@@ -198,28 +202,28 @@ component StateBadge inherits Rectangle {
     width: Math.min(96px, txt.preferred-width + 14px);
     border-radius: 10px;
     background: root.state-key == "completed"
-        ? (root.dark ? #132c1d : #dcfce7)
+        ? (root.dark ? #14332c : #dcf5ee)
         : root.state-key == "downloading" || root.state-key == "probing"
-            ? (root.dark ? #172742 : #dbeafe)
+            ? (root.dark ? #132c36 : #d9f2f0)
             : (root.state-key == "failed" || root.state-key == "remote_changed")
                 ? (root.dark ? #35181b : #fee2e2)
                 : root.state-key == "paused"
                     ? (root.dark ? #302510 : #fef3c7)
-                    : (root.dark ? #202530 : #f3f4f6);
+                    : (root.dark ? #1c2934 : #edf2f1);
 
     txt := Text {
         text: root.label;
         font-size: 10px;
         font-weight: 600;
         color: root.state-key == "completed"
-            ? (root.dark ? #4ade80 : #15803d)
+            ? (root.dark ? #5de4c7 : #0f766e)
             : root.state-key == "downloading" || root.state-key == "probing"
-                ? (root.dark ? #60a5fa : #1d4ed8)
+                ? (root.dark ? #7cebd3 : #0d9488)
                 : (root.state-key == "failed" || root.state-key == "remote_changed")
                     ? (root.dark ? #f87171 : #b91c1c)
                     : root.state-key == "paused"
                         ? (root.dark ? #fbbf24 : #b45309)
-                        : (root.dark ? #9ca3af : #4b5563);
+                        : (root.dark ? #8ca0b2 : #546a66);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -227,11 +231,12 @@ component StateBadge inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "Afflux Download Manager";
+    icon: @image-url("../../../assets/icons/afflux-128.png");
     preferred-width: 1180px;
     preferred-height: 700px;
     min-width: 860px;
     min-height: 520px;
-    background: root.dark-mode ? #111318 : #f3f4f6;
+    background: root.dark-mode ? #10161d : #f2f7f6;
 
     // Theme, density & layout state
     in-out property <bool> dark-mode: true;
@@ -348,16 +353,17 @@ export component MainWindow inherits Window {
     callback open-settings-dialog();
     callback save-settings(string, string, string, string, string, bool);
     callback install-sidecars();
+    callback remove-sidecars();
     callback check-for-updates();
 
-    // Fluent tokens
-    property <color> surface: root.dark-mode ? #181b22 : #ffffff;
-    property <color> surface-elevated: root.dark-mode ? #1f242e : #ffffff;
-    property <color> surface-subtle: root.dark-mode ? #14171d : #f8f9fb;
-    property <color> border: root.dark-mode ? #282e3a : #e5e7eb;
-    property <color> fg: root.dark-mode ? #f3f4f6 : #111827;
-    property <color> fg-muted: root.dark-mode ? #8b94a5 : #6b7280;
-    property <color> accent: root.dark-mode ? #60a5fa : #2563eb;
+    // Signal Mint tokens
+    property <color> surface: root.dark-mode ? #141d25 : #ffffff;
+    property <color> surface-elevated: root.dark-mode ? #1c2934 : #ffffff;
+    property <color> surface-subtle: root.dark-mode ? #121920 : #f4f9f8;
+    property <color> border: root.dark-mode ? #253544 : #d8e4e1;
+    property <color> fg: root.dark-mode ? #eef5f8 : #10201d;
+    property <color> fg-muted: root.dark-mode ? #8ca0b2 : #546a66;
+    property <color> accent: root.dark-mode ? #5de4c7 : #0f766e;
 
     property <bool> any-modal-open: root.show-refresh-dialog
         || root.show-settings-dialog
@@ -416,17 +422,16 @@ export component MainWindow inherits Window {
 
                     // Brand lockup
                     HorizontalLayout {
-                        padding-left: 8px;
+                        padding-left: 6px;
                         padding-right: 4px;
                         padding-top: 6px;
                         padding-bottom: 12px;
                         spacing: 8px;
-                        Rectangle {
-                            width: 10px;
-                            height: 10px;
-                            y: (parent.height - 10px) / 2;
-                            border-radius: 5px;
-                            background: root.connected ? #22c55e : #ef4444;
+                        Image {
+                            source: @image-url("../../../assets/icons/afflux-48.png");
+                            width: 24px;
+                            height: 24px;
+                            y: (parent.height - 24px) / 2;
                         }
                         Text {
                             text: "AFFLUX";
@@ -434,7 +439,15 @@ export component MainWindow inherits Window {
                             font-weight: 700;
                             letter-spacing: 1.4px;
                             color: root.fg;
+                            horizontal-stretch: 1;
                             vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            y: (parent.height - 8px) / 2;
+                            border-radius: 4px;
+                            background: root.connected ? #5de4c7 : #ef4444;
                         }
                     }
 
@@ -661,7 +674,7 @@ export component MainWindow inherits Window {
                         // Queue Table Body
                         Rectangle {
                             vertical-stretch: 1;
-                            background: root.dark-mode ? #111318 : #ffffff;
+                            background: root.dark-mode ? #10161d : #ffffff;
 
                             if root.rows.length == 0 : VerticalLayout {
                                 alignment: center;
@@ -687,11 +700,11 @@ export component MainWindow inherits Window {
                                     for row[idx] in root.rows : Rectangle {
                                         height: root.compact-mode ? 28px : 40px;
                                         background: row.selected
-                                            ? (root.dark-mode ? #1b2a44 : #eff6ff)
+                                            ? (root.dark-mode ? #14332c : #dff4ee)
                                             : row-ta.has-hover
-                                                ? (root.dark-mode ? #191d26 : #f8fafc)
+                                                ? (root.dark-mode ? #17232e : #f2f8f6)
                                                 : (Math.mod(idx, 2) == 1
-                                                    ? (root.dark-mode ? #13161c : #fbfcfd)
+                                                    ? (root.dark-mode ? #121a22 : #f8fbfa)
                                                     : transparent);
 
                                         if row.selected : Rectangle {
@@ -747,7 +760,7 @@ export component MainWindow inherits Window {
                                                 Rectangle {
                                                     height: root.compact-mode ? 12px : 14px;
                                                     border-radius: 7px;
-                                                    background: root.dark-mode ? #232936 : #e5e7eb;
+                                                    background: root.dark-mode ? #1c2934 : #dce6e4;
                                                     Rectangle {
                                                         x: 0px;
                                                         y: 0px;
@@ -755,16 +768,18 @@ export component MainWindow inherits Window {
                                                         width: parent.width * Math.clamp(row.progress_percent, 0.0, 1.0);
                                                         border-radius: 7px;
                                                         background: row.state_key == "completed"
-                                                            ? #22c55e
+                                                            ? (root.dark-mode ? #5de4c7 : #0f766e)
                                                             : (row.state_key == "failed" || row.state_key == "remote_changed")
                                                                 ? #ef4444
-                                                                : #3b82f6;
+                                                                : (root.dark-mode ? #38bdf8 : #0d9488);
                                                     }
                                                     Text {
                                                         text: row.progress_text;
                                                         font-size: 9px;
                                                         font-weight: 600;
-                                                        color: root.dark-mode ? #ffffff : #111827;
+                                                        color: root.dark-mode
+                                                            ? (row.progress_percent > 0.55 && row.state_key == "completed" ? #0b1b18 : #eef5f8)
+                                                            : #10201d;
                                                         horizontal-alignment: center;
                                                         vertical-alignment: center;
                                                     }
@@ -790,7 +805,7 @@ export component MainWindow inherits Window {
                                         Rectangle {
                                             y: parent.height - 1px;
                                             height: 1px;
-                                            background: root.dark-mode ? #1c2029 : #f0f2f5;
+                                            background: root.dark-mode ? #1a2530 : #e8f0ee;
                                         }
 
                                         row-ta := TouchArea {
@@ -902,14 +917,14 @@ export component MainWindow inherits Window {
                                     for seg in root.detail-segments : Rectangle {
                                         height: 6px;
                                         border-radius: 3px;
-                                        background: root.dark-mode ? #232936 : #e5e7eb;
+                                        background: root.dark-mode ? #1c2934 : #dce6e4;
                                         Rectangle {
                                             x: 0px;
                                             y: 0px;
                                             height: parent.height;
                                             width: parent.width * Math.clamp(seg.percent, 0.0, 1.0);
                                             border-radius: 3px;
-                                            background: seg.completed ? #22c55e : #3b82f6;
+                                            background: seg.completed ? (root.dark-mode ? #5de4c7 : #0f766e) : (root.dark-mode ? #38bdf8 : #0d9488);
                                         }
                                     }
                                 }
@@ -995,7 +1010,7 @@ export component MainWindow inherits Window {
                             border-radius: 4px;
                             border-width: 1px;
                             border-color: root.border;
-                            background: root.dark-mode ? #111318 : #f3f4f6;
+                            background: root.dark-mode ? #10161d : #eef4f2;
                             HorizontalLayout {
                                 padding: 2px;
                                 spacing: 1px;
@@ -1330,7 +1345,14 @@ export component MainWindow inherits Window {
                                 Text { text: root.settings-sidecar-summary; font-size: 11px; color: root.fg-muted; overflow: elide; }
                             }
                             ActionButton {
-                                label: root.settings-sidecars-busy ? "Installing..." : "Install / Update";
+                                label: "Remove";
+                                danger: true;
+                                dark: root.dark-mode;
+                                enabled: root.connected && !root.settings-sidecars-busy;
+                                clicked => { root.remove-sidecars(); }
+                            }
+                            ActionButton {
+                                label: root.settings-sidecars-busy ? "Working..." : "Install / Update";
                                 dark: root.dark-mode;
                                 enabled: root.connected && !root.settings-sidecars-busy;
                                 clicked => { root.install-sidecars(); }
@@ -1349,7 +1371,7 @@ export component MainWindow inherits Window {
                                     text: sc.status;
                                     font-size: 11px;
                                     font-weight: 600;
-                                    color: sc.verified ? #22c55e : #fbbf24;
+                                    color: sc.verified ? (root.dark-mode ? #5de4c7 : #0f766e) : #fbbf24;
                                     vertical-alignment: center;
                                 }
                             }
@@ -1422,11 +1444,23 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 20px;
                     spacing: 10px;
-                    Text { text: "Afflux Download Manager"; font-size: 17px; font-weight: 700; color: root.fg; }
-                    Text { text: "Version " + root.app-version + " · " + root.protocol-version-label + " · GPL-3.0-only"; font-size: 12px; color: root.accent; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Image {
+                            source: @image-url("../../../assets/icons/afflux-48.png");
+                            width: 40px;
+                            height: 40px;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Afflux Download Manager"; font-size: 17px; font-weight: 700; color: root.fg; }
+                            Text { text: "Version " + root.app-version + " · " + root.protocol-version-label + " · GPL-3.0-only"; font-size: 12px; color: root.accent; }
+                        }
+                    }
                     Rectangle { height: 1px; background: root.border; }
                     Text {
-                        text: "Desktop UI built with Slint (https://slint.dev) under GPL-3.0-only.";
+                        text: "UI built with Slint · GPL-3.0-only (https://slint.dev).";
                         font-size: 12px;
                         color: root.fg;
                         wrap: word-wrap;

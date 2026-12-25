@@ -164,7 +164,9 @@ fn main() {
         window.on_install_clicked(move || {
             let Some(win) = w.upgrade() else { return };
             win.set_busy(true);
+            win.set_progress(0.25);
             win.set_is_error(false);
+            win.set_status_text("Installing binaries and updating integrations…".into());
             let opts = InstallOptions {
                 source_dir: src.clone(),
                 register_nmh: win.get_register_nmh(),
@@ -172,19 +174,27 @@ fn main() {
                 create_shortcut: win.get_create_shortcut(),
                 dry_run: false,
             };
-            match install(&p, &opts) {
-                Ok(report) => {
-                    win.set_already_installed(true);
-                    win.set_finished(true);
-                    win.set_is_error(false);
-                    win.set_status_text(report.summary.into());
-                }
-                Err(err) => {
-                    win.set_is_error(true);
-                    win.set_status_text(err.into());
-                }
-            }
-            win.set_busy(false);
+            let p_bg = p.clone();
+            let w_bg = w.clone();
+            std::thread::spawn(move || {
+                let result = install(&p_bg, &opts);
+                let _ = w_bg.upgrade_in_event_loop(move |win| {
+                    match result {
+                        Ok(report) => {
+                            win.set_progress(1.0);
+                            win.set_already_installed(true);
+                            win.set_finished(true);
+                            win.set_is_error(false);
+                            win.set_status_text(report.summary.into());
+                        }
+                        Err(err) => {
+                            win.set_is_error(true);
+                            win.set_status_text(err.into());
+                        }
+                    }
+                    win.set_busy(false);
+                });
+            });
         });
     }
 
@@ -195,19 +205,27 @@ fn main() {
             let Some(win) = w.upgrade() else { return };
             win.set_busy(true);
             win.set_is_error(false);
-            match uninstall(&p, false) {
-                Ok(report) => {
-                    win.set_already_installed(false);
-                    win.set_finished(true);
-                    win.set_is_error(false);
-                    win.set_status_text(report.summary.into());
-                }
-                Err(err) => {
-                    win.set_is_error(true);
-                    win.set_status_text(err.into());
-                }
-            }
-            win.set_busy(false);
+            win.set_status_text("Removing Afflux binaries and integrations…".into());
+            let p_bg = p.clone();
+            let w_bg = w.clone();
+            std::thread::spawn(move || {
+                let result = uninstall(&p_bg, false);
+                let _ = w_bg.upgrade_in_event_loop(move |win| {
+                    match result {
+                        Ok(report) => {
+                            win.set_already_installed(false);
+                            win.set_finished(true);
+                            win.set_is_error(false);
+                            win.set_status_text(report.summary.into());
+                        }
+                        Err(err) => {
+                            win.set_is_error(true);
+                            win.set_status_text(err.into());
+                        }
+                    }
+                    win.set_busy(false);
+                });
+            });
         });
     }
 

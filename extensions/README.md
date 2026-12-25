@@ -23,11 +23,11 @@ Windows). No browser store listings are planned:
   queued/probing); if the handoff or probe fails, the browser download
   proceeds untouched.
 - **Versioning:** numeric-only `X.Y.Z` (extension manifests reject `-alpha.1` suffixes).
-- **YouTube handoff (v0.2):** the popup shows a **Send YouTube page to Afflux**
-  button on YouTube tabs that forwards the page URL via `enqueue_media` (protocol v3);
-  YouTube is never downloaded inside browser JS. `affluxd` currently returns
-  `extractor_unavailable` until auto-managed SHA-256-verified sidecars (`yt-dlp` +
-  `yt-dlp-ejs` + QuickJS + `ffmpeg`) are wired up.
+- **YouTube & adaptive manifest handoff (v0.2):** the popup shows a **Send YouTube page to Afflux**
+  button on YouTube tabs and forwards HLS (`.m3u8`) / DASH (`.mpd`) streams via `enqueue_media`
+  (protocol v5); YouTube is never downloaded inside browser JS. Install optional SHA-256-verified
+  sidecars (`yt-dlp` + `yt-dlp-ejs` + QuickJS + `ffmpeg`) from Desktop Settings to enable extraction
+  and adaptive muxing.
 
 ## Layout
 
@@ -35,7 +35,7 @@ Windows). No browser store listings are planned:
 extensions/
   shared/     bridge.js (NMH client), background.js (interception, media sniffer,
               state cache), content.js (floating <video> overlay + link collector),
-              popup.html/.js/.css
+              icons/ (Signal Mint PNGs), popup.html/.js/.css
   chromium/   manifest.json (MV3, pinned key), sw.js (service-worker bootstrap)
   firefox/    manifest.json (MV3, gecko.id), bootstrap.js
   build.mjs   copies shared + per-browser files into dist/<browser>/ (plain
@@ -94,7 +94,7 @@ Use `--dry-run` first to print the manifests without writing them.
 the keypair, update the manifest, reload unpacked, and re-run
 `register-nmh` with the new `--chrome-id`. Never commit the private key.
 
-## Notes / known limits (v0.1)
+## Notes / known limits (v0.2)
 
 - MV3 service workers can be terminated while idle, dropping the NMH port;
   the bridge reconnects on the next interception or popup open, and the

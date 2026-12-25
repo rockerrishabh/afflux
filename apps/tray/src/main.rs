@@ -463,20 +463,8 @@ mod win_tray {
     }
 
     fn make_icon() -> Icon {
-        let size = 16usize;
-        let mut rgba = Vec::with_capacity(size * size * 4);
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 - 7.5;
-                let dy = y as f32 - 7.5;
-                if dx * dx + dy * dy <= 49.0 {
-                    rgba.extend_from_slice(&[59, 130, 246, 255]);
-                } else {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                }
-            }
-        }
-        Icon::from_rgba(rgba, size as u32, size as u32).expect("valid icon")
+        const RGBA: &[u8] = include_bytes!("../../../assets/icons/afflux-32.rgba");
+        Icon::from_rgba(RGBA.to_vec(), 32, 32).expect("valid afflux-32.rgba icon")
     }
 
     #[allow(unsafe_code)]

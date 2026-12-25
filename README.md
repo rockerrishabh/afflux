@@ -1,6 +1,10 @@
 # Afflux
 
-> **Status: Pre-alpha, Chapters 0–7 implemented** (workspace/CI foundation, IPC protocol v3, persistence + HTTP engine, daemon/CLI/NMH/tray, Slint desktop UI, browser interception extensions, Android Ch. 6 device spike, and core HLS/DASH/extractor media engine). Auto-managed desktop media sidecars, Fluent UI redesign, tray clipboard/drop target, extension power features, per-user Slint installer, full Android Compose app + built-in browser, and BitTorrent/FTP are next.
+<p align="left">
+  <img src="assets/icons/afflux-128.png" alt="Afflux logo" width="80" height="80" />
+</p>
+
+> **Status: `v0.2.0-alpha.1` (Pre-alpha)** — Desktop app (Signal Mint Fluent UI), daemon (`affluxd`), CLI, tray helper, Native Messaging host, MV3 browser extensions (`v0.2.0` with media sniffer, `<video>` overlay, batch link grabber), adaptive HLS/DASH muxing (`ffmpeg` sidecar), per-user Slint installer (`apps/installer`), and automated release workflow (`v*` tags + Firefox AMO self-hosted signing) are live. Android Compose app + built-in browser (`v0.3`) and BitTorrent/FTP (`v0.4`) are next.
 
 Cross-platform, low-overhead download manager inspired by **IDM / 1DM / MDM (Mister Download Manager)** for **Windows, Linux, and Android**, licensed under **`GPL-3.0-only`**.
 

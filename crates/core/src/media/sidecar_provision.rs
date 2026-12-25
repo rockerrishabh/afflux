@@ -153,13 +153,21 @@ pub const fn current_platform_key() -> Option<&'static str> {
     }
 }
 
-/// Verification status for one sidecar item on disk.
+/// Verification status for one sidecar item on disk (managed and/or system PATH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarItemStatus {
     pub kind: SidecarKind,
     pub version: String,
     pub installed: bool,
     pub verified: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub system_path: Option<String>,
+    #[serde(default)]
+    pub system_version: Option<String>,
 }
 
 /// Aggregate status of the local desktop sidecar directory.
@@ -172,7 +180,143 @@ pub struct SidecarStatusReport {
     pub items: Vec<SidecarItemStatus>,
 }
 
-/// Inspects `sidecar_dir` against `manifest` without downloading or executing anything.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window_tokio(cmd: &mut Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn find_on_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            if !name.ends_with(".exe") {
+                let with_exe = dir.join(format!("{name}.exe"));
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks read-only whether a matching tool exists on `PATH` without executing it.
+///
+/// Afflux only executes SHA-256-verified managed binaries under `sidecar_dir`, so
+/// PATH presence is purely informational and never triggers a subprocess probe.
+fn detect_system_sidecar(kind: SidecarKind) -> (Option<String>, Option<String>) {
+    let names: &[&str] = match kind {
+        SidecarKind::YtDlp => &["yt-dlp"],
+        SidecarKind::Ffmpeg => &["ffmpeg"],
+        SidecarKind::QuickJs => &["qjs", "quickjs"],
+        SidecarKind::YtDlpEjs => return (None, None),
+    };
+    let Some(path) = find_on_path(names) else {
+        return (None, None);
+    };
+    (Some(path.to_string_lossy().into_owned()), None)
+}
+
+fn acquire_sidecar_lock(sidecar_dir: &Path) -> Result<std::fs::File, CoreError> {
+    let lock_path = sidecar_dir.join(".afflux.sidecar.lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .and_then(|f| {
+            f.try_lock().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another sidecar operation is already running",
+                )
+            })?;
+            Ok(f)
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                CoreError::EngineLocked(lock_path.to_string_lossy().into_owned())
+            } else {
+                CoreError::from_io(e)
+            }
+        })
+}
+
+/// Removes only Afflux-managed sidecar artifacts and the local manifest from
+/// `sidecar_dir`, holding `.afflux.sidecar.lock` to avoid racing with an install.
+/// Never touches unrelated files, `.staging`, or system `PATH` tools.
+pub fn remove_sidecars(
+    sidecar_dir: &Path,
+    upstream: &UpstreamSidecarManifest,
+    platform: Option<&str>,
+) -> Result<SidecarStatusReport, CoreError> {
+    if sidecar_dir.is_dir() {
+        let _lock = acquire_sidecar_lock(sidecar_dir)?;
+        let mut errors = Vec::new();
+        let mut candidate_rel_paths: BTreeSet<String> = BTreeSet::new();
+        candidate_rel_paths.insert(LOCAL_MANIFEST_FILENAME.to_string());
+        if let Some(plat) = platform {
+            for art in upstream.artifacts_for_platform(plat) {
+                if is_safe_rel_path(&art.install_rel_path) {
+                    candidate_rel_paths.insert(art.install_rel_path.clone());
+                }
+            }
+        }
+        if let Ok(local) = load_local_manifest(sidecar_dir) {
+            for entry in &local.entries {
+                if is_safe_rel_path(&entry.rel_path) {
+                    candidate_rel_paths.insert(entry.rel_path.clone());
+                }
+            }
+        }
+
+        let mut parent_dirs = BTreeSet::new();
+        for rel in candidate_rel_paths {
+            let path = sidecar_dir.join(&rel);
+            if let Some(parent) = path.parent()
+                && parent != sidecar_dir
+            {
+                parent_dirs.insert(parent.to_path_buf());
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{rel}: {e}")),
+            }
+        }
+
+        // Remove empty managed subdirectories (deepest first); ignore non-empty errors.
+        let mut dirs: Vec<PathBuf> = parent_dirs.into_iter().collect();
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for dir in dirs {
+            let _ = std::fs::remove_dir(&dir);
+        }
+
+        if !errors.is_empty() {
+            return Err(CoreError::Internal(format!(
+                "failed to remove managed sidecar files: {}",
+                errors.join("; ")
+            )));
+        }
+    }
+    Ok(inspect_sidecar_status(sidecar_dir, upstream, platform))
+}
+
+/// Inspects `sidecar_dir` against `manifest` (and checks system PATH read-only).
 pub fn inspect_sidecar_status(
     sidecar_dir: &Path,
     upstream: &UpstreamSidecarManifest,
@@ -199,25 +343,36 @@ pub fn inspect_sidecar_status(
     for art in artifacts {
         let path = sidecar_dir.join(&art.install_rel_path);
         let installed = path.is_file();
+        let local_entry = local_manifest.as_ref().and_then(|lm| lm.entry(art.kind));
+        let installed_version = installed
+            .then(|| local_entry.map(|e| e.version.clone()))
+            .flatten();
         let verified = installed
             && manifest_matches
-            && local_manifest
-                .as_ref()
-                .and_then(|lm| lm.entry(art.kind))
-                .is_some_and(|e| {
-                    e.version == art.version
-                        && e.rel_path == art.install_rel_path
-                        && file_sha256_hex(&path)
-                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(&e.sha256_hex))
-                });
+            && local_entry.is_some_and(|e| {
+                e.version == art.version
+                    && e.rel_path == art.install_rel_path
+                    && file_sha256_hex(&path)
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(&e.sha256_hex))
+            });
+        let update_available = installed
+            && !verified
+            && installed_version
+                .as_deref()
+                .is_some_and(|v| v != art.version);
         if !verified {
             all_ready = false;
         }
+        let (system_path, system_version) = detect_system_sidecar(art.kind);
         items.push(SidecarItemStatus {
             kind: art.kind,
             version: art.version.clone(),
             installed,
             verified,
+            installed_version,
+            update_available,
+            system_path,
+            system_version,
         });
     }
 
@@ -267,29 +422,7 @@ pub async fn install_sidecars(
     fs::create_dir_all(sidecar_dir).await?;
     // Serialize concurrent installs so two requests never share/delete `.staging`
     // or interleave writes against the live bundle.
-    let lock_path = sidecar_dir.join(".afflux.sidecar.lock");
-    let _lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .and_then(|f| {
-            f.try_lock().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "another sidecar install is already running",
-                )
-            })?;
-            Ok(f)
-        })
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                CoreError::EngineLocked(lock_path.to_string_lossy().into_owned())
-            } else {
-                CoreError::from_io(e)
-            }
-        })?;
+    let _lock_file = acquire_sidecar_lock(sidecar_dir)?;
 
     let staging = sidecar_dir.join(".staging");
     let ready_dir = staging.join("ready");
@@ -460,6 +593,7 @@ async fn run_yt_dlp_json(
 
     let args = build_yt_dlp_info_args(url, opts, Some(&qjs_path), playlist)?;
     let mut cmd = Command::new(&yt_dlp_path);
+    apply_no_window_tokio(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -597,6 +731,7 @@ pub async fn run_ffmpeg_mux(mgr: &SidecarManager, req: &MuxRequest) -> Result<()
     let ffmpeg_path = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
     let args = build_ffmpeg_mux_args(req)?;
     let mut cmd = Command::new(&ffmpeg_path);
+    apply_no_window_tokio(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1316,7 +1451,9 @@ async fn terminate_process_tree(pid: Option<u32>) {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let taskkill = PathBuf::from(root).join("System32").join("taskkill.exe");
         if taskkill.is_file() {
-            let _ = Command::new(taskkill)
+            let mut cmd = Command::new(taskkill);
+            apply_no_window_tokio(&mut cmd);
+            let _ = cmd
                 .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1337,7 +1474,9 @@ async fn terminate_process_tree(pid: Option<u32>) {
 
 async fn extract_with_os_tar(archive: &Path, dest: &Path) -> Result<(), CoreError> {
     let tar_path = system_tar_path()?;
-    let status = Command::new(tar_path)
+    let mut cmd = Command::new(tar_path);
+    apply_no_window_tokio(&mut cmd);
+    let status = cmd
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -1443,6 +1582,32 @@ mod tests {
         assert!(!report.ready);
         assert_eq!(report.items.len(), 4);
         assert!(report.items.iter().all(|i| !i.installed && !i.verified));
+    }
+
+    #[test]
+    fn remove_sidecars_cleans_only_managed_artifacts_and_preserves_other_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = UpstreamSidecarManifest::embedded().unwrap();
+        let empty = remove_sidecars(tmp.path(), &manifest, Some("windows-x86_64")).unwrap();
+        assert!(!empty.ready);
+
+        let art = manifest
+            .artifacts_for_platform("windows-x86_64")
+            .into_iter()
+            .find(|a| a.kind == SidecarKind::YtDlp)
+            .unwrap();
+        let managed = tmp.path().join(&art.install_rel_path);
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"stub").unwrap();
+        std::fs::write(tmp.path().join(LOCAL_MANIFEST_FILENAME), b"{}").unwrap();
+        let unrelated = tmp.path().join("keep.txt");
+        std::fs::write(&unrelated, b"user-file").unwrap();
+
+        let after = remove_sidecars(tmp.path(), &manifest, Some("windows-x86_64")).unwrap();
+        assert!(!after.ready);
+        assert!(!managed.exists());
+        assert!(!tmp.path().join(LOCAL_MANIFEST_FILENAME).exists());
+        assert!(unrelated.is_file());
     }
 
     #[test]

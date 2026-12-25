@@ -106,6 +106,7 @@ enum UiCmd {
     FetchSettings,
     SaveSettings(DaemonSettings),
     InstallSidecars,
+    RemoveSidecars,
     CheckForUpdates,
     ExtractMedia(String),
 }
@@ -684,6 +685,19 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        window.on_remove_sidecars(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_settings_sidecars_busy(true);
+                win.set_settings_sidecar_summary("Removing Afflux-managed sidecars...".into());
+                if !enqueue(&tx, UiCmd::RemoveSidecars, Some(&win)) {
+                    win.set_settings_sidecars_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
         window.on_check_for_updates(move || {
             if let Some(win) = w.upgrade() {
                 win.set_settings_update_status("Checking GitHub Releases...".into());
@@ -1179,17 +1193,35 @@ async fn ipc_worker(
                                     let items: Vec<SidecarRow> = sc
                                         .items
                                         .into_iter()
-                                        .map(|it| SidecarRow {
-                                            name: it.kind.into(),
-                                            version: it.version.into(),
-                                            status: if it.verified {
+                                        .map(|it| {
+                                            let version = if let Some(sys_v) = &it.system_version {
+                                                format!("{} (system: {})", it.version, sys_v)
+                                            } else if let Some(iv) = &it.installed_version {
+                                                if iv != &it.version {
+                                                    format!("{} → {}", iv, it.version)
+                                                } else {
+                                                    it.version.clone()
+                                                }
+                                            } else {
+                                                it.version.clone()
+                                            };
+                                            let status = if it.verified {
                                                 "Verified".into()
+                                            } else if it.update_available {
+                                                "Update available".into()
                                             } else if it.installed {
                                                 "Outdated / Unverified".into()
+                                            } else if it.system_path.is_some() {
+                                                "On PATH (unverified)".into()
                                             } else {
                                                 "Missing".into()
-                                            },
-                                            verified: it.verified,
+                                            };
+                                            SidecarRow {
+                                                name: it.kind.into(),
+                                                version: version.into(),
+                                                status,
+                                                verified: it.verified,
+                                            }
                                         })
                                         .collect();
                                     update_ui(&weak, move |win| {
@@ -1494,6 +1526,15 @@ async fn ipc_worker(
                         }
                         UiCmd::InstallSidecars => {
                             sidecar_req_id = send_req(&mut writer, &mut next_id, Command::InstallSidecars).await;
+                            if sidecar_req_id.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_settings_sidecars_busy(false);
+                                    win.set_settings_sidecar_summary("Failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::RemoveSidecars => {
+                            sidecar_req_id = send_req(&mut writer, &mut next_id, Command::RemoveSidecars).await;
                             if sidecar_req_id.is_none() {
                                 update_ui(&weak, |win| {
                                     win.set_settings_sidecars_busy(false);
