@@ -269,6 +269,7 @@ fn add_url_command(url: String) -> Command {
         expected_checksum: None,
         speed_limit_bps: 0,
         category: None,
+        queue_id: None,
         priority: 0,
         headers: BTreeMap::new(),
         cookies: None,

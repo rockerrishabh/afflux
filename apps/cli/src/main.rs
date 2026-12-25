@@ -1,8 +1,9 @@
 use afflux_ipc::{
-    AddDownloadRequest, AddMediaDownloadRequest, ChecksumSpec, ClientKind, Command,
+    AddDownloadRequest, AddMediaDownloadRequest, CategoryInfo, ChecksumSpec, ClientKind, Command,
     DEFAULT_MAX_FRAME_SIZE, DownloadState, EnqueueMediaRequest, Envelope, HandshakeRequest,
-    IpcStream, ListDownloadsRequest, MediaInfoView, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
-    ResponsePayload, default_endpoint, read_json, write_json,
+    IpcStream, ListDownloadsRequest, MediaInfoView, PROTOCOL_VERSION, PostActionSpec,
+    RefreshDownloadUrlRequest, ResponsePayload, ScheduleEndActionSpec, ScheduleStartActionSpec,
+    UpsertQueueRequest, UpsertScheduleRequest, default_endpoint, read_json, write_json,
 };
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -51,7 +52,13 @@ enum Cmd {
         /// Optional category override (e.g. Video, Audio, Compressed).
         #[arg(long)]
         category: Option<String>,
-        /// Queue priority (higher starts sooner on restart).
+        /// Target queue ID (defaults to Main Queue = 1).
+        #[arg(long)]
+        queue: Option<u64>,
+        /// Post-download action: none, open_file, open_folder, notify, sleep, or shutdown.
+        #[arg(long)]
+        post_action: Option<String>,
+        /// Queue priority (higher starts sooner).
         #[arg(long, default_value_t = 0)]
         priority: i32,
         #[arg(long)]
@@ -61,7 +68,7 @@ enum Cmd {
         #[arg(long)]
         user_agent: Option<String>,
     },
-    /// List downloads (paginated, filterable by state/category/search).
+    /// List downloads (paginated, filterable by state/category/queue/search).
     List {
         #[arg(long)]
         cursor: Option<u64>,
@@ -71,6 +78,8 @@ enum Cmd {
         state: Option<String>,
         #[arg(long)]
         category: Option<String>,
+        #[arg(long)]
+        queue: Option<u64>,
         #[arg(long)]
         search: Option<String>,
     },
@@ -127,6 +136,32 @@ enum Cmd {
     PauseAll,
     /// Resume all paused downloads.
     ResumeAll,
+    /// Manage named download queues.
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
+    /// Manage time-window download schedules.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// Manage download categories and destination folders.
+    Category {
+        #[command(subcommand)]
+        action: CategoryAction,
+    },
+    /// Store or delete a credentialed proxy URL in the OS keyring (never plaintext).
+    ProxySecret {
+        /// Proxy URL with optional credentials, or omit with --clear to remove.
+        url: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Inspect non-sensitive proxy configuration status.
+    ProxyStatus,
+    /// Cancel any active 30s sleep/shutdown post-download countdown.
+    CancelPower,
     /// Gracefully shut down affluxd.
     Shutdown,
     /// Inspect or install SHA-256-verified media sidecars (yt-dlp + yt-dlp-ejs + QuickJS + ffmpeg).
@@ -153,6 +188,82 @@ enum Cmd {
         firefox_id: Option<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueAction {
+    List,
+    Upsert {
+        #[arg(long)]
+        id: Option<u64>,
+        name: String,
+        #[arg(long, default_value_t = 3)]
+        max_concurrent: u32,
+        #[arg(long, default_value_t = 0)]
+        speed_limit: u64,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long)]
+        post_action: Option<String>,
+    },
+    Delete {
+        id: u64,
+    },
+    Move {
+        download_id: u64,
+        queue_id: u64,
+    },
+    Pause {
+        queue_id: u64,
+    },
+    Resume {
+        queue_id: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    List,
+    Upsert {
+        #[arg(long)]
+        id: Option<u64>,
+        #[arg(long)]
+        queue_id: Option<u64>,
+        name: String,
+        /// Start time as HH:MM (24-hour local time).
+        #[arg(long)]
+        start: String,
+        /// End time as HH:MM (24-hour local time).
+        #[arg(long)]
+        end: String,
+        /// Bitmask Mon=1..Sun=64 (default 127 = every day).
+        #[arg(long, default_value_t = 127)]
+        days_mask: u8,
+        #[arg(long, default_value_t = 0)]
+        speed_limit: u64,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+    },
+    Delete {
+        id: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CategoryAction {
+    List,
+    Upsert {
+        name: String,
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        extensions: String,
+        #[arg(long)]
+        queue_id: Option<u64>,
+    },
+    Delete {
+        name: String,
     },
 }
 
@@ -435,6 +546,8 @@ async fn main() {
             checksum,
             speed_limit,
             category,
+            queue,
+            post_action,
             priority,
             cookie,
             referer,
@@ -450,6 +563,16 @@ async fn main() {
                 },
                 None => None,
             };
+            let post_action = match post_action {
+                Some(raw) => match parse_post_action(&raw) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
             Command::AddDownload(AddDownloadRequest {
                 url,
                 // Resolve against the CLI's working directory, not the daemon's:
@@ -458,10 +581,11 @@ async fn main() {
                 filename,
                 connections,
                 overwrite_mode: None,
-                post_action: None,
+                post_action,
                 expected_checksum,
                 speed_limit_bps: speed_limit,
                 category,
+                queue_id: queue,
                 priority,
                 headers: BTreeMap::new(),
                 cookies: cookie,
@@ -474,6 +598,7 @@ async fn main() {
             limit,
             state,
             category,
+            queue,
             search,
         } => {
             let filter = match state {
@@ -491,6 +616,7 @@ async fn main() {
                 limit: Some(limit),
                 filter,
                 category,
+                queue_id: queue,
                 search,
             })
         }
@@ -545,6 +671,114 @@ async fn main() {
         }),
         Cmd::PauseAll => Command::PauseAll,
         Cmd::ResumeAll => Command::ResumeAll,
+        Cmd::Queue { action } => match action {
+            QueueAction::List => Command::ListQueues,
+            QueueAction::Upsert {
+                id,
+                name,
+                max_concurrent,
+                speed_limit,
+                enabled,
+                post_action,
+            } => {
+                let post_action = match post_action {
+                    Some(raw) => match parse_post_action(&raw) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => None,
+                };
+                Command::UpsertQueue(UpsertQueueRequest {
+                    id,
+                    name,
+                    max_concurrent,
+                    speed_limit_bps: speed_limit,
+                    enabled,
+                    post_action,
+                })
+            }
+            QueueAction::Delete { id } => Command::DeleteQueue { id },
+            QueueAction::Move {
+                download_id,
+                queue_id,
+            } => Command::MoveToQueue {
+                id: download_id,
+                queue_id,
+            },
+            QueueAction::Pause { queue_id } => Command::PauseQueue { queue_id },
+            QueueAction::Resume { queue_id } => Command::ResumeQueue { queue_id },
+        },
+        Cmd::Schedule { action } => match action {
+            ScheduleAction::List => Command::ListSchedules,
+            ScheduleAction::Upsert {
+                id,
+                queue_id,
+                name,
+                start,
+                end,
+                days_mask,
+                speed_limit,
+                enabled,
+            } => {
+                let start_minute = match parse_hhmm(&start) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
+                let end_minute = match parse_hhmm(&end) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
+                Command::UpsertSchedule(UpsertScheduleRequest {
+                    id,
+                    queue_id,
+                    name,
+                    enabled,
+                    start_minute,
+                    end_minute,
+                    days_mask,
+                    speed_limit_bps: speed_limit,
+                    action_on_start: ScheduleStartActionSpec::Resume,
+                    action_on_end: ScheduleEndActionSpec::Pause,
+                })
+            }
+            ScheduleAction::Delete { id } => Command::DeleteSchedule { id },
+        },
+        Cmd::Category { action } => match action {
+            CategoryAction::List => Command::ListCategories,
+            CategoryAction::Upsert {
+                name,
+                output_dir,
+                extensions,
+                queue_id,
+            } => Command::UpsertCategory(CategoryInfo {
+                name,
+                output_dir: output_dir.map(|p| absolutize_path(p).to_string_lossy().into_owned()),
+                extensions,
+                queue_id,
+            }),
+            CategoryAction::Delete { name } => Command::DeleteCategory { name },
+        },
+        Cmd::ProxySecret { url, clear } => {
+            if clear {
+                Command::SetProxySecret { proxy_url: None }
+            } else if let Some(u) = url {
+                Command::SetProxySecret { proxy_url: Some(u) }
+            } else {
+                eprintln!("provide a proxy URL or pass --clear");
+                std::process::exit(2);
+            }
+        }
+        Cmd::ProxyStatus => Command::GetProxyStatus,
+        Cmd::CancelPower => Command::CancelPowerAction,
         Cmd::Shutdown => Command::Shutdown,
         Cmd::Sidecars { action } => match action {
             SidecarAction::Status => Command::GetSidecarStatus,
@@ -641,6 +875,36 @@ async fn main() {
         ResponsePayload::Settings(cfg) => {
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
         }
+        ResponsePayload::Queue(q) => {
+            println!("{}", serde_json::to_string_pretty(&q).unwrap_or_default());
+        }
+        ResponsePayload::QueueList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::Schedule(s) => {
+            println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        }
+        ResponsePayload::ScheduleList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::Category(c) => {
+            println!("{}", serde_json::to_string_pretty(&c).unwrap_or_default());
+        }
+        ResponsePayload::CategoryList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::ProxyStatus(st) => {
+            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        }
         ResponsePayload::SidecarStatus(st) => {
             println!(
                 "sidecars ready={} (platform={}, pair={})",
@@ -678,6 +942,37 @@ async fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn parse_post_action(raw: &str) -> Result<PostActionSpec, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(PostActionSpec::None),
+        "open_file" | "open-file" | "open" => Ok(PostActionSpec::OpenFile),
+        "open_folder" | "open-folder" | "folder" => Ok(PostActionSpec::OpenFolder),
+        "notify" => Ok(PostActionSpec::Notify),
+        "sleep" => Ok(PostActionSpec::Sleep),
+        "shutdown" => Ok(PostActionSpec::Shutdown),
+        other => Err(format!(
+            "unknown post-action '{other}' (expected none, open_file, open_folder, notify, sleep, shutdown)"
+        )),
+    }
+}
+
+fn parse_hhmm(raw: &str) -> Result<u16, String> {
+    let (h_str, m_str) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| format!("invalid time '{raw}' (expected HH:MM)"))?;
+    let h: u16 = h_str
+        .parse()
+        .map_err(|_| format!("invalid hour in '{raw}'"))?;
+    let m: u16 = m_str
+        .parse()
+        .map_err(|_| format!("invalid minute in '{raw}'"))?;
+    if h >= 24 || m >= 60 {
+        return Err(format!("time '{raw}' out of range (00:00..23:59)"));
+    }
+    Ok(h * 60 + m)
 }
 
 #[cfg(test)]

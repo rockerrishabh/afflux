@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 5 when desktop/CLI-only `AddMediaDownload` (adaptive HLS/DASH muxing)
-/// was added: a v4 daemon must reject the handshake with `VersionMismatch`.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// Bumped to 6 when typed queues, schedules, categories, post-download actions,
+/// keyring proxy commands, and power-action countdown events were added.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -74,6 +74,136 @@ pub enum ChecksumSpec {
     Md5(String),
 }
 
+/// Typed post-download action accepted from trusted Desktop/CLI clients only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PostActionSpec {
+    #[default]
+    None,
+    OpenFile,
+    OpenFolder,
+    Notify,
+    Sleep,
+    Shutdown,
+    Command {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleStartActionSpec {
+    #[default]
+    Resume,
+    SpeedLimit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleEndActionSpec {
+    #[default]
+    Pause,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueInfo {
+    pub id: u64,
+    pub name: String,
+    pub max_concurrent: u32,
+    pub speed_limit_bps: u64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub post_action: Option<PostActionSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertQueueRequest {
+    #[serde(default)]
+    pub id: Option<u64>,
+    pub name: String,
+    pub max_concurrent: u32,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub post_action: Option<PostActionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleInfo {
+    pub id: u64,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
+    pub name: String,
+    pub enabled: bool,
+    pub start_minute: u16,
+    pub end_minute: u16,
+    pub days_mask: u8,
+    pub speed_limit_bps: u64,
+    pub action_on_start: ScheduleStartActionSpec,
+    pub action_on_end: ScheduleEndActionSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertScheduleRequest {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub start_minute: u16,
+    pub end_minute: u16,
+    #[serde(default = "default_all_days")]
+    pub days_mask: u8,
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    #[serde(default)]
+    pub action_on_start: ScheduleStartActionSpec,
+    #[serde(default)]
+    pub action_on_end: ScheduleEndActionSpec,
+}
+
+fn default_all_days() -> u8 {
+    127
+}
+
+fn default_max_per_host() -> u32 {
+    4
+}
+
+fn default_queue_id() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryInfo {
+    pub name: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub extensions: String,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
+}
+
+/// Non-sensitive proxy status returned to trusted Desktop/CLI clients (never exposes password).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatusInfo {
+    pub configured_in_keyring: bool,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub has_credentials: bool,
+    pub restart_required: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddDownloadRequest {
     pub url: String,
@@ -86,13 +216,15 @@ pub struct AddDownloadRequest {
     #[serde(default)]
     pub overwrite_mode: Option<OverwriteMode>,
     #[serde(default)]
-    pub post_action: Option<String>,
+    pub post_action: Option<PostActionSpec>,
     #[serde(default)]
     pub expected_checksum: Option<ChecksumSpec>,
     #[serde(default)]
     pub speed_limit_bps: u64,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -173,6 +305,8 @@ pub struct ListDownloadsRequest {
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
+    pub queue_id: Option<u64>,
+    #[serde(default)]
     pub search: Option<String>,
 }
 
@@ -228,6 +362,37 @@ pub enum Command {
     GetDaemonStatus,
     GetSettings,
     UpdateSettings(DaemonSettings),
+    ListQueues,
+    UpsertQueue(UpsertQueueRequest),
+    DeleteQueue {
+        id: u64,
+    },
+    MoveToQueue {
+        id: u64,
+        queue_id: u64,
+    },
+    PauseQueue {
+        queue_id: u64,
+    },
+    ResumeQueue {
+        queue_id: u64,
+    },
+    ListSchedules,
+    UpsertSchedule(UpsertScheduleRequest),
+    DeleteSchedule {
+        id: u64,
+    },
+    ListCategories,
+    UpsertCategory(CategoryInfo),
+    DeleteCategory {
+        name: String,
+    },
+    SetProxySecret {
+        #[serde(default)]
+        proxy_url: Option<String>,
+    },
+    GetProxyStatus,
+    CancelPowerAction,
     SubscribeEvents,
     Shutdown,
 }
@@ -256,6 +421,8 @@ pub struct DaemonSettings {
     #[serde(default)]
     pub proxy_url: Option<String>,
     pub max_concurrent: u32,
+    #[serde(default = "default_max_per_host")]
+    pub max_per_host: u32,
     pub default_connections: u8,
     #[serde(default = "default_true")]
     pub check_updates_enabled: bool,
@@ -361,6 +528,7 @@ pub fn sanitize_browser_add_request(mut req: AddDownloadRequest) -> AddDownloadR
     req.expected_checksum = None;
     req.speed_limit_bps = 0;
     req.category = None;
+    req.queue_id = None;
     req.priority = 0;
     req.filename = req.filename.as_deref().and_then(sanitize_filename_hint);
     req
@@ -469,6 +637,10 @@ pub struct DownloadInfo {
     pub segments: Vec<SegmentInfo>,
     #[serde(default)]
     pub category: String,
+    #[serde(default = "default_queue_id")]
+    pub queue_id: u64,
+    #[serde(default)]
+    pub post_action: Option<PostActionSpec>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -574,6 +746,12 @@ pub enum DownloadEvent {
     Removed {
         id: u64,
     },
+    /// Mandatory 30s cancellable countdown emitted before a Sleep/Shutdown post-action.
+    PowerCountdown {
+        id: u64,
+        action: String,
+        seconds: u64,
+    },
     /// Emitted when a subscriber's bounded broadcast queue lags and drops events;
     /// clients should refresh their view via paginated `ListDownloads`.
     ResyncRequired {
@@ -651,6 +829,7 @@ impl From<&DownloadEvent> for BrowserEvent {
             },
             DownloadEvent::Warning { id, .. } => Self::Warning { id: *id },
             DownloadEvent::Removed { id } => Self::Removed { id: *id },
+            DownloadEvent::PowerCountdown { id, .. } => Self::Warning { id: *id },
             DownloadEvent::ResyncRequired { skipped } => Self::ResyncRequired { skipped: *skipped },
         }
     }
@@ -661,13 +840,20 @@ impl From<&DownloadEvent> for BrowserEvent {
 pub enum ResponsePayload {
     Handshake(HandshakeResponse),
     Pong,
-    Download(DownloadInfo),
+    Download(Box<DownloadInfo>),
     DownloadList {
         downloads: Vec<DownloadInfo>,
         next_cursor: Option<u64>,
     },
     DaemonStatus(DaemonStatus),
     Settings(DaemonSettings),
+    Queue(QueueInfo),
+    QueueList(Vec<QueueInfo>),
+    Schedule(ScheduleInfo),
+    ScheduleList(Vec<ScheduleInfo>),
+    Category(CategoryInfo),
+    CategoryList(Vec<CategoryInfo>),
+    ProxyStatus(ProxyStatusInfo),
     SidecarStatus(MediaSidecarStatus),
     UpdateCheck(UpdateCheckInfo),
     MediaInfo(MediaInfoView),
@@ -712,7 +898,9 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
         match payload {
             ResponsePayload::Handshake(hs) => Self::Handshake(hs.clone()),
             ResponsePayload::Pong => Self::Pong,
-            ResponsePayload::Download(info) => Self::Download(BrowserDownloadView::from(info)),
+            ResponsePayload::Download(info) => {
+                Self::Download(BrowserDownloadView::from(info.as_ref()))
+            }
             ResponsePayload::DownloadList {
                 downloads,
                 next_cursor,
@@ -722,6 +910,13 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
             },
             ResponsePayload::DaemonStatus(_)
             | ResponsePayload::Settings(_)
+            | ResponsePayload::Queue(_)
+            | ResponsePayload::QueueList(_)
+            | ResponsePayload::Schedule(_)
+            | ResponsePayload::ScheduleList(_)
+            | ResponsePayload::Category(_)
+            | ResponsePayload::CategoryList(_)
+            | ResponsePayload::ProxyStatus(_)
             | ResponsePayload::SidecarStatus(_)
             | ResponsePayload::UpdateCheck(_)
             | ResponsePayload::MediaInfo(_) => {
@@ -860,6 +1055,25 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::ListQueues));
+        assert!(!is_allowed_for_nmh(&Command::DeleteQueue { id: 2 }));
+        assert!(!is_allowed_for_nmh(&Command::MoveToQueue {
+            id: 1,
+            queue_id: 2
+        }));
+        assert!(!is_allowed_for_nmh(&Command::PauseQueue { queue_id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::ResumeQueue { queue_id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::ListSchedules));
+        assert!(!is_allowed_for_nmh(&Command::DeleteSchedule { id: 1 }));
+        assert!(!is_allowed_for_nmh(&Command::ListCategories));
+        assert!(!is_allowed_for_nmh(&Command::DeleteCategory {
+            name: "Video".into()
+        }));
+        assert!(!is_allowed_for_nmh(&Command::SetProxySecret {
+            proxy_url: None
+        }));
+        assert!(!is_allowed_for_nmh(&Command::GetProxyStatus));
+        assert!(!is_allowed_for_nmh(&Command::CancelPowerAction));
         assert!(!is_allowed_for_nmh(&Command::RemoveDownload {
             id: 1,
             delete_file: true
@@ -885,10 +1099,11 @@ mod tests {
             filename: Some("../../evil/file:name?.zip".into()),
             connections: Some(4),
             overwrite_mode: Some(OverwriteMode::Overwrite),
-            post_action: Some("shutdown".into()),
+            post_action: Some(PostActionSpec::Shutdown),
             expected_checksum: Some(ChecksumSpec::Sha256("a".repeat(64))),
             speed_limit_bps: 1024,
             category: Some("Video".into()),
+            queue_id: Some(2),
             priority: 5,
             headers: BTreeMap::new(),
             cookies: Some("sid=secret".into()),
@@ -902,6 +1117,7 @@ mod tests {
         assert_eq!(clean.expected_checksum, None);
         assert_eq!(clean.speed_limit_bps, 0);
         assert_eq!(clean.category, None);
+        assert_eq!(clean.queue_id, None);
         assert_eq!(clean.priority, 0);
         assert_eq!(clean.filename.as_deref(), Some("file_name_.zip"));
     }
@@ -926,6 +1142,8 @@ mod tests {
             error: Some("internal path /secret".into()),
             segments: vec![],
             category: "Compressed".into(),
+            queue_id: 1,
+            post_action: None,
             priority: 0,
             output_dir: "/secret/dir".into(),
             final_path: Some("/secret/dir/archive.tar.zst".into()),

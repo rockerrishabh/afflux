@@ -9,16 +9,21 @@ use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
 };
 use afflux_core::{
-    AddDownloadOptions, ControlSignal, CoreError, DbDurability, DownloadEngine, DownloadRecord,
-    DownloadState as CoreState, EngineConfig, EngineEvent, ErrorCode as CoreErrorCode,
-    RefreshLinkRequest, redact_urls_in_text,
+    AddDownloadOptions, CategoryRecord, ControlSignal, CoreError, DbDurability, DownloadEngine,
+    DownloadRecord, DownloadState as CoreState, EngineConfig, EngineEvent,
+    ErrorCode as CoreErrorCode, OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction,
+    PowerExecutor, QueueRecord, RefreshLinkRequest, ScheduleEndAction, ScheduleRecord,
+    ScheduleStartAction, SlotScheduler, current_local_weekday_minute, delete_os_proxy_secret,
+    execute_non_power_action, is_schedule_active, load_os_proxy_secret, redact_urls_in_text,
+    save_os_proxy_secret,
 };
 use afflux_ipc::{
-    ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus, DownloadEvent,
-    DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream,
-    MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView, PROTOCOL_VERSION,
-    ResponsePayload, SegmentInfo, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh, read_json,
-    sanitize_browser_add_request, write_json,
+    CategoryInfo, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus,
+    DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse,
+    IpcListener, IpcStream, MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView,
+    PROTOCOL_VERSION, PostActionSpec, ProxyStatusInfo, QueueInfo, ResponsePayload,
+    ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec, SegmentInfo, UpdateCheckInfo,
+    default_endpoint, is_allowed_for_nmh, read_json, sanitize_browser_add_request, write_json,
 };
 
 const UPDATE_REPO: &str = "rockerrishabh/afflux";
@@ -190,6 +195,17 @@ fn proxy_has_credentials(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
+fn validate_proxy_url_allow_creds(raw: &str) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|_| "proxy URL is not parseable".to_string())?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err("proxy URL scheme must be http, https, socks5 or socks5h".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("proxy URL must include a host".to_string());
+    }
+    Ok(())
+}
+
 fn validate_settings(settings: &DaemonSettings) -> Result<(), String> {
     let dir = settings.default_download_dir.trim();
     if dir.is_empty() || !Path::new(dir).is_absolute() {
@@ -202,6 +218,83 @@ fn validate_settings(settings: &DaemonSettings) -> Result<(), String> {
 }
 
 #[derive(Clone)]
+struct PowerCoordinator {
+    cancel_tx: watch::Sender<u64>,
+    events_tx: broadcast::Sender<DownloadEvent>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PowerCoordinator {
+    fn new(events_tx: broadcast::Sender<DownloadEvent>) -> Self {
+        let (cancel_tx, _) = watch::channel(0u64);
+        Self {
+            cancel_tx,
+            events_tx,
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn cancel(&self) {
+        let next = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let _ = self.cancel_tx.send(next);
+    }
+
+    fn schedule(&self, download_id: u64, action: PostAction) {
+        let Some(kind) = action.power_kind() else {
+            return;
+        };
+        let my_gen = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let _ = self.cancel_tx.send(my_gen);
+        let mut rx = self.cancel_tx.subscribe();
+        let events_tx = self.events_tx.clone();
+        let _ = events_tx.send(DownloadEvent::PowerCountdown {
+            id: download_id,
+            action: kind.to_string(),
+            seconds: POWER_ACTION_COUNTDOWN_SECS,
+        });
+        tracing::info!(
+            id = download_id,
+            action = kind,
+            seconds = POWER_ACTION_COUNTDOWN_SECS,
+            "starting cancellable power post-action countdown"
+        );
+        tokio::spawn(async move {
+            let sleep =
+                tokio::time::sleep(std::time::Duration::from_secs(POWER_ACTION_COUNTDOWN_SECS));
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => {
+                        let executor = OsPowerExecutor;
+                        let res = match action {
+                            PostAction::Sleep => executor.sleep(),
+                            PostAction::Shutdown => executor.shutdown(),
+                            _ => Ok(()),
+                        };
+                        if let Err(err) = res {
+                            tracing::warn!(error = %err, "power post-action failed");
+                        }
+                        break;
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() != my_gen {
+                            tracing::info!(id = download_id, action = kind, "power post-action canceled");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
 struct SettingsState {
     path: PathBuf,
     settings: Arc<Mutex<DaemonSettings>>,
@@ -209,6 +302,7 @@ struct SettingsState {
     // the baseline restart_required() compares saved changes against. CLI
     // overrides are intentionally NOT seeded here (see main).
     initial: Arc<Mutex<(Option<String>, u32)>>,
+    keyring_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SettingsState {
@@ -225,7 +319,7 @@ impl SettingsState {
                 if s.proxy_url.as_deref().is_some_and(proxy_has_credentials) {
                     tracing::warn!(
                         "settings.json proxy URL contains credentials; dropping it \
-                         (pass credentials via --proxy at startup instead)"
+                         (use SetProxySecret / OS keyring or --proxy instead)"
                     );
                     s.proxy_url = None;
                 }
@@ -240,6 +334,7 @@ impl SettingsState {
             ))),
             path,
             settings: Arc::new(Mutex::new(loaded)),
+            keyring_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -248,6 +343,11 @@ impl SettingsState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn mark_keyring_dirty(&self) {
+        self.keyring_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn save(&self, next: DaemonSettings) -> std::io::Result<DaemonSettings> {
@@ -260,6 +360,7 @@ impl SettingsState {
                 .filter(|p| !p.is_empty()),
             // Preserve the range the CLI historically allowed (no silent 16 cap).
             max_concurrent: next.max_concurrent.max(1),
+            max_per_host: next.max_per_host.max(1),
             default_connections: next.default_connections.clamp(1, 16),
             check_updates_enabled: next.check_updates_enabled,
         };
@@ -297,7 +398,9 @@ impl SettingsState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone());
-        cur.proxy_url != initial_proxy || cur.max_concurrent != initial_max_concurrent
+        cur.proxy_url != initial_proxy
+            || cur.max_concurrent != initial_max_concurrent
+            || self.keyring_dirty.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -328,6 +431,7 @@ async fn main() {
             // every later desktop save reject (plain-text credential rule).
             proxy_url: None,
             max_concurrent: args.max_concurrent.unwrap_or(3).max(1) as u32,
+            max_per_host: afflux_core::DEFAULT_MAX_PER_HOST as u32,
             default_connections: 4,
             check_updates_enabled: true,
         },
@@ -347,11 +451,28 @@ async fn main() {
         .max_concurrent
         .map(|v| v.max(1))
         .unwrap_or_else(|| active_settings.max_concurrent.max(1) as usize);
+    config.max_per_host = active_settings.max_per_host.max(1) as usize;
     config.default_connections = active_settings.default_connections.clamp(1, 16);
     config.global_speed_limit_bps = args
         .speed_limit
         .unwrap_or(active_settings.global_speed_limit_bps);
-    config.proxy_url = args.proxy.clone().or(active_settings.proxy_url.clone());
+    // Precedence: CLI --proxy > OS keyring proxy-url-v1 > settings.json proxy_url.
+    let keyring_proxy = if args.session_only_auth {
+        None
+    } else {
+        match load_os_proxy_secret() {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::debug!("OS keyring proxy lookup unavailable: {err}");
+                None
+            }
+        }
+    };
+    config.proxy_url = args
+        .proxy
+        .clone()
+        .or(keyring_proxy)
+        .or(active_settings.proxy_url.clone());
     // NOTE: `initial` deliberately stays at the loaded settings snapshot.
     // restart_required() compares saved-settings changes against that
     // baseline; seeding it with CLI overrides would make the desktop show a
@@ -395,6 +516,10 @@ async fn main() {
         }
     };
 
+    if let Err(err) = engine.sync_queues().await {
+        tracing::warn!("Failed to sync queue limits from SQLite: {err}");
+    }
+
     match engine.resume_pending_on_startup().await {
         Ok(n) if n > 0 => tracing::info!("Auto-resumed {n} pending download(s) on startup"),
         Ok(_) => {}
@@ -405,7 +530,129 @@ async fn main() {
     if swept > 0 {
         tracing::info!("Swept {swept} stale adaptive media staging dir(s)");
     }
-    let adaptive_sem = engine.concurrency_semaphore();
+    let adaptive_scheduler = engine.scheduler();
+    let (daemon_events_tx, _) = broadcast::channel::<DownloadEvent>(64);
+    let power_coord = PowerCoordinator::new(daemon_events_tx);
+
+    // Background post-download action & queue-completion runner.
+    {
+        let eng_post = engine.clone();
+        let pcoord = power_coord.clone();
+        let mut rx = engine.subscribe();
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let EngineEvent::Completed { id, final_path, .. } = ev
+                    && let Ok(Some(rec)) = eng_post.get(id).await
+                {
+                    let path = PathBuf::from(&final_path);
+                    if let Some(action) = rec.post_action {
+                        if action.is_power_action() {
+                            pcoord.schedule(id, action);
+                        } else if let Err(err) = execute_non_power_action(&action, &path) {
+                            tracing::warn!(id, error = %err, "post-download action failed");
+                        }
+                    }
+                    // If the completed download's queue has no remaining active/queued items,
+                    // fire the queue-level post-download action (if any).
+                    if let Ok(remaining) = eng_post
+                        .db()
+                        .list_queue_download_ids(
+                            rec.queue_id,
+                            vec![
+                                CoreState::Queued,
+                                CoreState::Probing,
+                                CoreState::Downloading,
+                            ],
+                        )
+                        .await
+                        && remaining.is_empty()
+                        && let Ok(queues) = eng_post.db().list_queues().await
+                        && let Some(q) = queues.into_iter().find(|q| q.id == rec.queue_id)
+                        && let Some(q_action) = q.post_action
+                    {
+                        if q_action.is_power_action() {
+                            pcoord.schedule(id, q_action);
+                        } else if let Err(err) = execute_non_power_action(&q_action, &path) {
+                            tracing::warn!(
+                                queue_id = rec.queue_id,
+                                error = %err,
+                                "queue post-download action failed"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background time-window scheduler tick (evaluates every 30s).
+    {
+        let eng_sched = engine.clone();
+        let sst_sched = settings_state.clone();
+        tokio::spawn(async move {
+            let mut active_ids = std::collections::HashSet::<u64>::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let Ok(schedules) = eng_sched.db().list_schedules().await else {
+                    continue;
+                };
+                let (weekday, minute) = current_local_weekday_minute();
+                let mut now_active = std::collections::HashSet::<u64>::new();
+                let mut active_cap: Option<u64> = None;
+
+                for s in &schedules {
+                    let is_on = is_schedule_active(
+                        s.enabled,
+                        s.start_minute,
+                        s.end_minute,
+                        s.days_mask,
+                        weekday,
+                        minute,
+                    );
+                    if is_on {
+                        now_active.insert(s.id);
+                        if s.speed_limit_bps > 0 {
+                            active_cap = Some(
+                                active_cap
+                                    .map_or(s.speed_limit_bps, |prev| prev.min(s.speed_limit_bps)),
+                            );
+                        }
+                        if !active_ids.contains(&s.id)
+                            && s.action_on_start == ScheduleStartAction::Resume
+                        {
+                            match s.queue_id {
+                                Some(qid) => {
+                                    let _ = eng_sched.resume_queue(qid).await;
+                                }
+                                None => {
+                                    let _ = eng_sched.resume_all().await;
+                                }
+                            }
+                        }
+                    } else if active_ids.contains(&s.id)
+                        && s.action_on_end == ScheduleEndAction::Pause
+                    {
+                        match s.queue_id {
+                            Some(qid) => {
+                                let _ = eng_sched.pause_queue(qid).await;
+                            }
+                            None => {
+                                let _ = eng_sched.pause_all().await;
+                            }
+                        }
+                    }
+                }
+                if let Some(cap) = active_cap {
+                    eng_sched.set_global_speed_limit(cap);
+                } else if !active_ids.is_empty() && now_active.is_empty() {
+                    let base = sst_sched.snapshot().global_speed_limit_bps;
+                    eng_sched.set_global_speed_limit(base);
+                }
+                active_ids = now_active;
+            }
+        });
+    }
 
     tracing::info!(
         "affluxd listening on {endpoint} (engine={}, ipc=v{PROTOCOL_VERSION})",
@@ -433,8 +680,9 @@ async fn main() {
                         let stx = shutdown_tx.clone();
                         let sst = settings_state.clone();
                         let scd = sidecar_dir.clone();
-                        let asem = adaptive_sem.clone();
-                        tokio::spawn(handle_client(stream, eng, sst, scd, asem, stx));
+                        let asched = adaptive_scheduler.clone();
+                        let pc = power_coord.clone();
+                        tokio::spawn(handle_client(stream, eng, sst, scd, asched, pc, stx));
                     }
                     Err(err) => {
                         tracing::warn!("IPC accept error: {err}");
@@ -472,12 +720,14 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: IpcStream,
     engine: DownloadEngine,
     settings: SettingsState,
     sidecar_dir: PathBuf,
-    adaptive_sem: Arc<tokio::sync::Semaphore>,
+    adaptive_scheduler: SlotScheduler,
+    power_coord: PowerCoordinator,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -497,6 +747,7 @@ async fn handle_client(
 
     let mut client_kind: Option<ClientKind> = None;
     let mut event_rx: Option<broadcast::Receiver<EngineEvent>> = None;
+    let mut daemon_event_rx: broadcast::Receiver<DownloadEvent> = power_coord.events_tx.subscribe();
 
     loop {
         if let Some(ref mut rx) = event_rx {
@@ -522,6 +773,18 @@ async fn handle_client(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                dev_res = daemon_event_rx.recv() => {
+                    match dev_res {
+                        Ok(dev) => {
+                            let env = Envelope::event(dev);
+                            if write_json(&mut writer, &env, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
                 maybe_reply = reply_rx.recv() => {
                     let Some(reply) = maybe_reply else {
                         break;
@@ -540,7 +803,8 @@ async fn handle_client(
                                 &engine,
                                 &settings,
                                 &sidecar_dir,
-                                &adaptive_sem,
+                                &adaptive_scheduler,
+                                &power_coord,
                                 &reply_tx,
                                 &shutdown_tx,
                             ).await else {
@@ -574,7 +838,8 @@ async fn handle_client(
                                 &engine,
                                 &settings,
                                 &sidecar_dir,
-                                &adaptive_sem,
+                                &adaptive_scheduler,
+                                &power_coord,
                                 &reply_tx,
                                 &shutdown_tx,
                             )
@@ -604,7 +869,8 @@ async fn process_envelope(
     engine: &DownloadEngine,
     settings: &SettingsState,
     sidecar_dir: &Path,
-    adaptive_sem: &Arc<tokio::sync::Semaphore>,
+    adaptive_scheduler: &SlotScheduler,
+    power_coord: &PowerCoordinator,
     reply_tx: &tokio::sync::mpsc::Sender<Envelope>,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
@@ -690,6 +956,8 @@ async fn process_envelope(
                 category: req.category,
                 expected_checksum,
                 speed_limit_bps: req.speed_limit_bps,
+                queue_id: req.queue_id.unwrap_or(1),
+                post_action: req.post_action.map(map_post_action_to_core),
                 headers: req.headers,
                 cookies: req.cookies,
                 referer: req.referer,
@@ -699,7 +967,7 @@ async fn process_envelope(
                 Ok(dl_id) => match engine.get(dl_id).await {
                     Ok(Some(rec)) => Some(Envelope::response_ok(
                         id,
-                        ResponsePayload::Download(map_record(rec)),
+                        ResponsePayload::Download(Box::new(map_record(rec))),
                     )),
                     _ => Some(Envelope::response_err(
                         id,
@@ -748,11 +1016,17 @@ async fn process_envelope(
                     user_agent: req.user_agent,
                     proxy_url: cur_settings.proxy_url,
                 };
-                return spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req)
-                    .await;
+                return spawn_tracked_adaptive(
+                    id,
+                    engine,
+                    mgr,
+                    adaptive_scheduler.clone(),
+                    adaptive_req,
+                )
+                .await;
             }
             let eng = engine.clone();
-            let sem = adaptive_sem.clone();
+            let sem = adaptive_scheduler.clone();
             let tx = reply_tx.clone();
             tokio::spawn(async move {
                 // Bound concurrent yt-dlp extractions across all clients so NMH/overlay
@@ -798,6 +1072,8 @@ async fn process_envelope(
                         category: None,
                         expected_checksum: None,
                         speed_limit_bps: 0,
+                        queue_id: 1,
+                        post_action: None,
                         headers: track.headers.clone(),
                         // Never leak page cookies onto an unrelated extracted CDN track URL.
                         cookies: None,
@@ -808,7 +1084,7 @@ async fn process_envelope(
                         Ok(dl_id) => match eng.get(dl_id).await {
                             Ok(Some(rec)) => Envelope::response_ok(
                                 id,
-                                ResponsePayload::Download(map_record(rec)),
+                                ResponsePayload::Download(Box::new(map_record(rec))),
                             ),
                             _ => Envelope::response_err(
                                 id,
@@ -865,6 +1141,8 @@ async fn process_envelope(
                         category: None,
                         expected_checksum: None,
                         speed_limit_bps: 0,
+                        queue_id: 1,
+                        post_action: None,
                         headers: audio.headers.clone(),
                         // Consistent with progressive muxed track: don't forward page cookies blindly.
                         cookies: None,
@@ -875,7 +1153,7 @@ async fn process_envelope(
                         Ok(dl_id) => match eng.get(dl_id).await {
                             Ok(Some(rec)) => Envelope::response_ok(
                                 id,
-                                ResponsePayload::Download(map_record(rec)),
+                                ResponsePayload::Download(Box::new(map_record(rec))),
                             ),
                             _ => Envelope::response_err(
                                 id,
@@ -969,7 +1247,7 @@ async fn process_envelope(
                 user_agent: req.user_agent,
                 proxy_url: cur_settings.proxy_url,
             };
-            spawn_tracked_adaptive(id, engine, mgr, adaptive_sem.clone(), adaptive_req).await
+            spawn_tracked_adaptive(id, engine, mgr, adaptive_scheduler.clone(), adaptive_req).await
         }
         Command::ExtractMedia { url } => {
             if let Err(err) = afflux_core::media::validate_http_url(&url) {
@@ -1151,7 +1429,7 @@ async fn process_envelope(
         Command::GetDownload { id: dl_id } => match engine.get(dl_id).await {
             Ok(Some(rec)) => Some(Envelope::response_ok(
                 id,
-                ResponsePayload::Download(map_record(rec)),
+                ResponsePayload::Download(Box::new(map_record(rec))),
             )),
             Ok(None) => Some(Envelope::response_err(
                 id,
@@ -1163,13 +1441,13 @@ async fn process_envelope(
         Command::ListDownloads(req) => {
             let filter = req.filter.map(map_state_to_core);
             let limit = req.effective_limit();
-            let (category, search) = if kind == ClientKind::Nmh {
-                (None, None)
+            let (category, queue_id, search) = if kind == ClientKind::Nmh {
+                (None, None, None)
             } else {
-                (req.category, req.search)
+                (req.category, req.queue_id, req.search)
             };
             match engine
-                .list_filtered(req.cursor, limit, filter, category, search)
+                .list_filtered(req.cursor, limit, filter, category, queue_id, search)
                 .await
             {
                 Ok((rows, next_cursor)) => Some(Envelope::response_ok(
@@ -1200,6 +1478,9 @@ async fn process_envelope(
         Command::UpdateSettings(next) => match settings.save(next) {
             Ok(saved) => {
                 engine.set_global_speed_limit(saved.global_speed_limit_bps);
+                engine
+                    .scheduler()
+                    .set_limits(saved.max_concurrent as usize, saved.max_per_host as usize);
                 Some(Envelope::response_ok(id, ResponsePayload::Settings(saved)))
             }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
@@ -1215,6 +1496,208 @@ async fn process_envelope(
                 format!("failed saving settings: {err}"),
             )),
         },
+        Command::ListQueues => match engine.db().list_queues().await {
+            Ok(rows) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::QueueList(rows.into_iter().map(map_queue).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::UpsertQueue(req) => {
+            let post_action = req.post_action.map(map_post_action_to_core);
+            match engine
+                .db()
+                .upsert_queue(
+                    req.id,
+                    req.name,
+                    req.max_concurrent,
+                    req.speed_limit_bps,
+                    req.enabled,
+                    post_action,
+                )
+                .await
+            {
+                Ok(q) => {
+                    let _ = engine.sync_queues().await;
+                    Some(Envelope::response_ok(
+                        id,
+                        ResponsePayload::Queue(map_queue(q)),
+                    ))
+                }
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::DeleteQueue { id: qid } => match engine.db().delete_queue(qid).await {
+            Ok(true) => {
+                engine.scheduler().remove_queue_limit(qid);
+                Some(Envelope::response_ok(id, ResponsePayload::Ok))
+            }
+            Ok(false) => Some(Envelope::response_err(
+                id,
+                ErrorCode::NotFound,
+                format!("queue {qid} not found"),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::MoveToQueue {
+            id: dl_id,
+            queue_id,
+        } => match engine.move_to_queue(dl_id, queue_id).await {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::PauseQueue { queue_id } => match engine.pause_queue(queue_id).await {
+            Ok(_) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ResumeQueue { queue_id } => match engine.resume_queue(queue_id).await {
+            Ok(_) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ListSchedules => match engine.db().list_schedules().await {
+            Ok(rows) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::ScheduleList(rows.into_iter().map(map_schedule).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::UpsertSchedule(req) => {
+            match engine
+                .db()
+                .upsert_schedule(
+                    req.id,
+                    req.queue_id,
+                    req.name,
+                    req.enabled,
+                    req.start_minute,
+                    req.end_minute,
+                    req.days_mask,
+                    req.speed_limit_bps,
+                    map_sched_start_to_core(req.action_on_start),
+                    map_sched_end_to_core(req.action_on_end),
+                )
+                .await
+            {
+                Ok(s) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::Schedule(map_schedule(s)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::DeleteSchedule { id: sid } => match engine.db().delete_schedule(sid).await {
+            Ok(true) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Ok(false) => Some(Envelope::response_err(
+                id,
+                ErrorCode::NotFound,
+                format!("schedule {sid} not found"),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ListCategories => match engine.db().list_categories().await {
+            Ok(rows) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::CategoryList(rows.into_iter().map(map_category).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::UpsertCategory(cat) => {
+            match engine
+                .db()
+                .upsert_category(CategoryRecord {
+                    name: cat.name,
+                    output_dir: cat.output_dir,
+                    extensions: cat.extensions,
+                    queue_id: cat.queue_id,
+                })
+                .await
+            {
+                Ok(c) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::Category(map_category(c)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::DeleteCategory { name } => match engine.db().delete_category(name.clone()).await {
+            Ok(true) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Ok(false) => Some(Envelope::response_err(
+                id,
+                ErrorCode::NotFound,
+                format!("category '{name}' not found"),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::SetProxySecret { proxy_url } => match proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => {
+                if let Err(msg) = validate_proxy_url_allow_creds(url) {
+                    return Some(Envelope::response_err(id, ErrorCode::InvalidRequest, msg));
+                }
+                match save_os_proxy_secret(url) {
+                    Ok(()) => {
+                        settings.mark_keyring_dirty();
+                        Some(Envelope::response_ok(id, ResponsePayload::Ok))
+                    }
+                    Err(err) => Some(Envelope::response_err(
+                        id,
+                        ErrorCode::Internal,
+                        err.to_string(),
+                    )),
+                }
+            }
+            None => match delete_os_proxy_secret() {
+                Ok(()) => {
+                    settings.mark_keyring_dirty();
+                    Some(Envelope::response_ok(id, ResponsePayload::Ok))
+                }
+                Err(err) => Some(Envelope::response_err(
+                    id,
+                    ErrorCode::Internal,
+                    err.to_string(),
+                )),
+            },
+        },
+        Command::GetProxyStatus => {
+            let status = match load_os_proxy_secret() {
+                Ok(Some(raw)) => {
+                    let parsed = url::Url::parse(&raw).ok();
+                    ProxyStatusInfo {
+                        configured_in_keyring: true,
+                        scheme: parsed.as_ref().map(|u| u.scheme().to_string()),
+                        host: parsed
+                            .as_ref()
+                            .and_then(|u| u.host_str().map(str::to_string)),
+                        has_credentials: proxy_has_credentials(&raw),
+                        restart_required: settings.restart_required(),
+                    }
+                }
+                _ => {
+                    let fallback = settings.snapshot().proxy_url;
+                    let parsed = fallback.as_deref().and_then(|r| url::Url::parse(r).ok());
+                    ProxyStatusInfo {
+                        configured_in_keyring: false,
+                        scheme: parsed.as_ref().map(|u| u.scheme().to_string()),
+                        host: parsed
+                            .as_ref()
+                            .and_then(|u| u.host_str().map(str::to_string)),
+                        has_credentials: false,
+                        restart_required: settings.restart_required(),
+                    }
+                }
+            };
+            Some(Envelope::response_ok(
+                id,
+                ResponsePayload::ProxyStatus(status),
+            ))
+        }
+        Command::CancelPowerAction => {
+            power_coord.cancel();
+            Some(Envelope::response_ok(id, ResponsePayload::Ok))
+        }
         Command::SubscribeEvents => {
             *event_rx = Some(engine.subscribe());
             Some(Envelope::response_ok(id, ResponsePayload::Ok))
@@ -1335,11 +1818,15 @@ async fn spawn_tracked_adaptive(
     id: u64,
     engine: &DownloadEngine,
     mgr: afflux_core::media::extractor::SidecarManager,
-    sem: Arc<tokio::sync::Semaphore>,
+    scheduler: SlotScheduler,
     adaptive_req: AdaptiveDownloadRequest,
 ) -> Option<Envelope> {
     let display_name = adaptive_output_filename(&adaptive_req);
     let audio_only = adaptive_req.audio_only && adaptive_req.audio_url.is_none();
+    let host_for_slot = url::Url::parse(&adaptive_req.source_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "adaptive".into());
     let (dl_id, mut cancel_rx) = match engine
         .register_adaptive_job(
             &adaptive_req.source_url,
@@ -1356,7 +1843,7 @@ async fn spawn_tracked_adaptive(
     let rec_envelope = match engine.get(dl_id).await {
         Ok(Some(rec)) => Some(Envelope::response_ok(
             id,
-            ResponsePayload::Download(map_record(rec)),
+            ResponsePayload::Download(Box::new(map_record(rec))),
         )),
         _ => Some(Envelope::response_err(
             id,
@@ -1380,18 +1867,7 @@ async fn spawn_tracked_adaptive(
         };
 
         let permit = tokio::select! {
-            p = sem.acquire_owned() => match p {
-                Ok(permit) => permit,
-                Err(_) => {
-                    eng.finish_adaptive_job(
-                        dl_id,
-                        Err(CoreError::Internal("adaptive queue closed".into())),
-                        false,
-                    )
-                    .await;
-                    return;
-                }
-            },
+            p = scheduler.acquire(&host_for_slot, 1, 0) => p,
             sig = wait_stop_queued => {
                 if sig == ControlSignal::Cancel {
                     eng.finish_adaptive_job(
@@ -1510,6 +1986,8 @@ fn map_record(rec: DownloadRecord) -> DownloadInfo {
             })
             .collect(),
         category: rec.category,
+        queue_id: rec.queue_id,
+        post_action: rec.post_action.map(map_post_action_to_ipc),
         priority: rec.priority,
         output_dir: rec.output_dir,
         final_path: rec.final_path,
@@ -1518,6 +1996,93 @@ fn map_record(rec: DownloadRecord) -> DownloadInfo {
         has_auth_data: rec.has_auth_data,
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
+    }
+}
+
+fn map_post_action_to_core(spec: PostActionSpec) -> PostAction {
+    match spec {
+        PostActionSpec::None => PostAction::None,
+        PostActionSpec::OpenFile => PostAction::OpenFile,
+        PostActionSpec::OpenFolder => PostAction::OpenFolder,
+        PostActionSpec::Notify => PostAction::Notify,
+        PostActionSpec::Sleep => PostAction::Sleep,
+        PostActionSpec::Shutdown => PostAction::Shutdown,
+        PostActionSpec::Command { program, args } => PostAction::Command { program, args },
+    }
+}
+
+fn map_post_action_to_ipc(action: PostAction) -> PostActionSpec {
+    match action {
+        PostAction::None => PostActionSpec::None,
+        PostAction::OpenFile => PostActionSpec::OpenFile,
+        PostAction::OpenFolder => PostActionSpec::OpenFolder,
+        PostAction::Notify => PostActionSpec::Notify,
+        PostAction::Sleep => PostActionSpec::Sleep,
+        PostAction::Shutdown => PostActionSpec::Shutdown,
+        PostAction::Command { program, args } => PostActionSpec::Command { program, args },
+    }
+}
+
+fn map_sched_start_to_core(s: ScheduleStartActionSpec) -> ScheduleStartAction {
+    match s {
+        ScheduleStartActionSpec::Resume => ScheduleStartAction::Resume,
+        ScheduleStartActionSpec::SpeedLimit => ScheduleStartAction::SpeedLimit,
+    }
+}
+
+fn map_sched_start_to_ipc(s: ScheduleStartAction) -> ScheduleStartActionSpec {
+    match s {
+        ScheduleStartAction::Resume => ScheduleStartActionSpec::Resume,
+        ScheduleStartAction::SpeedLimit => ScheduleStartActionSpec::SpeedLimit,
+    }
+}
+
+fn map_sched_end_to_core(s: ScheduleEndActionSpec) -> ScheduleEndAction {
+    match s {
+        ScheduleEndActionSpec::Pause => ScheduleEndAction::Pause,
+        ScheduleEndActionSpec::None => ScheduleEndAction::None,
+    }
+}
+
+fn map_sched_end_to_ipc(s: ScheduleEndAction) -> ScheduleEndActionSpec {
+    match s {
+        ScheduleEndAction::Pause => ScheduleEndActionSpec::Pause,
+        ScheduleEndAction::None => ScheduleEndActionSpec::None,
+    }
+}
+
+fn map_queue(q: QueueRecord) -> QueueInfo {
+    QueueInfo {
+        id: q.id,
+        name: q.name,
+        max_concurrent: q.max_concurrent,
+        speed_limit_bps: q.speed_limit_bps,
+        enabled: q.enabled,
+        post_action: q.post_action.map(map_post_action_to_ipc),
+    }
+}
+
+fn map_schedule(s: ScheduleRecord) -> ScheduleInfo {
+    ScheduleInfo {
+        id: s.id,
+        queue_id: s.queue_id,
+        name: s.name,
+        enabled: s.enabled,
+        start_minute: s.start_minute,
+        end_minute: s.end_minute,
+        days_mask: s.days_mask,
+        speed_limit_bps: s.speed_limit_bps,
+        action_on_start: map_sched_start_to_ipc(s.action_on_start),
+        action_on_end: map_sched_end_to_ipc(s.action_on_end),
+    }
+}
+
+fn map_category(c: CategoryRecord) -> CategoryInfo {
+    CategoryInfo {
+        name: c.name,
+        output_dir: c.output_dir,
+        extensions: c.extensions,
+        queue_id: c.queue_id,
     }
 }
 

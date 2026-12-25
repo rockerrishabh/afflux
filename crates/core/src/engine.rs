@@ -11,7 +11,9 @@ use crate::http_parse::{
     resolve_safe_output_path, sanitize_filename, select_if_range,
 };
 use crate::limiter::SpeedLimiter;
+use crate::post_action::PostAction;
 use crate::redact::{redact_url_for_log, sanitize_url_for_storage};
+use crate::scheduler::{DEFAULT_MAX_PER_HOST, SlotScheduler};
 use crate::segments::{
     DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
     all_segments_complete, overlap_range, plan_initial_segments, steal_work, total_downloaded,
@@ -28,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use url::{Origin, Url};
 
 const MAX_REDIRECTS: usize = 10;
@@ -42,6 +44,7 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub default_output_dir: PathBuf,
     pub max_concurrent: usize,
+    pub max_per_host: usize,
     pub default_connections: u8,
     pub min_segment_size: u64,
     pub global_speed_limit_bps: u64,
@@ -58,6 +61,7 @@ impl EngineConfig {
             data_dir,
             default_output_dir,
             max_concurrent: 3,
+            max_per_host: DEFAULT_MAX_PER_HOST,
             default_connections: 4,
             min_segment_size: DEFAULT_MIN_SEGMENT_SIZE,
             global_speed_limit_bps: 0,
@@ -81,6 +85,8 @@ pub struct AddDownloadOptions {
     pub category: Option<String>,
     pub expected_checksum: Option<ExpectedChecksum>,
     pub speed_limit_bps: u64,
+    pub queue_id: u64,
+    pub post_action: Option<PostAction>,
     pub headers: BTreeMap<String, String>,
     pub cookies: Option<String>,
     pub referer: Option<String>,
@@ -99,6 +105,8 @@ impl AddDownloadOptions {
             category: None,
             expected_checksum: None,
             speed_limit_bps: 0,
+            queue_id: 1,
+            post_action: None,
             headers: BTreeMap::new(),
             cookies: None,
             referer: None,
@@ -181,7 +189,7 @@ struct EngineInner {
     auth: AuthStore,
     client: Client,
     global_limiter: SpeedLimiter,
-    concurrency: Arc<Semaphore>,
+    scheduler: SlotScheduler,
     events: broadcast::Sender<EngineEvent>,
     active: Mutex<HashMap<u64, watch::Sender<ControlSignal>>>,
     /// Tracks downloads where `resume` was requested while a previous task was still exiting.
@@ -197,7 +205,8 @@ impl DownloadEngine {
         let db = Database::open(&config.data_dir, config.durability)?;
         let client = build_http_client(&config)?;
         let global_limiter = SpeedLimiter::new(config.global_speed_limit_bps);
-        let concurrency = Arc::new(Semaphore::new(config.max_concurrent.max(1)));
+        let scheduler =
+            SlotScheduler::new(config.max_concurrent.max(1), config.max_per_host.max(1));
         let (events, _) = broadcast::channel(512);
 
         Ok(Self {
@@ -207,7 +216,7 @@ impl DownloadEngine {
                 auth,
                 client,
                 global_limiter,
-                concurrency,
+                scheduler,
                 events,
                 active: Mutex::new(HashMap::new()),
                 resume_requested: StdMutex::new(HashSet::new()),
@@ -244,10 +253,67 @@ impl DownloadEngine {
         &self.inner.db
     }
 
-    /// Returns the shared concurrency semaphore so HTTP and adaptive jobs honor a single
-    /// `max_concurrent` budget rather than doubling up independently.
-    pub fn concurrency_semaphore(&self) -> Arc<Semaphore> {
-        self.inner.concurrency.clone()
+    /// Returns the shared priority-aware concurrency scheduler so HTTP and adaptive jobs
+    /// honor a single global, per-host, and per-queue concurrency budget.
+    pub fn scheduler(&self) -> SlotScheduler {
+        self.inner.scheduler.clone()
+    }
+
+    /// Refreshes per-queue concurrency and enabled limits inside the live scheduler from SQLite.
+    pub async fn sync_queues(&self) -> Result<(), CoreError> {
+        let queues = self.inner.db.list_queues().await?;
+        for q in queues {
+            self.inner
+                .scheduler
+                .set_queue_limit(q.id, q.max_concurrent as usize, q.enabled);
+        }
+        Ok(())
+    }
+
+    /// Moves a download record to another queue and wakes the scheduler.
+    pub async fn move_to_queue(&self, id: u64, queue_id: u64) -> Result<(), CoreError> {
+        self.inner.db.set_download_queue(id, queue_id).await?;
+        let _ = self.sync_queues().await;
+        Ok(())
+    }
+
+    /// Pauses all queued/probing/downloading items belonging to a queue.
+    pub async fn pause_queue(&self, queue_id: u64) -> Result<u64, CoreError> {
+        let ids = self
+            .inner
+            .db
+            .list_queue_download_ids(
+                queue_id,
+                vec![
+                    DownloadState::Queued,
+                    DownloadState::Probing,
+                    DownloadState::Downloading,
+                ],
+            )
+            .await?;
+        let mut count = 0u64;
+        for id in ids {
+            if self.pause(id).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Resumes all paused items belonging to a queue (if the queue is enabled).
+    pub async fn resume_queue(&self, queue_id: u64) -> Result<u64, CoreError> {
+        let ids = self
+            .inner
+            .db
+            .list_queue_download_ids(queue_id, vec![DownloadState::Paused])
+            .await?;
+        let mut count = 0u64;
+        for id in ids {
+            if self.resume(id).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub async fn get(&self, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
@@ -269,11 +335,12 @@ impl DownloadEngine {
         limit: u32,
         filter: Option<DownloadState>,
         category: Option<String>,
+        queue_id: Option<u64>,
         search: Option<String>,
     ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
         self.inner
             .db
-            .list_downloads_filtered(cursor, limit, filter, category, search)
+            .list_downloads_filtered(cursor, limit, filter, category, queue_id, search)
             .await
     }
 
@@ -348,6 +415,25 @@ impl DownloadEngine {
             .unwrap_or(self.inner.config.default_connections)
             .clamp(1, 16);
 
+        if let Some(ref action) = opts.post_action {
+            action.validate()?;
+        }
+        let queue_id = opts.queue_id.max(1);
+        if queue_id != 1 {
+            let queues = self.inner.db.list_queues().await?;
+            if !queues.iter().any(|q| q.id == queue_id) {
+                return Err(CoreError::InvalidRequest(format!(
+                    "queue {queue_id} does not exist"
+                )));
+            }
+        }
+
+        let dup = self
+            .inner
+            .db
+            .find_duplicate_by_url(clean_url.clone())
+            .await?;
+
         let blob = AuthBlob {
             url: parsed.to_string(),
             headers: opts.headers,
@@ -374,6 +460,8 @@ impl DownloadEngine {
                 speed_limit_bps: opts.speed_limit_bps,
                 has_auth_data,
                 source_kind: "http".into(),
+                queue_id,
+                post_action: opts.post_action,
             })
             .await?;
 
@@ -389,6 +477,16 @@ impl DownloadEngine {
             host,
             filename: initial_filename,
         });
+        if let Some(existing) = dup {
+            let _ = self.inner.events.send(EngineEvent::Warning {
+                id,
+                message: format!(
+                    "Duplicate URL of download #{} ({})",
+                    existing.id,
+                    existing.state.as_str()
+                ),
+            });
+        }
 
         self.spawn_download_task(id, false);
         Ok(id)
@@ -435,6 +533,8 @@ impl DownloadEngine {
                 speed_limit_bps: 0,
                 has_auth_data: false,
                 source_kind: "adaptive".into(),
+                queue_id: 1,
+                post_action: None,
             })
             .await?;
 
@@ -876,27 +976,35 @@ impl DownloadEngine {
         is_resume: bool,
         mut ctrl_rx: watch::Receiver<ControlSignal>,
     ) -> Result<(), CoreError> {
-        // Wait for the concurrency slot AND the control signal together: a
-        // queued download only reads Pause/Cancel after acquiring the slot,
-        // so without this race a pause issued while queued exists only in
-        // the watch channel -- a daemon restart would resume it anyway.
+        // Wait for the priority-aware concurrency slot AND the control signal together:
+        // a queued download only reads Pause/Cancel after acquiring the slot, so without
+        // this race a pause issued while queued exists only in the watch channel -- a
+        // daemon restart would resume it anyway.
+        let (slot_host, slot_queue_id, slot_priority) = {
+            let rec = self
+                .inner
+                .db
+                .get_download(id)
+                .await?
+                .ok_or(CoreError::NotFound(id))?;
+            (rec.host, rec.queue_id, rec.priority)
+        };
         let _permit = {
-            let acquire = self.inner.concurrency.clone().acquire_owned();
+            let acquire = self
+                .inner
+                .scheduler
+                .acquire(&slot_host, slot_queue_id, slot_priority);
             tokio::pin!(acquire);
             loop {
                 tokio::select! {
                     permit = acquire.as_mut() => {
-                        break permit.map_err(|_| {
-                            CoreError::Internal("concurrency semaphore closed".into())
-                        })?;
+                        break permit;
                     }
                     changed = ctrl_rx.changed() => {
                         if changed.is_err() {
-                            // Sender dropped (engine shutting down): fall
-                            // through to the plain acquire below.
-                            break acquire.as_mut().await.map_err(|_| {
-                                CoreError::Internal("concurrency semaphore closed".into())
-                            })?;
+                            // Sender dropped (engine shutting down): exit cleanly without
+                            // risking deadlock on a disabled queue.
+                            return Ok(());
                         }
                         let signal = *ctrl_rx.borrow();
                         match signal {

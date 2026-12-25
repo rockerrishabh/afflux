@@ -24,6 +24,63 @@ fn build_aad(download_id: u64, field_tag: &[u8], version: u8) -> Vec<u8> {
 const KEYRING_SERVICE: &str = "afflux";
 #[cfg(any(windows, target_os = "linux"))]
 const KEYRING_USER: &str = "master-key-v1";
+#[cfg(any(windows, target_os = "linux"))]
+const KEYRING_PROXY_USER: &str = "proxy-url-v1";
+
+/// Loads a credentialed proxy URL from the OS keyring, if configured.
+/// Never falls back to plaintext files on disk.
+pub fn load_os_proxy_secret() -> Result<Option<String>, KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        match entry.get_password() {
+            Ok(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(KeyError::Unavailable(e.to_string())),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+/// Saves a credentialed proxy URL into the OS keyring.
+pub fn save_os_proxy_secret(proxy_url: &str) -> Result<(), KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        entry
+            .set_password(proxy_url.trim())
+            .map_err(|e| KeyError::Unavailable(e.to_string()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = proxy_url;
+        Err(KeyError::Unavailable(
+            "OS keyring not supported on this platform".into(),
+        ))
+    }
+}
+
+/// Removes any stored proxy URL from the OS keyring.
+pub fn delete_os_proxy_secret() -> Result<(), KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(KeyError::Unavailable(e.to_string())),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Ok(())
+    }
+}
 
 /// Sensitive request credentials stored exclusively in encrypted `auth_blob`
 /// (or session-only RAM when no OS keyring is available).

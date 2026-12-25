@@ -226,6 +226,7 @@ async fn hard_kill_and_restart_resumes_to_matching_sha256() {
             expected_checksum: None,
             speed_limit_bps: 0,
             category: None,
+            queue_id: None,
             priority: 0,
             headers: BTreeMap::new(),
             cookies: None,

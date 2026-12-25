@@ -1,6 +1,8 @@
 use crate::checksum::ExpectedChecksum;
 use crate::error::{CoreError, ErrorCode};
 use crate::http_parse::ConflictMode;
+use crate::post_action::PostAction;
+use crate::scheduler::{ScheduleEndAction, ScheduleStartAction};
 use crate::segments::SegmentRecord;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -11,7 +13,50 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueRecord {
+    pub id: u64,
+    pub name: String,
+    pub max_concurrent: u32,
+    pub speed_limit_bps: u64,
+    pub enabled: bool,
+    pub post_action: Option<PostAction>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRecord {
+    pub id: u64,
+    pub queue_id: Option<u64>,
+    pub name: String,
+    pub enabled: bool,
+    pub start_minute: u16,
+    pub end_minute: u16,
+    pub days_mask: u8,
+    pub speed_limit_bps: u64,
+    pub action_on_start: ScheduleStartAction,
+    pub action_on_end: ScheduleEndAction,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryRecord {
+    pub name: String,
+    pub output_dir: Option<String>,
+    pub extensions: String,
+    pub queue_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateMatch {
+    pub id: u64,
+    pub state: DownloadState,
+    pub filename: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DbDurability {
@@ -99,6 +144,8 @@ pub struct DownloadRecord {
     pub has_auth_data: bool,
     pub source_kind: String,
     pub overlap_verified: bool,
+    pub queue_id: u64,
+    pub post_action: Option<PostAction>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -118,6 +165,8 @@ pub struct NewDownloadRow {
     pub speed_limit_bps: u64,
     pub has_auth_data: bool,
     pub source_kind: String,
+    pub queue_id: u64,
+    pub post_action: Option<PostAction>,
 }
 
 pub struct ProbeMetadataUpdate {
@@ -166,6 +215,7 @@ enum DbCmd {
         limit: u32,
         filter: Option<DownloadState>,
         category: Option<String>,
+        queue_id: Option<u64>,
         search: Option<String>,
         reply: oneshot::Sender<Result<ListDownloadsPage, CoreError>>,
     },
@@ -219,6 +269,67 @@ enum DbCmd {
     },
     SchemaVersion {
         reply: oneshot::Sender<Result<u32, CoreError>>,
+    },
+    FindDuplicateByUrl {
+        sanitized_url: String,
+        reply: oneshot::Sender<Result<Option<DuplicateMatch>, CoreError>>,
+    },
+    SetDownloadQueue {
+        id: u64,
+        queue_id: u64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListQueues {
+        reply: oneshot::Sender<Result<Vec<QueueRecord>, CoreError>>,
+    },
+    UpsertQueue {
+        id: Option<u64>,
+        name: String,
+        max_concurrent: u32,
+        speed_limit_bps: u64,
+        enabled: bool,
+        post_action: Option<PostAction>,
+        reply: oneshot::Sender<Result<QueueRecord, CoreError>>,
+    },
+    DeleteQueue {
+        id: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    ListSchedules {
+        reply: oneshot::Sender<Result<Vec<ScheduleRecord>, CoreError>>,
+    },
+    UpsertSchedule {
+        id: Option<u64>,
+        queue_id: Option<u64>,
+        name: String,
+        enabled: bool,
+        start_minute: u16,
+        end_minute: u16,
+        days_mask: u8,
+        speed_limit_bps: u64,
+        action_on_start: ScheduleStartAction,
+        action_on_end: ScheduleEndAction,
+        reply: oneshot::Sender<Result<ScheduleRecord, CoreError>>,
+    },
+    DeleteSchedule {
+        id: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    ListCategories {
+        reply: oneshot::Sender<Result<Vec<CategoryRecord>, CoreError>>,
+    },
+    UpsertCategory {
+        category: CategoryRecord,
+        reply: oneshot::Sender<Result<CategoryRecord, CoreError>>,
+    },
+    DeleteCategory {
+        name: String,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    ListQueueDownloadIds {
+        queue_id: u64,
+        states: Vec<DownloadState>,
+        reply: oneshot::Sender<Result<Vec<u64>, CoreError>>,
     },
     Shutdown,
 }
@@ -314,7 +425,7 @@ impl Database {
         limit: u32,
         filter: Option<DownloadState>,
     ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
-        self.list_downloads_filtered(cursor, limit, filter, None, None)
+        self.list_downloads_filtered(cursor, limit, filter, None, None, None)
             .await
     }
 
@@ -324,6 +435,7 @@ impl Database {
         limit: u32,
         filter: Option<DownloadState>,
         category: Option<String>,
+        queue_id: Option<u64>,
         search: Option<String>,
     ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
         let (reply, rx) = oneshot::channel();
@@ -333,6 +445,7 @@ impl Database {
                 limit: limit.clamp(1, 200),
                 filter,
                 category,
+                queue_id,
                 search,
                 reply,
             })
@@ -498,6 +611,176 @@ impl Database {
             .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
     }
 
+    pub async fn find_duplicate_by_url(
+        &self,
+        sanitized_url: String,
+    ) -> Result<Option<DuplicateMatch>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::FindDuplicateByUrl {
+                sanitized_url,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn set_download_queue(&self, id: u64, queue_id: u64) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::SetDownloadQueue {
+                id,
+                queue_id,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_queues(&self) -> Result<Vec<QueueRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListQueues { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn upsert_queue(
+        &self,
+        id: Option<u64>,
+        name: String,
+        max_concurrent: u32,
+        speed_limit_bps: u64,
+        enabled: bool,
+        post_action: Option<PostAction>,
+    ) -> Result<QueueRecord, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpsertQueue {
+                id,
+                name,
+                max_concurrent,
+                speed_limit_bps,
+                enabled,
+                post_action,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_queue(&self, id: u64) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteQueue { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListSchedules { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_schedule(
+        &self,
+        id: Option<u64>,
+        queue_id: Option<u64>,
+        name: String,
+        enabled: bool,
+        start_minute: u16,
+        end_minute: u16,
+        days_mask: u8,
+        speed_limit_bps: u64,
+        action_on_start: ScheduleStartAction,
+        action_on_end: ScheduleEndAction,
+    ) -> Result<ScheduleRecord, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpsertSchedule {
+                id,
+                queue_id,
+                name,
+                enabled,
+                start_minute,
+                end_minute,
+                days_mask,
+                speed_limit_bps,
+                action_on_start,
+                action_on_end,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_schedule(&self, id: u64) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteSchedule { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_categories(&self) -> Result<Vec<CategoryRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListCategories { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn upsert_category(
+        &self,
+        category: CategoryRecord,
+    ) -> Result<CategoryRecord, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpsertCategory { category, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_category(&self, name: String) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteCategory { name, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_queue_download_ids(
+        &self,
+        queue_id: u64,
+        states: Vec<DownloadState>,
+    ) -> Result<Vec<u64>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListQueueDownloadIds {
+                queue_id,
+                states,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
     pub fn shutdown(&self) {
         let _ = self.tx.send(DbCmd::Shutdown);
         if let Ok(mut guard) = self._lock._thread.lock()
@@ -542,6 +825,49 @@ fn open_and_migrate(path: &Path, durability: DbDurability) -> Result<Connection,
     Ok(conn)
 }
 
+const V5_EXTRA_TABLES_AND_SEEDS: &str = "
+CREATE TABLE IF NOT EXISTS queues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    max_concurrent INTEGER NOT NULL DEFAULT 3,
+    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    post_action TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_id INTEGER REFERENCES queues(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    start_minute INTEGER NOT NULL,
+    end_minute INTEGER NOT NULL,
+    days_mask INTEGER NOT NULL DEFAULT 127,
+    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+    action_on_start TEXT NOT NULL DEFAULT 'resume',
+    action_on_end TEXT NOT NULL DEFAULT 'pause',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS categories (
+    name TEXT PRIMARY KEY,
+    output_dir TEXT,
+    extensions TEXT NOT NULL DEFAULT '',
+    queue_id INTEGER REFERENCES queues(id) ON DELETE SET NULL
+);
+INSERT OR IGNORE INTO queues (id, name, max_concurrent, speed_limit_bps, enabled, created_at_ms, updated_at_ms)
+    VALUES (1, 'Main Queue', 3, 0, 1, 0, 0);
+INSERT OR IGNORE INTO categories (name, output_dir, extensions, queue_id) VALUES
+    ('Compressed', NULL, 'zip,rar,7z,tar,gz,xz,bz2,zst', 1),
+    ('Videos', NULL, 'mp4,mkv,webm,mov,avi,m4v,flv,ts', 1),
+    ('Music', NULL, 'mp3,flac,aac,ogg,opus,m4a,wav', 1),
+    ('Documents', NULL, 'pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,csv,epub', 1),
+    ('Programs', NULL, 'exe,msi,deb,rpm,appimage,dmg,pkg,apk,iso', 1),
+    ('Images', NULL, 'png,jpg,jpeg,webp,gif,svg,bmp,avif', 1),
+    ('Other', NULL, '', 1);
+";
+
 fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
     let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version > CURRENT_SCHEMA_VERSION {
@@ -552,7 +878,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
     }
     if version == 0 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL,
@@ -581,6 +907,8 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 has_auth_data INTEGER NOT NULL DEFAULT 0,
                 source_kind TEXT NOT NULL DEFAULT 'http',
                 overlap_verified INTEGER NOT NULL DEFAULT 0,
+                queue_id INTEGER NOT NULL DEFAULT 1,
+                post_action TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -594,32 +922,61 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 PRIMARY KEY (download_id, idx)
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
-            PRAGMA user_version = 4;",
-        )?;
+            {V5_EXTRA_TABLES_AND_SEEDS}
+            CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+            CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
+            PRAGMA user_version = 5;"
+        ))?;
         tx.commit()?;
     } else if version == 1 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "ALTER TABLE downloads ADD COLUMN has_auth_data INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
              ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
-             PRAGMA user_version = 4;",
-        )?;
+             ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             {V5_EXTRA_TABLES_AND_SEEDS}
+             CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+             CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
+             PRAGMA user_version = 5;"
+        ))?;
         tx.commit()?;
     } else if version == 2 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "ALTER TABLE downloads ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'http';
              ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
-             PRAGMA user_version = 4;",
-        )?;
+             ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             {V5_EXTRA_TABLES_AND_SEEDS}
+             CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+             CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
+             PRAGMA user_version = 5;"
+        ))?;
         tx.commit()?;
     } else if version == 3 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
-             PRAGMA user_version = 4;",
-        )?;
+             ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             {V5_EXTRA_TABLES_AND_SEEDS}
+             CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+             CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
+             PRAGMA user_version = 5;"
+        ))?;
+        tx.commit()?;
+    } else if version == 4 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(&format!(
+            "ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             {V5_EXTRA_TABLES_AND_SEEDS}
+             CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
+             CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
+             PRAGMA user_version = 5;"
+        ))?;
         tx.commit()?;
     }
     Ok(())
@@ -653,6 +1010,7 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                 limit,
                 filter,
                 category,
+                queue_id,
                 search,
                 reply,
             } => {
@@ -662,6 +1020,7 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                     limit,
                     filter,
                     category.as_deref(),
+                    queue_id,
                     search.as_deref(),
                 ));
             }
@@ -790,6 +1149,97 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                         .map_err(CoreError::from),
                 );
             }
+            DbCmd::FindDuplicateByUrl {
+                sanitized_url,
+                reply,
+            } => {
+                let _ = reply.send(exec_find_duplicate(&conn, &sanitized_url));
+            }
+            DbCmd::SetDownloadQueue {
+                id,
+                queue_id,
+                reply,
+            } => {
+                let _ = reply.send(exec_set_download_queue(&conn, id, queue_id));
+            }
+            DbCmd::ListQueues { reply } => {
+                let _ = reply.send(exec_list_queues(&conn));
+            }
+            DbCmd::UpsertQueue {
+                id,
+                name,
+                max_concurrent,
+                speed_limit_bps,
+                enabled,
+                post_action,
+                reply,
+            } => {
+                let _ = reply.send(exec_upsert_queue(
+                    &conn,
+                    id,
+                    &name,
+                    max_concurrent,
+                    speed_limit_bps,
+                    enabled,
+                    post_action.as_ref(),
+                ));
+            }
+            DbCmd::DeleteQueue { id, reply } => {
+                let _ = reply.send(exec_delete_queue(&mut conn, id));
+            }
+            DbCmd::ListSchedules { reply } => {
+                let _ = reply.send(exec_list_schedules(&conn));
+            }
+            DbCmd::UpsertSchedule {
+                id,
+                queue_id,
+                name,
+                enabled,
+                start_minute,
+                end_minute,
+                days_mask,
+                speed_limit_bps,
+                action_on_start,
+                action_on_end,
+                reply,
+            } => {
+                let _ = reply.send(exec_upsert_schedule(
+                    &conn,
+                    id,
+                    queue_id,
+                    &name,
+                    enabled,
+                    start_minute,
+                    end_minute,
+                    days_mask,
+                    speed_limit_bps,
+                    action_on_start,
+                    action_on_end,
+                ));
+            }
+            DbCmd::DeleteSchedule { id, reply } => {
+                let _ = reply.send(
+                    conn.execute("DELETE FROM schedules WHERE id = ?1", [id as i64])
+                        .map(|n| n > 0)
+                        .map_err(CoreError::from),
+                );
+            }
+            DbCmd::ListCategories { reply } => {
+                let _ = reply.send(exec_list_categories(&conn));
+            }
+            DbCmd::UpsertCategory { category, reply } => {
+                let _ = reply.send(exec_upsert_category(&conn, &category));
+            }
+            DbCmd::DeleteCategory { name, reply } => {
+                let _ = reply.send(exec_delete_category(&conn, &name));
+            }
+            DbCmd::ListQueueDownloadIds {
+                queue_id,
+                states,
+                reply,
+            } => {
+                let _ = reply.send(exec_list_queue_download_ids(&conn, queue_id, &states));
+            }
             DbCmd::Shutdown => break,
         }
     }
@@ -804,12 +1254,18 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
         .as_ref()
         .and_then(|c| serde_json::to_string(c).ok());
     let clean_url = crate::redact::sanitize_url_for_storage(&row.sanitized_url);
+    let post_action_json = match row.post_action.as_ref() {
+        Some(action) => action.to_json_option()?,
+        None => None,
+    };
+    let queue_id = row.queue_id.max(1);
 
     conn.execute(
         "INSERT INTO downloads (
             url, host, filename, filename_locked, output_dir, category, conflict_mode, state,
-            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, source_kind, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            connections, priority, expected_checksum, speed_limit_bps, has_auth_data, source_kind,
+            queue_id, post_action, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
         params![
             clean_url,
             row.host,
@@ -825,6 +1281,8 @@ fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError
             row.speed_limit_bps as i64,
             i64::from(row.has_auth_data),
             row.source_kind,
+            queue_id as i64,
+            post_action_json,
             ts
         ],
     )?;
@@ -888,8 +1346,10 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         has_auth_data: r.get::<_, i64>(24)? != 0,
         source_kind: r.get(25)?,
         overlap_verified: r.get::<_, i64>(26)? != 0,
-        created_at_ms: r.get(27)?,
-        updated_at_ms: r.get(28)?,
+        queue_id: r.get::<_, i64>(27)?.max(1) as u64,
+        post_action: PostAction::from_json_option(r.get::<_, Option<String>>(28)?.as_deref()),
+        created_at_ms: r.get(29)?,
+        updated_at_ms: r.get(30)?,
         segments: Vec::new(),
     })
 }
@@ -898,7 +1358,8 @@ const SELECT_DOWNLOAD_COLS: &str =
     "id, url, host, filename, filename_locked, output_dir, final_path, part_path,
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
-    speed_limit_bps, auth_blob, has_auth_data, source_kind, overlap_verified, created_at_ms, updated_at_ms";
+    speed_limit_bps, auth_blob, has_auth_data, source_kind, overlap_verified, queue_id, post_action,
+    created_at_ms, updated_at_ms";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -928,6 +1389,7 @@ fn exec_list(
     limit: u32,
     filter: Option<DownloadState>,
     category: Option<&str>,
+    queue_id: Option<u64>,
     search: Option<&str>,
 ) -> Result<(Vec<DownloadRecord>, Option<u64>), CoreError> {
     let fetch = limit as i64 + 1;
@@ -943,6 +1405,10 @@ fn exec_list(
     if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
         values.push(rusqlite::types::Value::Text(cat.to_string()));
         clauses.push(format!("LOWER(category) = LOWER(?{})", values.len()));
+    }
+    if let Some(qid) = queue_id {
+        values.push(rusqlite::types::Value::Integer(qid as i64));
+        clauses.push(format!("queue_id = ?{}", values.len()));
     }
     if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
         let pat = format!("%{}%", escape_like(&q.to_ascii_lowercase()));
@@ -1087,6 +1553,386 @@ fn exec_mark_completed(
     Ok(())
 }
 
+fn exec_find_duplicate(
+    conn: &Connection,
+    sanitized_url: &str,
+) -> Result<Option<DuplicateMatch>, CoreError> {
+    let clean = crate::redact::sanitize_url_for_storage(sanitized_url);
+    let row = conn
+        .query_row(
+            "SELECT id, state, filename FROM downloads
+             WHERE url = ?1 AND state != 'canceled'
+             ORDER BY id DESC LIMIT 1",
+            [clean],
+            |r| {
+                Ok(DuplicateMatch {
+                    id: r.get::<_, i64>(0)? as u64,
+                    state: DownloadState::parse(&r.get::<_, String>(1)?),
+                    filename: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn exec_set_download_queue(conn: &Connection, id: u64, queue_id: u64) -> Result<(), CoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM queues WHERE id = ?1",
+            [queue_id as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::InvalidRequest(format!(
+            "queue {queue_id} does not exist"
+        )));
+    }
+    let updated = conn.execute(
+        "UPDATE downloads SET queue_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![queue_id as i64, now_ms(), id as i64],
+    )?;
+    if updated == 0 {
+        return Err(CoreError::NotFound(id));
+    }
+    Ok(())
+}
+
+fn map_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRecord> {
+    Ok(QueueRecord {
+        id: r.get::<_, i64>(0)? as u64,
+        name: r.get(1)?,
+        max_concurrent: r.get::<_, i64>(2)?.max(1) as u32,
+        speed_limit_bps: r.get::<_, i64>(3)?.max(0) as u64,
+        enabled: r.get::<_, i64>(4)? != 0,
+        post_action: PostAction::from_json_option(r.get::<_, Option<String>>(5)?.as_deref()),
+        created_at_ms: r.get(6)?,
+        updated_at_ms: r.get(7)?,
+    })
+}
+
+fn exec_list_queues(conn: &Connection) -> Result<Vec<QueueRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, max_concurrent, speed_limit_bps, enabled, post_action, created_at_ms, updated_at_ms
+         FROM queues ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], map_queue_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn exec_upsert_queue(
+    conn: &Connection,
+    id: Option<u64>,
+    name: &str,
+    max_concurrent: u32,
+    speed_limit_bps: u64,
+    enabled: bool,
+    post_action: Option<&PostAction>,
+) -> Result<QueueRecord, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidRequest(
+            "queue name must not be empty".into(),
+        ));
+    }
+    let post_json = match post_action {
+        Some(a) => a.to_json_option()?,
+        None => None,
+    };
+    let conc = max_concurrent.max(1) as i64;
+    let ts = now_ms();
+    let target_id = if let Some(qid) = id {
+        let updated = conn.execute(
+            "UPDATE queues
+             SET name = ?1, max_concurrent = ?2, speed_limit_bps = ?3, enabled = ?4, post_action = ?5, updated_at_ms = ?6
+             WHERE id = ?7",
+            params![
+                trimmed,
+                conc,
+                speed_limit_bps as i64,
+                i64::from(enabled),
+                post_json,
+                ts,
+                qid as i64
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::InvalidRequest(format!(
+                "queue {qid} does not exist"
+            )));
+        }
+        qid as i64
+    } else {
+        conn.execute(
+            "INSERT INTO queues (name, max_concurrent, speed_limit_bps, enabled, post_action, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                trimmed,
+                conc,
+                speed_limit_bps as i64,
+                i64::from(enabled),
+                post_json,
+                ts
+            ],
+        )?;
+        conn.last_insert_rowid()
+    };
+    conn.query_row(
+        "SELECT id, name, max_concurrent, speed_limit_bps, enabled, post_action, created_at_ms, updated_at_ms
+         FROM queues WHERE id = ?1",
+        [target_id],
+        map_queue_row,
+    )
+    .map_err(CoreError::from)
+}
+
+fn exec_delete_queue(conn: &mut Connection, id: u64) -> Result<bool, CoreError> {
+    if id == 1 {
+        return Err(CoreError::InvalidRequest(
+            "cannot delete the default Main Queue".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE downloads SET queue_id = 1, updated_at_ms = ?1 WHERE queue_id = ?2",
+        params![now_ms(), id as i64],
+    )?;
+    let deleted = tx.execute("DELETE FROM queues WHERE id = ?1", [id as i64])?;
+    tx.commit()?;
+    Ok(deleted > 0)
+}
+
+fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> {
+    Ok(ScheduleRecord {
+        id: r.get::<_, i64>(0)? as u64,
+        queue_id: r.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+        name: r.get(2)?,
+        enabled: r.get::<_, i64>(3)? != 0,
+        start_minute: r.get::<_, i64>(4)?.clamp(0, 1439) as u16,
+        end_minute: r.get::<_, i64>(5)?.clamp(0, 1439) as u16,
+        days_mask: r.get::<_, i64>(6)?.clamp(0, 127) as u8,
+        speed_limit_bps: r.get::<_, i64>(7)?.max(0) as u64,
+        action_on_start: ScheduleStartAction::parse(&r.get::<_, String>(8)?),
+        action_on_end: ScheduleEndAction::parse(&r.get::<_, String>(9)?),
+        created_at_ms: r.get(10)?,
+        updated_at_ms: r.get(11)?,
+    })
+}
+
+fn exec_list_schedules(conn: &Connection) -> Result<Vec<ScheduleRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, queue_id, name, enabled, start_minute, end_minute, days_mask, speed_limit_bps,
+                action_on_start, action_on_end, created_at_ms, updated_at_ms
+         FROM schedules ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], map_schedule_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_upsert_schedule(
+    conn: &Connection,
+    id: Option<u64>,
+    queue_id: Option<u64>,
+    name: &str,
+    enabled: bool,
+    start_minute: u16,
+    end_minute: u16,
+    days_mask: u8,
+    speed_limit_bps: u64,
+    action_on_start: ScheduleStartAction,
+    action_on_end: ScheduleEndAction,
+) -> Result<ScheduleRecord, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidRequest(
+            "schedule name must not be empty".into(),
+        ));
+    }
+    if start_minute >= 1440 || end_minute >= 1440 {
+        return Err(CoreError::InvalidRequest(
+            "schedule minutes must be in 0..1440".into(),
+        ));
+    }
+    if days_mask > 127 {
+        return Err(CoreError::InvalidRequest(
+            "schedule days_mask must be in 0..=127".into(),
+        ));
+    }
+    let ts = now_ms();
+    let target_id = if let Some(sid) = id {
+        let updated = conn.execute(
+            "UPDATE schedules
+             SET queue_id = ?1, name = ?2, enabled = ?3, start_minute = ?4, end_minute = ?5,
+                 days_mask = ?6, speed_limit_bps = ?7, action_on_start = ?8, action_on_end = ?9, updated_at_ms = ?10
+             WHERE id = ?11",
+            params![
+                queue_id.map(|v| v as i64),
+                trimmed,
+                i64::from(enabled),
+                i64::from(start_minute),
+                i64::from(end_minute),
+                i64::from(days_mask),
+                speed_limit_bps as i64,
+                action_on_start.as_str(),
+                action_on_end.as_str(),
+                ts,
+                sid as i64
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::InvalidRequest(format!(
+                "schedule {sid} does not exist"
+            )));
+        }
+        sid as i64
+    } else {
+        conn.execute(
+            "INSERT INTO schedules (queue_id, name, enabled, start_minute, end_minute, days_mask,
+                speed_limit_bps, action_on_start, action_on_end, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                queue_id.map(|v| v as i64),
+                trimmed,
+                i64::from(enabled),
+                i64::from(start_minute),
+                i64::from(end_minute),
+                i64::from(days_mask),
+                speed_limit_bps as i64,
+                action_on_start.as_str(),
+                action_on_end.as_str(),
+                ts
+            ],
+        )?;
+        conn.last_insert_rowid()
+    };
+    conn.query_row(
+        "SELECT id, queue_id, name, enabled, start_minute, end_minute, days_mask, speed_limit_bps,
+                action_on_start, action_on_end, created_at_ms, updated_at_ms
+         FROM schedules WHERE id = ?1",
+        [target_id],
+        map_schedule_row,
+    )
+    .map_err(CoreError::from)
+}
+
+fn exec_list_categories(conn: &Connection) -> Result<Vec<CategoryRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT name, output_dir, extensions, queue_id FROM categories ORDER BY name ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(CategoryRecord {
+            name: r.get(0)?,
+            output_dir: r.get(1)?,
+            extensions: r.get(2)?,
+            queue_id: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn exec_upsert_category(
+    conn: &Connection,
+    cat: &CategoryRecord,
+) -> Result<CategoryRecord, CoreError> {
+    let trimmed = cat.name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidRequest(
+            "category name must not be empty".into(),
+        ));
+    }
+    let output_dir = cat
+        .output_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref dir) = output_dir
+        && !Path::new(dir).is_absolute()
+    {
+        return Err(CoreError::InvalidRequest(
+            "category output_dir must be an absolute path".into(),
+        ));
+    }
+    let exts = cat
+        .extensions
+        .split(',')
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute(
+        "INSERT INTO categories (name, output_dir, extensions, queue_id)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET
+            output_dir = excluded.output_dir,
+            extensions = excluded.extensions,
+            queue_id = excluded.queue_id",
+        params![trimmed, output_dir, exts, cat.queue_id.map(|v| v as i64)],
+    )?;
+    Ok(CategoryRecord {
+        name: trimmed.to_string(),
+        output_dir,
+        extensions: exts,
+        queue_id: cat.queue_id,
+    })
+}
+
+fn exec_delete_category(conn: &Connection, name: &str) -> Result<bool, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("Other") {
+        return Err(CoreError::InvalidRequest(
+            "cannot delete the default Other category".into(),
+        ));
+    }
+    conn.execute("DELETE FROM categories WHERE name = ?1", [trimmed])
+        .map(|n| n > 0)
+        .map_err(CoreError::from)
+}
+
+fn exec_list_queue_download_ids(
+    conn: &Connection,
+    queue_id: u64,
+    states: &[DownloadState],
+) -> Result<Vec<u64>, CoreError> {
+    if states.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut placeholders = Vec::with_capacity(states.len());
+    let mut params_vec: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Integer(queue_id as i64)];
+    for (i, st) in states.iter().enumerate() {
+        placeholders.push(format!("?{}", i + 2));
+        params_vec.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+    }
+    let sql = format!(
+        "SELECT id FROM downloads WHERE queue_id = ?1 AND state IN ({}) ORDER BY priority DESC, id ASC",
+        placeholders.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+        Ok(r.get::<_, i64>(0)? as u64)
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,6 +2049,8 @@ mod tests {
                 speed_limit_bps: 0,
                 has_auth_data: true,
                 source_kind: "http".into(),
+                queue_id: 1,
+                post_action: None,
             })
             .await
             .unwrap();
@@ -1221,6 +2069,8 @@ mod tests {
                 speed_limit_bps: 0,
                 has_auth_data: false,
                 source_kind: "http".into(),
+                queue_id: 1,
+                post_action: None,
             })
             .await
             .unwrap();
@@ -1312,6 +2162,8 @@ mod tests {
                 speed_limit_bps: 0,
                 has_auth_data: false,
                 source_kind: "adaptive".into(),
+                queue_id: 1,
+                post_action: None,
             })
             .await
             .unwrap();
@@ -1395,19 +2247,141 @@ mod tests {
                 10,
                 None,
                 Some("compressed".into()),
+                None,
                 Some("100%".into()),
             )
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
         let (miss, _) = db
-            .list_downloads_filtered(None, 10, None, Some("Video".into()), None)
+            .list_downloads_filtered(None, 10, None, Some("Video".into()), None, None)
             .await
             .unwrap();
         assert!(miss.is_empty());
 
         assert!(db.delete_download(1).await.unwrap());
         assert!(db.get_download(1).await.unwrap().is_none());
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn migrates_v4_and_supports_queues_schedules_categories_and_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("afflux.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_locked INTEGER NOT NULL DEFAULT 0,
+                    output_dir TEXT NOT NULL,
+                    final_path TEXT,
+                    part_path TEXT,
+                    category TEXT NOT NULL,
+                    conflict_mode TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    server_date TEXT,
+                    expected_checksum TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    auth_blob BLOB,
+                    has_auth_data INTEGER NOT NULL DEFAULT 0,
+                    source_kind TEXT NOT NULL DEFAULT 'http',
+                    overlap_verified INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE segments (
+                    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                    idx INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER,
+                    downloaded INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (download_id, idx)
+                );
+                INSERT INTO downloads (url, host, filename, output_dir, category, conflict_mode, state, created_at_ms, updated_at_ms)
+                VALUES ('https://cdn.example.com/v4.iso', 'cdn.example.com', 'v4.iso', '/tmp', 'Programs', '\"auto_rename\"', 'completed', 0, 0);
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(dir.path(), DbDurability::Normal).unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), CURRENT_SCHEMA_VERSION);
+        let rec = db.get_download(1).await.unwrap().unwrap();
+        assert_eq!(rec.queue_id, 1);
+        assert!(rec.post_action.is_none());
+
+        let queues = db.list_queues().await.unwrap();
+        assert_eq!(queues.len(), 1);
+        assert_eq!(queues[0].name, "Main Queue");
+        assert!(db.delete_queue(1).await.is_err());
+
+        let q = db
+            .upsert_queue(
+                None,
+                "Night Batch".into(),
+                2,
+                512_000,
+                false,
+                Some(PostAction::Notify),
+            )
+            .await
+            .unwrap();
+        db.set_download_queue(1, q.id).await.unwrap();
+        assert_eq!(db.get_download(1).await.unwrap().unwrap().queue_id, q.id);
+
+        let sched = db
+            .upsert_schedule(
+                None,
+                Some(q.id),
+                "Overnight".into(),
+                true,
+                23 * 60,
+                6 * 60,
+                127,
+                256_000,
+                ScheduleStartAction::Resume,
+                ScheduleEndAction::Pause,
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.list_schedules().await.unwrap().len(), 1);
+        assert!(db.delete_schedule(sched.id).await.unwrap());
+
+        let cats = db.list_categories().await.unwrap();
+        assert!(cats.iter().any(|c| c.name == "Compressed"));
+        db.upsert_category(CategoryRecord {
+            name: "Datasets".into(),
+            output_dir: Some(dir.path().to_string_lossy().into_owned()),
+            extensions: "parquet, csv".into(),
+            queue_id: Some(q.id),
+        })
+        .await
+        .unwrap();
+        assert!(db.delete_category("Datasets".into()).await.unwrap());
+
+        // Deleting non-default queue moves downloads back to Main Queue (1).
+        assert!(db.delete_queue(q.id).await.unwrap());
+        assert_eq!(db.get_download(1).await.unwrap().unwrap().queue_id, 1);
+
+        let dup = db
+            .find_duplicate_by_url("https://cdn.example.com/v4.iso?token=abc".into())
+            .await
+            .unwrap()
+            .expect("should match sanitized URL");
+        assert_eq!(dup.id, 1);
         db.shutdown();
     }
 }

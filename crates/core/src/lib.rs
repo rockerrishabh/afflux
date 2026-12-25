@@ -10,17 +10,22 @@ pub mod http_parse;
 pub mod limiter;
 #[cfg(feature = "media")]
 pub mod media;
+pub mod post_action;
 pub mod redact;
+pub mod scheduler;
 pub mod segments;
 
 pub const ENGINE_NAME: &str = "afflux-core";
 
 pub use auth::{
     AuthBlob, AuthStore, KeyError, KeyProvider, MemoryKeyProvider, OsKeyringProvider,
-    UnavailableKeyProvider,
+    UnavailableKeyProvider, delete_os_proxy_secret, load_os_proxy_secret, save_os_proxy_secret,
 };
 pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
-pub use db::{CURRENT_SCHEMA_VERSION, Database, DbDurability, DownloadRecord, DownloadState};
+pub use db::{
+    CURRENT_SCHEMA_VERSION, CategoryRecord, Database, DbDurability, DownloadRecord, DownloadState,
+    DuplicateMatch, QueueRecord, ScheduleRecord,
+};
 pub use disk::{available_disk_bytes, ensure_disk_space};
 pub use engine::{
     AddDownloadOptions, ControlSignal, DownloadEngine, EngineConfig, EngineEvent,
@@ -33,9 +38,17 @@ pub use http_parse::{
     sanitize_filename, select_if_range,
 };
 pub use limiter::SpeedLimiter;
+pub use post_action::{
+    OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction, PowerExecutor,
+    execute_non_power_action,
+};
 pub use redact::{
     is_auth_marker_segment, is_probable_token_segment, is_sensitive_header, redact_header_value,
     redact_url_for_log, redact_urls_in_text, sanitize_url_for_storage, secret_absence_probe,
+};
+pub use scheduler::{
+    DEFAULT_MAX_PER_HOST, ScheduleEndAction, ScheduleStartAction, SlotPermit, SlotScheduler,
+    current_local_weekday_minute, is_schedule_active,
 };
 pub use segments::{
     DEFAULT_MIN_SEGMENT_SIZE, IN_SESSION_OVERLAP_BYTES, REFRESH_OVERLAP_BYTES, SegmentRecord,
