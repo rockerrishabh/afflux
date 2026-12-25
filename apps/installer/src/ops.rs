@@ -44,6 +44,8 @@ pub struct InstallManifest {
     pub install_dir: String,
     pub binaries: Vec<String>,
     pub docs: Vec<String>,
+    #[serde(default)]
+    pub self_installer: Option<String>,
     pub nmh_manifests: Vec<String>,
     pub autostart_file: Option<String>,
     pub shortcut_path: Option<String>,
@@ -138,6 +140,77 @@ pub fn is_installed(paths: &InstallPaths) -> bool {
     paths.install_dir.join(MANIFEST_FILE).is_file()
 }
 
+pub fn build_uninstall_command(installer_exe: &Path, install_dir: &Path) -> String {
+    format!(
+        "\"{}\" --uninstall --silent --install-dir \"{}\"",
+        installer_exe.to_string_lossy(),
+        install_dir.to_string_lossy()
+    )
+}
+
+fn is_allowed_binary_name(name: &str) -> bool {
+    DESKTOP_BINARIES.iter().any(|b| bin_filename(b) == name)
+        || name == bin_filename("afflux-installer")
+}
+
+fn is_allowed_doc_name(name: &str) -> bool {
+    EXTRA_DOCS.contains(&name)
+}
+
+fn is_safe_child_path(parent: &Path, candidate: &Path, expected_filename: Option<&str>) -> bool {
+    if !candidate.is_absolute() || !parent.is_absolute() {
+        return false;
+    }
+    if candidate.parent() != Some(parent) {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Some(expected) = expected_filename
+        && candidate.file_name().and_then(|s| s.to_str()) != Some(expected)
+    {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return false;
+    }
+    true
+}
+
+fn is_owned_nmh_manifest(paths: &InstallPaths, candidate: &Path) -> bool {
+    let expected = format!("{NMH_HOST_NAME}.json");
+    paths
+        .nmh_chromium_dirs
+        .iter()
+        .chain(paths.nmh_firefox_dirs.iter())
+        .any(|dir| is_safe_child_path(dir, candidate, Some(&expected)))
+}
+
+fn is_owned_local_bin_link(paths: &InstallPaths, candidate: &Path) -> bool {
+    let Some(bin_dir) = &paths.local_bin_dir else {
+        return false;
+    };
+    let Some(fname) = candidate.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_allowed_binary_name(fname) || !is_safe_child_path(bin_dir, candidate, Some(fname)) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(candidate)
+        && meta.file_type().is_symlink()
+        && let Ok(target) = fs::read_link(candidate)
+    {
+        return target == paths.install_dir.join(fname);
+    }
+    false
+}
+
 fn copy_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst
         .parent()
@@ -202,6 +275,7 @@ fn build_linux_desktop_entry(
 }
 
 pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, String> {
+    let prev_manifest = read_manifest(paths);
     let mut actions = Vec::new();
     let mut installed_bins = Vec::new();
     let mut installed_docs = Vec::new();
@@ -224,6 +298,25 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         sources.push((fname, src));
     }
 
+    // Verify local_bin_dir ownership up front before writing or deleting anything.
+    #[cfg(unix)]
+    if let Some(bin_dir) = &paths.local_bin_dir {
+        for (fname, _) in &sources {
+            let link = bin_dir.join(fname);
+            let dst = paths.install_dir.join(fname);
+            if let Ok(meta) = fs::symlink_metadata(&link) {
+                let owned = meta.file_type().is_symlink()
+                    && fs::read_link(&link).ok().as_deref() == Some(dst.as_path());
+                if !owned {
+                    return Err(format!(
+                        "Refusing to overwrite '{}' because it is not a symlink owned by this Afflux installation.",
+                        link.display()
+                    ));
+                }
+            }
+        }
+    }
+
     if !opts.dry_run {
         fs::create_dir_all(&paths.install_dir)
             .map_err(|e| format!("create {}: {e}", paths.install_dir.display()))?;
@@ -244,14 +337,43 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
             if !opts.dry_run {
                 fs::create_dir_all(bin_dir)
                     .map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
-                if link.exists() || link.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&link);
+                if fs::symlink_metadata(&link).is_ok() {
+                    fs::remove_file(&link)
+                        .map_err(|e| format!("remove old symlink {}: {e}", link.display()))?;
                 }
                 std::os::unix::fs::symlink(&dst, &link)
                     .map_err(|e| format!("symlink {}: {e}", link.display()))?;
             }
             local_bin_links.push(link.to_string_lossy().into_owned());
         }
+    }
+
+    // Install a durable copy of the installer itself for reliable later uninstall.
+    let self_bin_name = bin_filename("afflux-installer");
+    let durable_installer = paths.install_dir.join(&self_bin_name);
+    let mut self_installer_recorded = None;
+    let candidate_self = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let s = opts.source_dir.join(&self_bin_name);
+            s.is_file().then_some(s)
+        });
+    if let Some(src_self) = candidate_self {
+        let same_file = fs::canonicalize(&src_self).ok()
+            == fs::canonicalize(&durable_installer).ok()
+            && durable_installer.exists();
+        if !same_file {
+            actions.push(format!(
+                "Install durable uninstaller {} -> {}",
+                self_bin_name,
+                durable_installer.display()
+            ));
+            if !opts.dry_run {
+                copy_atomic(&src_self, &durable_installer)?;
+            }
+        }
+        self_installer_recorded = Some(self_bin_name);
     }
 
     for doc in EXTRA_DOCS {
@@ -365,12 +487,93 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
     if paths.apply_os_registry {
         actions.push("Register per-user HKCU Uninstall entry".into());
         if !opts.dry_run {
-            let installer_exe = std::env::current_exe().unwrap_or_else(|_| desktop_bin.clone());
+            let uninstall_exe = if self_installer_recorded.is_some() {
+                durable_installer.clone()
+            } else {
+                std::env::current_exe().unwrap_or_else(|_| desktop_bin.clone())
+            };
             register_win_uninstall_entry(
                 &paths.install_dir,
-                &installer_exe,
+                &uninstall_exe,
                 env!("CARGO_PKG_VERSION"),
             )?;
+        }
+    }
+
+    // Reconcile previously owned integrations that were turned off during this update.
+    if let Some(prev) = &prev_manifest {
+        if !opts.register_nmh {
+            for old_nmh in &prev.nmh_manifests {
+                let p = PathBuf::from(old_nmh);
+                if is_owned_nmh_manifest(paths, &p) && p.exists() {
+                    actions.push(format!("Remove disabled NMH manifest {}", p.display()));
+                    if !opts.dry_run {
+                        fs::remove_file(&p)
+                            .map_err(|e| format!("remove old NMH {}: {e}", p.display()))?;
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if paths.apply_os_registry && !opts.dry_run {
+                let errs = remove_win_nmh_keys_if_owned(paths, &prev.nmh_manifests);
+                if !errs.is_empty() {
+                    return Err(format!(
+                        "failed removing old NMH registry keys: {}",
+                        errs.join("; ")
+                    ));
+                }
+            }
+        }
+        if !opts.register_autostart {
+            if let Some(old_auto) = &prev.autostart_file {
+                let p = PathBuf::from(old_auto);
+                if paths
+                    .autostart_file
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|dir| is_safe_child_path(dir, &p, Some("afflux-tray.desktop")))
+                    && p.exists()
+                {
+                    actions.push(format!("Remove disabled autostart {}", p.display()));
+                    if !opts.dry_run {
+                        fs::remove_file(&p)
+                            .map_err(|e| format!("remove old autostart {}: {e}", p.display()))?;
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if paths.apply_os_registry && !opts.dry_run {
+                let errs = remove_win_autostart_if_owned(&paths.install_dir);
+                if !errs.is_empty() {
+                    return Err(format!(
+                        "failed removing old autostart key: {}",
+                        errs.join("; ")
+                    ));
+                }
+            }
+        }
+        if !opts.create_shortcut
+            && let Some(old_sc) = &prev.shortcut_path
+        {
+            let p = PathBuf::from(old_sc);
+            let expected_name = if cfg!(windows) {
+                "Afflux.lnk"
+            } else {
+                "io.afflux.desktop"
+            };
+            if paths
+                .shortcut_path
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|dir| is_safe_child_path(dir, &p, Some(expected_name)))
+                && p.exists()
+            {
+                actions.push(format!("Remove disabled shortcut {}", p.display()));
+                if !opts.dry_run {
+                    fs::remove_file(&p)
+                        .map_err(|e| format!("remove old shortcut {}: {e}", p.display()))?;
+                }
+            }
         }
     }
 
@@ -379,6 +582,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         install_dir: paths.install_dir.to_string_lossy().into_owned(),
         binaries: installed_bins,
         docs: installed_docs,
+        self_installer: self_installer_recorded,
         nmh_manifests,
         autostart_file: autostart_recorded,
         shortcut_path: shortcut_recorded,
@@ -411,82 +615,170 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
 pub fn uninstall(paths: &InstallPaths, dry_run: bool) -> Result<OpReport, String> {
     let manifest = read_manifest(paths);
     let mut actions = Vec::new();
+    let mut failures = Vec::new();
+    let mut remaining_bins = Vec::new();
+    let mut remaining_docs = Vec::new();
+    let mut remaining_links = Vec::new();
+    let mut remaining_nmh = Vec::new();
+    let mut remaining_autostart = None;
+    let mut remaining_shortcut = None;
+    let mut remaining_self = None;
+    let mut deferred_self_delete: Option<PathBuf> = None;
 
     if let Some(m) = &manifest {
         for bin in &m.binaries {
+            if !is_allowed_binary_name(bin) {
+                continue;
+            }
             let p = paths.install_dir.join(bin);
-            if p.exists() {
+            if is_safe_child_path(&paths.install_dir, &p, Some(bin)) && p.exists() {
                 actions.push(format!("Remove {}", p.display()));
-                if !dry_run {
-                    let _ = fs::remove_file(&p);
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove {}: {e}", p.display()));
+                    remaining_bins.push(bin.clone());
                 }
             }
         }
         for doc in &m.docs {
+            if !is_allowed_doc_name(doc) {
+                continue;
+            }
             let p = paths.install_dir.join(doc);
-            if p.exists() {
+            if is_safe_child_path(&paths.install_dir, &p, Some(doc)) && p.exists() {
                 actions.push(format!("Remove {}", p.display()));
-                if !dry_run {
-                    let _ = fs::remove_file(&p);
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove {}: {e}", p.display()));
+                    remaining_docs.push(doc.clone());
                 }
             }
         }
         for link in &m.local_bin_links {
             let p = PathBuf::from(link);
-            if p.exists() || p.symlink_metadata().is_ok() {
+            if is_owned_local_bin_link(paths, &p) {
                 actions.push(format!("Remove symlink {}", p.display()));
-                if !dry_run {
-                    let _ = fs::remove_file(&p);
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove symlink {}: {e}", p.display()));
+                    remaining_links.push(link.clone());
                 }
             }
         }
         for nmh in &m.nmh_manifests {
             let p = PathBuf::from(nmh);
-            if p.exists() {
+            if is_owned_nmh_manifest(paths, &p) && p.exists() {
                 actions.push(format!("Remove NMH manifest {}", p.display()));
-                if !dry_run {
-                    let _ = fs::remove_file(&p);
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove NMH manifest {}: {e}", p.display()));
+                    remaining_nmh.push(nmh.clone());
                 }
             }
         }
         if let Some(auto) = &m.autostart_file {
             let p = PathBuf::from(auto);
-            if p.exists() {
+            let allowed = paths
+                .autostart_file
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|dir| is_safe_child_path(dir, &p, Some("afflux-tray.desktop")));
+            if allowed && p.exists() {
                 actions.push(format!("Remove autostart {}", p.display()));
-                if !dry_run {
-                    let _ = fs::remove_file(&p);
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove autostart {}: {e}", p.display()));
+                    remaining_autostart = Some(auto.clone());
                 }
             }
         }
         if let Some(sc) = &m.shortcut_path {
             let p = PathBuf::from(sc);
-            if p.exists() {
+            let expected_name = if cfg!(windows) {
+                "Afflux.lnk"
+            } else {
+                "io.afflux.desktop"
+            };
+            let allowed = paths
+                .shortcut_path
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|dir| is_safe_child_path(dir, &p, Some(expected_name)));
+            if allowed && p.exists() {
                 actions.push(format!("Remove shortcut {}", p.display()));
+                if !dry_run && let Err(e) = fs::remove_file(&p) {
+                    failures.push(format!("remove shortcut {}: {e}", p.display()));
+                    remaining_shortcut = Some(sc.clone());
+                }
+            }
+        }
+        if let Some(self_name) = &m.self_installer
+            && self_name == &bin_filename("afflux-installer")
+        {
+            let p = paths.install_dir.join(self_name);
+            if is_safe_child_path(&paths.install_dir, &p, Some(self_name)) && p.exists() {
+                let running_self = std::env::current_exe()
+                    .ok()
+                    .and_then(|c| fs::canonicalize(c).ok())
+                    == fs::canonicalize(&p).ok();
+                actions.push(format!("Remove {}", p.display()));
                 if !dry_run {
-                    let _ = fs::remove_file(&p);
+                    if cfg!(windows) && running_self {
+                        deferred_self_delete = Some(p);
+                    } else if let Err(e) = fs::remove_file(&p) {
+                        failures.push(format!("remove {}: {e}", p.display()));
+                        remaining_self = Some(self_name.clone());
+                    }
                 }
             }
         }
     }
 
     #[cfg(windows)]
-    if paths.apply_os_registry {
-        actions.push("Remove HKCU NMH, autostart, and Uninstall registry entries".into());
+    if paths.apply_os_registry
+        && let Some(m) = &manifest
+    {
+        actions.push("Remove owned HKCU NMH, autostart, and Uninstall registry entries".into());
         if !dry_run {
-            remove_win_registry_entries();
+            let reg_errors = remove_win_registry_entries_if_owned(paths, m);
+            failures.extend(reg_errors);
         }
     }
 
     let manifest_path = paths.install_dir.join(MANIFEST_FILE);
+    if !failures.is_empty() {
+        if let Some(mut updated) = manifest
+            && !dry_run
+        {
+            updated.binaries = remaining_bins;
+            updated.docs = remaining_docs;
+            updated.self_installer = remaining_self;
+            updated.nmh_manifests = remaining_nmh;
+            updated.autostart_file = remaining_autostart;
+            updated.shortcut_path = remaining_shortcut;
+            updated.local_bin_links = remaining_links;
+            if let Ok(json) = serde_json::to_string_pretty(&updated) {
+                let _ = fs::write(&manifest_path, json);
+            }
+        }
+        return Err(format!(
+            "Uninstall incomplete ({} error(s)); manifest retained:\n- {}",
+            failures.len(),
+            failures.join("\n- ")
+        ));
+    }
+
     if manifest_path.exists() {
         actions.push(format!("Remove {}", manifest_path.display()));
-        if !dry_run {
-            let _ = fs::remove_file(&manifest_path);
+        if !dry_run && let Err(e) = fs::remove_file(&manifest_path) {
+            return Err(format!("remove {}: {e}", manifest_path.display()));
         }
     }
     if !dry_run {
-        // Only succeeds if empty — preserves any unexpected user files safely.
-        let _ = fs::remove_dir(&paths.install_dir);
+        if let Some(self_exe) = deferred_self_delete {
+            #[cfg(windows)]
+            schedule_win_self_delete(&self_exe, &paths.install_dir);
+            #[cfg(not(windows))]
+            let _ = self_exe;
+        } else {
+            // Only succeeds if empty — preserves any unexpected user files safely.
+            let _ = fs::remove_dir(&paths.install_dir);
+        }
     }
 
     let verb = if dry_run {
@@ -557,10 +849,7 @@ fn register_win_uninstall_entry(
     version: &str,
 ) -> Result<(), String> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Afflux";
-    let uninstall_cmd = format!(
-        "\"{}\" --uninstall --silent",
-        installer_exe.to_string_lossy()
-    );
+    let uninstall_cmd = build_uninstall_command(installer_exe, install_dir);
     let loc = install_dir.to_string_lossy();
     run_reg(&[
         "add",
@@ -643,26 +932,115 @@ fn register_win_uninstall_entry(
 }
 
 #[cfg(windows)]
-fn remove_win_registry_entries() {
+fn query_reg_value(key: &str, value_arg: &str) -> Option<String> {
+    let out = std::process::Command::new("reg")
+        .args(["query", key, value_arg])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(pos) = line.find("REG_SZ") {
+            return Some(line[pos + "REG_SZ".len()..].trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_reg_named_value(key: &str, name: &str) -> Option<String> {
+    let out = std::process::Command::new("reg")
+        .args(["query", key, "/v", name])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(pos) = line.find("REG_SZ") {
+            return Some(line[pos + "REG_SZ".len()..].trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn remove_win_nmh_keys_if_owned(paths: &InstallPaths, owned_manifests: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let owned_lower: Vec<String> = owned_manifests
+        .iter()
+        .filter(|m| is_owned_nmh_manifest(paths, Path::new(m)))
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
     for key in [
         format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{NMH_HOST_NAME}"),
         format!(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{NMH_HOST_NAME}"),
         format!(r"HKCU\Software\Mozilla\NativeMessagingHosts\{NMH_HOST_NAME}"),
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Afflux".to_string(),
     ] {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", &key, "/f"])
-            .status();
+        let Some(current) = query_reg_value(&key, "/ve") else {
+            continue;
+        };
+        let cur_norm = fs::canonicalize(&current)
+            .unwrap_or_else(|_| PathBuf::from(&current))
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let matches = owned_lower.iter().any(|o| {
+            let o_norm = fs::canonicalize(o)
+                .unwrap_or_else(|_| PathBuf::from(o))
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            cur_norm == o_norm || cur_norm == *o
+        });
+        if matches && let Err(e) = run_reg(&["delete", &key, "/f"]) {
+            errors.push(format!("delete {key}: {e}"));
+        }
     }
-    let _ = std::process::Command::new("reg")
-        .args([
-            "delete",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "AffluxTray",
-            "/f",
-        ])
-        .status();
+    errors
+}
+
+#[cfg(windows)]
+fn remove_win_autostart_if_owned(install_dir: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let expected = format!(
+        "\"{}\"",
+        install_dir
+            .join(bin_filename("afflux-tray"))
+            .to_string_lossy()
+    );
+    if let Some(current) = query_reg_named_value(run_key, "AffluxTray")
+        && current.eq_ignore_ascii_case(&expected)
+        && let Err(e) = run_reg(&["delete", run_key, "/v", "AffluxTray", "/f"])
+    {
+        errors.push(format!("delete {run_key}\\AffluxTray: {e}"));
+    }
+    errors
+}
+
+#[cfg(windows)]
+fn remove_win_registry_entries_if_owned(paths: &InstallPaths, m: &InstallManifest) -> Vec<String> {
+    let mut errors = Vec::new();
+    errors.extend(remove_win_nmh_keys_if_owned(paths, &m.nmh_manifests));
+    errors.extend(remove_win_autostart_if_owned(&paths.install_dir));
+    let un_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Afflux";
+    if let Some(loc) = query_reg_named_value(un_key, "InstallLocation")
+        && loc.eq_ignore_ascii_case(&paths.install_dir.to_string_lossy())
+        && let Err(e) = run_reg(&["delete", un_key, "/f"])
+    {
+        errors.push(format!("delete {un_key}: {e}"));
+    }
+    errors
+}
+
+#[cfg(windows)]
+fn schedule_win_self_delete(self_exe: &Path, install_dir: &Path) {
+    let exe = self_exe.to_string_lossy().replace('"', "");
+    let dir = install_dir.to_string_lossy().replace('"', "");
+    let cmd = format!("ping -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" & rmdir \"{dir}\"");
+    let _ = std::process::Command::new("cmd").args(["/C", &cmd]).spawn();
 }
 
 #[cfg(windows)]
@@ -792,5 +1170,107 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("Missing binary"));
         assert!(!paths.install_dir.exists());
+    }
+
+    #[test]
+    fn uninstall_command_includes_quoted_install_dir() {
+        let cmd = build_uninstall_command(
+            Path::new(r"C:\Users\Me\AppData\Local\Programs\Afflux\afflux-installer.exe"),
+            Path::new(r"C:\Custom Path\Afflux"),
+        );
+        assert!(cmd.contains(r#"--install-dir "C:\Custom Path\Afflux""#));
+        assert!(cmd.contains("--uninstall --silent"));
+    }
+
+    #[test]
+    fn update_removes_disabled_integrations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("src");
+        let install_dir = tmp.path().join("custom install");
+        let chrome_dir = tmp.path().join("nmh-chrome");
+        fs::create_dir_all(&source).unwrap();
+        for name in DESKTOP_BINARIES {
+            fs::write(source.join(bin_filename(name)), b"fake-binary").unwrap();
+        }
+        let paths = InstallPaths {
+            install_dir: install_dir.clone(),
+            local_bin_dir: None,
+            nmh_chromium_dirs: vec![chrome_dir.clone()],
+            nmh_firefox_dirs: vec![],
+            autostart_file: None,
+            shortcut_path: None,
+            apply_os_registry: false,
+        };
+        install(
+            &paths,
+            &InstallOptions {
+                source_dir: source.clone(),
+                register_nmh: true,
+                register_autostart: false,
+                create_shortcut: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        let nmh_file = chrome_dir.join(format!("{NMH_HOST_NAME}.json"));
+        assert!(nmh_file.is_file());
+
+        install(
+            &paths,
+            &InstallOptions {
+                source_dir: source,
+                register_nmh: false,
+                register_autostart: false,
+                create_shortcut: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            !nmh_file.exists(),
+            "disabled NMH manifest must be removed on update"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_unowned_traversal_paths_on_uninstall() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let install_dir = tmp.path().join("installed");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(&outside, b"do-not-delete").unwrap();
+
+        let bad_manifest = InstallManifest {
+            version: "0.1.0".into(),
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            binaries: vec!["../outside.txt".into()],
+            docs: vec![],
+            self_installer: None,
+            nmh_manifests: vec![outside.to_string_lossy().into_owned()],
+            autostart_file: None,
+            shortcut_path: None,
+            local_bin_links: vec![],
+            registry_registered: false,
+        };
+        fs::write(
+            install_dir.join(MANIFEST_FILE),
+            serde_json::to_string_pretty(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let paths = InstallPaths {
+            install_dir,
+            local_bin_dir: None,
+            nmh_chromium_dirs: vec![tmp.path().join("nmh-chrome")],
+            nmh_firefox_dirs: vec![],
+            autostart_file: None,
+            shortcut_path: None,
+            apply_os_registry: false,
+        };
+        uninstall(&paths, false).unwrap();
+        assert!(
+            outside.is_file(),
+            "unowned path outside allowlist must survive uninstall"
+        );
     }
 }

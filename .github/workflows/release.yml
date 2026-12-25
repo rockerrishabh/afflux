@@ -26,13 +26,75 @@ jobs:
           node extensions/tests/run.mjs
           node extensions/package.mjs
 
+      - name: Sign Firefox XPI via AMO (stable tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${WEB_EXT_API_KEY}" || -z "${WEB_EXT_API_SECRET}" ]]; then
+            echo "::error::Missing AMO_JWT_ISSUER or AMO_JWT_SECRET repository secret for stable tag signing."
+            exit 1
+          fi
+          ver="$(node -p "JSON.parse(require('fs').readFileSync('extensions/dist/firefox/manifest.json','utf8')).version")"
+          if [[ "$RELEASE_TAG" != "v$ver" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match Firefox manifest version v$ver."
+            exit 1
+          fi
+          rm -rf extensions/dist/signed extensions/dist/afflux-firefox-v*.xpi
+          npx --yes web-ext@10.10.0 sign \
+            --channel=unlisted \
+            --source-dir=extensions/dist/firefox \
+            --artifacts-dir=extensions/dist/signed
+          signed_xpis=(extensions/dist/signed/*.xpi)
+          if [[ "${#signed_xpis[@]}" -ne 1 || ! -f "${signed_xpis[0]}" ]]; then
+            echo "::error::Expected exactly one signed XPI from web-ext sign."
+            exit 1
+          fi
+          out_xpi="extensions/dist/afflux-firefox-v${ver}.xpi"
+          cp "${signed_xpis[0]}" "$out_xpi"
+          xpi_sha="$(sha256sum "$out_xpi" | awk '{print $1}')"
+          node -e '
+            const fs = require("fs");
+            const [ver, tag, repo, sha] = process.argv.slice(1);
+            const manifest = JSON.parse(fs.readFileSync("extensions/dist/firefox/manifest.json", "utf8"));
+            const id = manifest.browser_specific_settings.gecko.id;
+            const minVer = manifest.browser_specific_settings.gecko.strict_min_version;
+            const updates = {
+              addons: {
+                [id]: {
+                  updates: [{
+                    version: ver,
+                    update_link: `https://github.com/${repo}/releases/download/${tag}/afflux-firefox-v${ver}.xpi`,
+                    update_hash: `sha256:${sha}`,
+                    applications: { gecko: { strict_min_version: minVer } },
+                  }],
+                },
+              },
+            };
+            fs.writeFileSync("extensions/dist/updates.json", JSON.stringify(updates, null, 2) + "\n");
+          ' "$ver" "$RELEASE_TAG" "$REPO_SLUG" "$xpi_sha"
+          (cd extensions/dist && sha256sum afflux-chromium-v*.zip afflux-firefox-v*.xpi updates.json > SHA256SUMS.txt)
+
+      - name: Label unsigned Firefox XPI (prerelease or manual dispatch)
+        if: "!(startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))"
+        run: |
+          for f in extensions/dist/afflux-firefox-v*.xpi; do
+            mv "$f" "${f/afflux-firefox-v/afflux-firefox-unsigned-v}"
+          done
+          sed -i 's/afflux-firefox-v/afflux-firefox-unsigned-v/g' extensions/dist/SHA256SUMS.txt
+
       - name: Upload extension packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: afflux-extensions
           path: |
             extensions/dist/afflux-chromium-v*.zip
-            extensions/dist/afflux-firefox-v*.xpi
+            extensions/dist/afflux-firefox-*.xpi
+            extensions/dist/updates.json
             extensions/dist/SHA256SUMS.txt
 
   build-desktop:
@@ -56,7 +118,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -128,5 +190,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" dist/* --generate-notes --prerelease --title "Afflux $tag"
+          if [[ "$tag" == *-* ]]; then
+            args=(--generate-notes --prerelease --title "Afflux $tag" --notes "Prerelease build. Chromium extension ZIP is for unpacked loading; Firefox XPI is unsigned (development/testing only).")
+          else
+            args=(--generate-notes --title "Afflux $tag" --notes "Stable release. Chromium extension ZIP is for unpacked loading; Firefox XPI is Mozilla AMO-signed (unlisted self-hosted) with auto-updates via updates.json.")
+          fi
+          gh release create "$tag" dist/* "${args[@]}"
 
