@@ -37,6 +37,19 @@ export struct SidecarRow {
     verified: bool,
 }
 
+export struct FilterChipRow {
+    key: string,
+    label: string,
+    count: string,
+}
+
+export struct QueueManageRow {
+    id: string,
+    name: string,
+    meta: string,
+    enabled: bool,
+}
+
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
@@ -46,17 +59,23 @@ component ActionButton inherits Rectangle {
     in property <bool> dark: true;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
     height: 30px;
     horizontal-stretch: 0;
     border-radius: 6px;
-    border-width: root.ghost && !ta.has-hover ? 0px : 1px;
-    border-color: !root.enabled
-        ? (root.dark ? #202d38 : #dce5e3)
-        : root.primary
-            ? (root.dark ? #5de4c7 : #0f766e)
-            : root.danger
-                ? (root.dark ? #6e2b2e : #f5b8ba)
-                : (root.dark ? #2b3c4b : #cbd7d4);
+    border-width: fs.has-focus ? 2px : (root.ghost && !ta.has-hover ? 0px : 1px);
+    border-color: fs.has-focus
+        ? (root.dark ? #5de4c7 : #0f766e)
+        : !root.enabled
+            ? (root.dark ? #202d38 : #dce5e3)
+            : root.primary
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : root.danger
+                    ? (root.dark ? #6e2b2e : #f5b8ba)
+                    : (root.dark ? #2b3c4b : #cbd7d4);
     background: !root.enabled
         ? (root.ghost ? transparent : (root.dark ? #141d25 : #edf3f2))
         : root.primary
@@ -102,9 +121,22 @@ component ActionButton inherits Rectangle {
         visible: false;
     }
 
-    ta := TouchArea {
+    fs := FocusScope {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
     }
 }
 
@@ -115,8 +147,13 @@ component SidebarItem inherits Rectangle {
     in property <bool> dark: true;
     callback clicked();
 
-    height: 32px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    height: 30px;
     border-radius: 6px;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: root.dark ? #5de4c7 : #0f766e;
     background: root.active
         ? (root.dark ? #14332c : #dff4ee)
         : ta.has-hover
@@ -125,9 +162,9 @@ component SidebarItem inherits Rectangle {
 
     if root.active : Rectangle {
         x: 2px;
-        y: 7px;
+        y: 6px;
         width: 3px;
-        height: parent.height - 14px;
+        height: parent.height - 12px;
         border-radius: 2px;
         background: root.dark ? #5de4c7 : #0f766e;
     }
@@ -158,8 +195,20 @@ component SidebarItem inherits Rectangle {
         }
     }
 
-    ta := TouchArea {
-        clicked => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
     }
 }
 
@@ -170,7 +219,12 @@ component SortHeader inherits Rectangle {
     in property <bool> dark: true;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+
     height: 28px;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: root.dark ? #5de4c7 : #0f766e;
     background: ta.has-hover ? (root.dark ? #19242e : #e9f1ef) : transparent;
 
     HorizontalLayout {
@@ -188,8 +242,20 @@ component SortHeader inherits Rectangle {
         }
     }
 
-    ta := TouchArea {
-        clicked => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
     }
 }
 
@@ -236,10 +302,11 @@ export component MainWindow inherits Window {
     preferred-height: 700px;
     min-width: 860px;
     min-height: 520px;
-    background: root.dark-mode ? #10161d : #f2f7f6;
+    background: root.theme-mode == "amoled" ? #000000 : (root.dark-mode ? #10161d : #f2f7f6);
 
     // Theme, density & layout state
-    in-out property <bool> dark-mode: true;
+    in-out property <string> theme-mode: "dark"; // "dark" | "amoled" | "light"
+    in-out property <bool> dark-mode: root.theme-mode != "light";
     in-out property <bool> compact-mode: false;
     in-out property <bool> show-details: true;
     in property <bool> connected: false;
@@ -249,6 +316,7 @@ export component MainWindow inherits Window {
     in property <string> connection-label: "Connecting...";
     in property <string> aggregate-speed-text: "0 B/s";
     in property <string> counts-text: "0 downloads";
+    in property <string> kpi-summary-text: "Active: 0 · Speed: 0 B/s · Queues: 1";
     in property <[float]> speed-bars: [];
 
     // Sidebar counts
@@ -259,10 +327,15 @@ export component MainWindow inherits Window {
     in property <string> count-completed: "0";
     in property <string> count-failed: "0";
 
-    // Filter & sort state
+    // Filter, search & sort state
     in-out property <string> active-filter: "all";
+    in-out property <string> active-category: "";
+    in-out property <string> active-queue-id: "";
+    in-out property <string> search-query: "";
     in-out property <string> sort-column: "id";
     in-out property <bool> sort-ascending: false;
+    in property <[FilterChipRow]> category-filters: [];
+    in property <[FilterChipRow]> queue-filters: [];
 
     // Add bar
     in-out property <string> add-url: "";
@@ -281,8 +354,13 @@ export component MainWindow inherits Window {
     in property <string> detail-progress-text: "";
     in property <string> detail-size-text: "";
     in property <string> detail-speed-text: "";
+    in property <string> detail-eta-text: "—";
+    in property <string> detail-category-text: "";
+    in property <string> detail-queue-text: "Main Queue";
+    in property <string> detail-path-text: "";
     in property <string> detail-connections-text: "";
     in property <string> detail-range-text: "";
+    in property <string> detail-auth-text: "";
     in property <string> detail-error-text: "";
     in property <[SegmentBar]> detail-segments: [];
 
@@ -300,6 +378,16 @@ export component MainWindow inherits Window {
     in property <string> cancel-target-label: "";
     in property <string> cancel-target-id: "";
 
+    // Remove / Delete history modal
+    in-out property <bool> show-remove-dialog: false;
+    in property <string> remove-target-label: "";
+    in-out property <bool> remove-delete-file: false;
+
+    // Batch Import modal
+    in-out property <bool> show-batch-dialog: false;
+    in-out property <string> batch-input: "";
+    in property <string> batch-preview-text: "Supports one URL per line and ranges like part[01-10].zip";
+
     // Media Quality / Subtitle picker modal
     in-out property <bool> show-media-dialog: false;
     in-out property <string> media-url: "";
@@ -310,13 +398,17 @@ export component MainWindow inherits Window {
     in property <string> media-error: "";
     in property <[MediaTrackRow]> media-tracks: [];
 
-    // Settings modal
+    // Tabbed Settings modal
     in-out property <bool> show-settings-dialog: false;
+    in-out property <string> settings-tab: "general";
     in property <bool> settings-loaded: false;
     in-out property <string> settings-download-dir: "";
     in-out property <string> settings-speed-kbps: "0";
     in-out property <string> settings-proxy: "";
+    in-out property <string> settings-proxy-secret: "";
+    in property <string> settings-proxy-status: "Not configured";
     in-out property <string> settings-max-concurrent: "3";
+    in-out property <string> settings-max-per-host: "4";
     in-out property <string> settings-connections: "4";
     in-out property <bool> settings-check-updates: true;
     in property <string> settings-keyring-status: "";
@@ -325,25 +417,39 @@ export component MainWindow inherits Window {
     in property <string> settings-sidecar-summary: "Not checked";
     in property <bool> settings-sidecars-busy: false;
     in property <[SidecarRow]> settings-sidecars: [];
+    in property <[QueueManageRow]> queue-manage-rows: [];
+    in-out property <string> new-queue-name: "";
+    in property <string> diagnostics-text: "";
 
     // About modal
     in-out property <bool> show-about-dialog: false;
     in property <string> app-version: "0.2.0";
-    in property <string> protocol-version-label: "IPC v5";
+    in property <string> protocol-version-label: "IPC v6";
 
     // Callbacks handled by Rust controller
     callback toggle-theme();
+    callback set-theme-mode(string);
     callback toggle-compact();
     callback toggle-details();
     callback retry-connect();
     callback filter-changed(string);
+    callback category-changed(string);
+    callback queue-filter-changed(string);
+    callback search-changed(string);
     callback sort-changed(string);
     callback select-row(string);
+    callback move-selection(int);
     callback add-download(string, string);
+    callback submit-batch(string);
+    callback preview-batch(string);
     callback pause-selected();
     callback resume-selected();
+    callback open-selected-file();
+    callback open-selected-folder();
     callback open-cancel-dialog();
     callback confirm-cancel();
+    callback open-remove-dialog();
+    callback confirm-remove(bool);
     callback pause-all();
     callback resume-all();
     callback open-refresh-dialog();
@@ -352,23 +458,31 @@ export component MainWindow inherits Window {
     callback extract-media(string);
     callback download-media-track(string);
     callback open-settings-dialog();
-    callback save-settings(string, string, string, string, string, bool);
+    callback save-settings(string, string, string, string, string, string, bool);
+    callback save-proxy-secret(string);
+    callback clear-proxy-secret();
+    callback create-queue(string);
+    callback pause-queue(string);
+    callback resume-queue(string);
+    callback delete-queue(string);
     callback install-sidecars();
     callback remove-sidecars();
     callback check-for-updates();
 
-    // Signal Mint tokens
-    property <color> surface: root.dark-mode ? #141d25 : #ffffff;
-    property <color> surface-elevated: root.dark-mode ? #1c2934 : #ffffff;
-    property <color> surface-subtle: root.dark-mode ? #121920 : #f4f9f8;
-    property <color> border: root.dark-mode ? #253544 : #d8e4e1;
-    property <color> fg: root.dark-mode ? #eef5f8 : #10201d;
-    property <color> fg-muted: root.dark-mode ? #8ca0b2 : #546a66;
+    // Signal Mint tokens (Dark / AMOLED / Light)
+    property <color> surface: root.theme-mode == "amoled" ? #070b0e : (root.dark-mode ? #141d25 : #ffffff);
+    property <color> surface-elevated: root.theme-mode == "amoled" ? #0e151b : (root.dark-mode ? #1c2934 : #ffffff);
+    property <color> surface-subtle: root.theme-mode == "amoled" ? #040709 : (root.dark-mode ? #121920 : #f4f9f8);
+    property <color> border: root.theme-mode == "amoled" ? #1b2834 : (root.dark-mode ? #253544 : #d8e4e1);
+    property <color> fg: root.theme-mode == "amoled" ? #f2f7f9 : (root.dark-mode ? #eef5f8 : #10201d);
+    property <color> fg-muted: root.theme-mode == "amoled" ? #7f96a8 : (root.dark-mode ? #8ca0b2 : #546a66);
     property <color> accent: root.dark-mode ? #5de4c7 : #0f766e;
 
     property <bool> any-modal-open: root.show-refresh-dialog
         || root.show-settings-dialog
         || root.show-cancel-dialog
+        || root.show-remove-dialog
+        || root.show-batch-dialog
         || root.show-media-dialog
         || root.show-about-dialog;
 
@@ -378,6 +492,8 @@ export component MainWindow inherits Window {
                 root.show-refresh-dialog = false;
                 root.show-settings-dialog = false;
                 root.show-cancel-dialog = false;
+                root.show-remove-dialog = false;
+                root.show-batch-dialog = false;
                 root.show-media-dialog = false;
                 root.show-about-dialog = false;
                 return accept;
@@ -389,6 +505,18 @@ export component MainWindow inherits Window {
             if (!root.any-modal-open) {
                 if (event.modifiers.control && (event.text == "n" || event.text == "N")) {
                     url-input.focus();
+                    return accept;
+                }
+                if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                    search-input.focus();
+                    return accept;
+                }
+                if (event.modifiers.control && (event.text == "b" || event.text == "B")) {
+                    root.show-batch-dialog = true;
+                    return accept;
+                }
+                if (event.modifiers.control && event.text == ",") {
+                    root.open-settings-dialog();
                     return accept;
                 }
                 if (event.modifiers.control && (event.text == "p" || event.text == "P")) {
@@ -403,8 +531,16 @@ export component MainWindow inherits Window {
                     root.open-media-dialog(root.add-url);
                     return accept;
                 }
-                if (event.text == Key.Delete && root.connected) {
-                    if (root.has-selection) { root.open-cancel-dialog(); }
+                if (event.text == Key.UpArrow) {
+                    root.move-selection(-1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.move-selection(1);
+                    return accept;
+                }
+                if (event.text == Key.Delete && root.connected && root.has-selection) {
+                    root.open-remove-dialog();
                     return accept;
                 }
             }
@@ -453,7 +589,7 @@ export component MainWindow inherits Window {
                     }
 
                     Text {
-                        text: "CATEGORIES";
+                        text: "STATUS";
                         font-size: 10px;
                         font-weight: 600;
                         letter-spacing: 0.8px;
@@ -461,20 +597,59 @@ export component MainWindow inherits Window {
                         horizontal-alignment: left;
                     }
 
-                    SidebarItem { label: "All Downloads"; count: root.count-all; dark: root.dark-mode; active: root.active-filter == "all"; clicked => { root.filter-changed("all"); } }
+                    SidebarItem { label: "All Downloads"; count: root.count-all; dark: root.dark-mode; active: root.active-filter == "all" && root.active-category == "" && root.active-queue-id == ""; clicked => { root.filter-changed("all"); root.category-changed(""); root.queue-filter-changed(""); } }
                     SidebarItem { label: "Downloading"; count: root.count-downloading; dark: root.dark-mode; active: root.active-filter == "downloading"; clicked => { root.filter-changed("downloading"); } }
                     SidebarItem { label: "Queued"; count: root.count-queued; dark: root.dark-mode; active: root.active-filter == "queued"; clicked => { root.filter-changed("queued"); } }
                     SidebarItem { label: "Paused"; count: root.count-paused; dark: root.dark-mode; active: root.active-filter == "paused"; clicked => { root.filter-changed("paused"); } }
                     SidebarItem { label: "Completed"; count: root.count-completed; dark: root.dark-mode; active: root.active-filter == "completed"; clicked => { root.filter-changed("completed"); } }
                     SidebarItem { label: "Failed / Changed"; count: root.count-failed; dark: root.dark-mode; active: root.active-filter == "failed"; clicked => { root.filter-changed("failed"); } }
 
+                    if root.category-filters.length > 0 : Rectangle { height: 6px; }
+                    if root.category-filters.length > 0 : Text {
+                        text: "CATEGORIES";
+                        font-size: 10px;
+                        font-weight: 600;
+                        letter-spacing: 0.8px;
+                        color: root.fg-muted;
+                        horizontal-alignment: left;
+                    }
+                    for cat in root.category-filters : SidebarItem {
+                        label: cat.label;
+                        count: cat.count;
+                        dark: root.dark-mode;
+                        active: root.active-category == cat.key;
+                        clicked => { root.category-changed(root.active-category == cat.key ? "" : cat.key); }
+                    }
+
+                    if root.queue-filters.length > 0 : Rectangle { height: 6px; }
+                    if root.queue-filters.length > 0 : Text {
+                        text: "QUEUES";
+                        font-size: 10px;
+                        font-weight: 600;
+                        letter-spacing: 0.8px;
+                        color: root.fg-muted;
+                        horizontal-alignment: left;
+                    }
+                    for qf in root.queue-filters : SidebarItem {
+                        label: qf.label;
+                        count: qf.count;
+                        dark: root.dark-mode;
+                        active: root.active-queue-id == qf.key;
+                        clicked => { root.queue-filter-changed(root.active-queue-id == qf.key ? "" : qf.key); }
+                    }
+
                     Rectangle { vertical-stretch: 1; }
                     Rectangle { height: 1px; background: root.border; }
 
+                    SidebarItem { label: "Batch Import"; dark: root.dark-mode; clicked => { root.show-batch-dialog = true; } }
                     SidebarItem { label: "Media Extractor"; dark: root.dark-mode; clicked => { root.open-media-dialog(root.add-url); } }
                     SidebarItem { label: "Settings"; dark: root.dark-mode; clicked => { root.open-settings-dialog(); } }
                     SidebarItem { label: "About Afflux"; dark: root.dark-mode; clicked => { root.show-about-dialog = true; } }
-                    SidebarItem { label: root.dark-mode ? "Light Theme" : "Dark Theme"; dark: root.dark-mode; clicked => { root.toggle-theme(); } }
+                    SidebarItem {
+                        label: root.theme-mode == "dark" ? "Theme: Dark" : (root.theme-mode == "amoled" ? "Theme: AMOLED" : "Theme: Light");
+                        dark: root.dark-mode;
+                        clicked => { root.toggle-theme(); }
+                    }
                 }
             }
             Rectangle { width: 1px; background: root.border; }
@@ -518,6 +693,13 @@ export component MainWindow inherits Window {
                             enabled: root.connected && root.has-selection;
                             clicked => { root.open-cancel-dialog(); }
                         }
+                        ActionButton {
+                            label: "Remove";
+                            dark: root.dark-mode;
+                            ghost: true;
+                            enabled: root.connected && root.has-selection;
+                            clicked => { root.open-remove-dialog(); }
+                        }
 
                         Rectangle { width: 1px; height: 22px; background: root.border; }
 
@@ -537,6 +719,13 @@ export component MainWindow inherits Window {
                         }
 
                         Rectangle { horizontal-stretch: 1; }
+
+                        search-input := LineEdit {
+                            width: 190px;
+                            placeholder-text: "Search (Ctrl+F)...";
+                            text <=> root.search-query;
+                            edited(val) => { root.search-changed(val); }
+                        }
 
                         ActionButton {
                             label: root.compact-mode ? "Comfy" : "Compact";
@@ -646,7 +835,38 @@ export component MainWindow inherits Window {
                 }
                 Rectangle { height: 1px; background: root.border; }
 
-                // Table + Optional Right Details Drawer
+                // Compact Summary KPI Strip (keeps immediate download-list focus)
+                Rectangle {
+                    height: 28px;
+                    background: root.surface-subtle;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text {
+                            text: root.kpi-summary-text;
+                            font-size: 11px;
+                            color: root.fg-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        if root.active-category != "" || root.active-queue-id != "" || root.search-query != "" : ActionButton {
+                            label: "Clear Filters";
+                            ghost: true;
+                            dark: root.dark-mode;
+                            height: 22px;
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                                root.category-changed("");
+                                root.queue-filter-changed("");
+                                root.filter-changed("all");
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: root.border; }
                 HorizontalLayout {
                     vertical-stretch: 1;
 
@@ -675,7 +895,7 @@ export component MainWindow inherits Window {
                         // Queue Table Body
                         Rectangle {
                             vertical-stretch: 1;
-                            background: root.dark-mode ? #10161d : #ffffff;
+                            background: root.theme-mode == "amoled" ? #000000 : (root.dark-mode ? #10161d : #ffffff);
 
                             if root.rows.length == 0 : VerticalLayout {
                                 alignment: center;
@@ -897,12 +1117,33 @@ export component MainWindow inherits Window {
                                     Text { text: root.detail-speed-text; font-size: 11px; color: root.accent; font-weight: 600; }
                                 }
                                 HorizontalLayout {
+                                    Text { text: "ETA"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
+                                    Text { text: root.detail-eta-text; font-size: 11px; color: root.fg; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Category"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
+                                    Text { text: root.detail-category-text; font-size: 11px; color: root.fg; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Queue"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
+                                    Text { text: root.detail-queue-text; font-size: 11px; color: root.fg; }
+                                }
+                                HorizontalLayout {
                                     Text { text: "Connections"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
                                     Text { text: root.detail-connections-text; font-size: 11px; color: root.fg; }
                                 }
                                 HorizontalLayout {
                                     Text { text: "Range Resume"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
                                     Text { text: root.detail-range-text; font-size: 11px; color: root.fg; }
+                                }
+                                if root.detail-auth-text != "" : HorizontalLayout {
+                                    Text { text: "Auth"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
+                                    Text { text: root.detail-auth-text; font-size: 11px; color: root.accent; }
+                                }
+                                if root.detail-path-text != "" : VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: "Output Path"; font-size: 10px; color: root.fg-muted; }
+                                    Text { text: root.detail-path-text; font-size: 10px; color: root.fg; wrap: word-wrap; }
                                 }
 
                                 if root.detail-segments.length > 0 : VerticalLayout {
@@ -971,6 +1212,23 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         enabled: root.connected;
                                         clicked => { root.pause-selected(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ActionButton {
+                                        label: "Open File";
+                                        dark: root.dark-mode;
+                                        horizontal-stretch: 1;
+                                        enabled: root.detail-state-key == "completed" && root.detail-path-text != "";
+                                        clicked => { root.open-selected-file(); }
+                                    }
+                                    ActionButton {
+                                        label: "Open Folder";
+                                        dark: root.dark-mode;
+                                        horizontal-stretch: 1;
+                                        enabled: root.detail-path-text != "";
+                                        clicked => { root.open-selected-folder(); }
                                     }
                                 }
                             }
@@ -1082,6 +1340,93 @@ export component MainWindow inherits Window {
                                     root.refresh-user-agent,
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove / Delete History Confirmation Modal
+        if root.show-remove-dialog : Rectangle {
+            background: #00000099;
+            TouchArea {}
+            Rectangle {
+                width: 440px;
+                height: 210px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.border;
+                background: root.surface-elevated;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    Text { text: "Remove download from list?"; font-size: 15px; font-weight: 600; color: root.fg; }
+                    Text { text: root.remove-target-label; font-size: 12px; color: root.fg; wrap: word-wrap; }
+                    CheckBox {
+                        text: "Also delete downloaded file from disk";
+                        checked <=> root.remove-delete-file;
+                    }
+                    Text { text: "Active or queued downloads must be paused or canceled first."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        ActionButton { label: "Keep"; dark: root.dark-mode; clicked => { root.show-remove-dialog = false; } }
+                        ActionButton {
+                            label: root.remove-delete-file ? "Remove & Delete File" : "Remove";
+                            danger: true;
+                            dark: root.dark-mode;
+                            clicked => { root.confirm-remove(root.remove-delete-file); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Batch Import Modal (Ctrl+B)
+        if root.show-batch-dialog : Rectangle {
+            background: #00000099;
+            TouchArea {}
+            Rectangle {
+                width: 580px;
+                height: 360px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.border;
+                background: root.surface-elevated;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    Text { text: "Batch URL Import"; font-size: 15px; font-weight: 600; color: root.fg; }
+                    Text { text: "Paste URLs separated by spaces or commas, or use wildcards like https://example.com/part[01-10].zip (cap: 500 URLs)."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+                    LineEdit {
+                        placeholder-text: "https://example.com/file[01-05].zip";
+                        text <=> root.batch-input;
+                        edited(val) => { root.preview-batch(val); }
+                        accepted => {
+                            if (root.batch-input != "") {
+                                root.submit-batch(root.batch-input);
+                            }
+                        }
+                    }
+                    Text { text: root.batch-preview-text; font-size: 11px; color: root.accent; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        ActionButton { label: "Cancel"; dark: root.dark-mode; clicked => { root.show-batch-dialog = false; } }
+                        ActionButton {
+                            label: "Add All";
+                            primary: true;
+                            dark: root.dark-mode;
+                            enabled: root.connected && root.batch-input != "";
+                            clicked => { root.submit-batch(root.batch-input); }
                         }
                     }
                 }
@@ -1264,13 +1609,13 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Settings Modal
+        // Tabbed Settings Modal
         if root.show-settings-dialog : Rectangle {
             background: #00000099;
             TouchArea {}
             Rectangle {
-                width: 560px;
-                height: 540px;
+                width: 760px;
+                height: 520px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -1278,119 +1623,236 @@ export component MainWindow inherits Window {
                 border-color: root.border;
                 background: root.surface-elevated;
 
-                ScrollView {
+                HorizontalLayout {
+                    // Left Settings Nav
+                    Rectangle {
+                        width: 170px;
+                        background: root.surface-subtle;
+                        border-top-left-radius: 10px;
+                        border-bottom-left-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            Text { text: "SETTINGS"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: root.fg-muted; }
+                            SidebarItem { label: "General"; dark: root.dark-mode; active: root.settings-tab == "general"; clicked => { root.settings-tab = "general"; } }
+                            SidebarItem { label: "Connection & Proxy"; dark: root.dark-mode; active: root.settings-tab == "network"; clicked => { root.settings-tab = "network"; } }
+                            SidebarItem { label: "Queues"; dark: root.dark-mode; active: root.settings-tab == "queues"; clicked => { root.settings-tab = "queues"; } }
+                            SidebarItem { label: "Media Sidecars"; dark: root.dark-mode; active: root.settings-tab == "sidecars"; clicked => { root.settings-tab = "sidecars"; } }
+                            SidebarItem { label: "Diagnostics"; dark: root.dark-mode; active: root.settings-tab == "diagnostics"; clicked => { root.settings-tab = "diagnostics"; } }
+                            SidebarItem { label: "Appearance"; dark: root.dark-mode; active: root.settings-tab == "appearance"; clicked => { root.settings-tab = "appearance"; } }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                    }
+                    Rectangle { width: 1px; background: root.border; }
+
+                    // Right Settings Content
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         padding: 18px;
-                        spacing: 9px;
+                        spacing: 10px;
 
-                        Text { text: "Afflux Settings"; font-size: 16px; font-weight: 600; color: root.fg; }
-
-                        Text { text: "Default download directory"; font-size: 11px; color: root.fg-muted; }
-                        LineEdit { text <=> root.settings-download-dir; }
-
-                        HorizontalLayout {
-                            spacing: 10px;
+                        ScrollView {
+                            vertical-stretch: 1;
                             VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                Text { text: "Global speed limit (KB/s, 0 = unlimited)"; font-size: 11px; color: root.fg-muted; }
-                                LineEdit { text <=> root.settings-speed-kbps; }
-                            }
-                            VerticalLayout {
-                                width: 104px;
-                                spacing: 4px;
-                                Text { text: "Max concurrent"; font-size: 11px; color: root.fg-muted; }
-                                LineEdit { text <=> root.settings-max-concurrent; }
-                            }
-                            VerticalLayout {
-                                width: 92px;
-                                spacing: 4px;
-                                Text { text: "Connections"; font-size: 11px; color: root.fg-muted; }
-                                LineEdit { text <=> root.settings-connections; }
-                            }
-                        }
+                                alignment: start;
+                                spacing: 10px;
 
-                        Text { text: "Proxy URL (http://, https://, or socks5:// — empty for system proxy)"; font-size: 11px; color: root.fg-muted; }
-                        LineEdit { placeholder-text: "socks5://127.0.0.1:1080"; text <=> root.settings-proxy; }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            CheckBox {
-                                text: "Check GitHub Releases for updates (no telemetry)";
-                                checked <=> root.settings-check-updates;
-                                horizontal-stretch: 1;
-                            }
-                            ActionButton {
-                                label: "Check Now";
-                                dark: root.dark-mode;
-                                enabled: root.connected;
-                                clicked => { root.check-for-updates(); }
-                            }
-                        }
-                        if root.settings-update-status != "" : Text {
-                            text: root.settings-update-status;
-                            font-size: 11px;
-                            color: root.accent;
-                            wrap: word-wrap;
-                        }
-
-                        Rectangle { height: 1px; background: root.border; }
-
-                        // Media Sidecars card
-                        HorizontalLayout {
-                            spacing: 8px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
-                                Text { text: "Media Sidecars (yt-dlp + yt-dlp-ejs + QuickJS + ffmpeg)"; font-size: 12px; font-weight: 600; color: root.fg; }
-                                Text { text: root.settings-sidecar-summary; font-size: 11px; color: root.fg-muted; overflow: elide; }
-                            }
-                            ActionButton {
-                                label: "Remove";
-                                danger: true;
-                                dark: root.dark-mode;
-                                enabled: root.connected && !root.settings-sidecars-busy;
-                                clicked => { root.remove-sidecars(); }
-                            }
-                            ActionButton {
-                                label: root.settings-sidecars-busy ? "Working..." : "Install / Update";
-                                dark: root.dark-mode;
-                                enabled: root.connected && !root.settings-sidecars-busy;
-                                clicked => { root.install-sidecars(); }
-                            }
-                        }
-                        for sc in root.settings-sidecars : Rectangle {
-                            height: 24px;
-                            border-radius: 4px;
-                            background: root.surface-subtle;
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                Text { text: sc.name; font-size: 11px; font-weight: 600; color: root.fg; width: 100px; vertical-alignment: center; }
-                                Text { text: sc.version; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                                Text {
-                                    text: sc.status;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: sc.verified ? (root.dark-mode ? #5de4c7 : #0f766e) : #fbbf24;
-                                    vertical-alignment: center;
+                                if root.settings-tab == "general" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "General"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    Text { text: "Default download directory"; font-size: 11px; color: root.fg-muted; }
+                                    LineEdit { text <=> root.settings-download-dir; }
+                                    Text { text: "Global speed limit (KB/s, 0 = unlimited)"; font-size: 11px; color: root.fg-muted; }
+                                    LineEdit { text <=> root.settings-speed-kbps; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        CheckBox {
+                                            text: "Check GitHub Releases for updates (no telemetry)";
+                                            checked <=> root.settings-check-updates;
+                                            horizontal-stretch: 1;
+                                        }
+                                        ActionButton {
+                                            label: "Check Now";
+                                            dark: root.dark-mode;
+                                            enabled: root.connected;
+                                            clicked => { root.check-for-updates(); }
+                                        }
+                                    }
+                                    if root.settings-update-status != "" : Text {
+                                        text: root.settings-update-status;
+                                        font-size: 11px;
+                                        color: root.accent;
+                                        wrap: word-wrap;
+                                    }
                                 }
-                            }
-                        }
 
-                        Rectangle {
-                            height: 28px;
-                            border-radius: 6px;
-                            background: root.surface-subtle;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                Text {
-                                    text: "Keyring: " + root.settings-keyring-status;
-                                    font-size: 11px;
-                                    color: root.fg-muted;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                                if root.settings-tab == "network" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Connection & Proxy"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Max concurrent downloads"; font-size: 11px; color: root.fg-muted; }
+                                            LineEdit { text <=> root.settings-max-concurrent; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Max per host"; font-size: 11px; color: root.fg-muted; }
+                                            LineEdit { text <=> root.settings-max-per-host; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Connections / file"; font-size: 11px; color: root.fg-muted; }
+                                            LineEdit { text <=> root.settings-connections; }
+                                        }
+                                    }
+                                    Text { text: "Plain proxy URL (no credentials — saved to settings.json)"; font-size: 11px; color: root.fg-muted; }
+                                    LineEdit { placeholder-text: "socks5://127.0.0.1:1080"; text <=> root.settings-proxy; }
+
+                                    Rectangle { height: 1px; background: root.border; }
+                                    Text { text: "Authenticated Proxy (stored in OS Keyring, never plaintext)"; font-size: 12px; font-weight: 600; color: root.fg; }
+                                    Text { text: "Status: " + root.settings-proxy-status; font-size: 11px; color: root.fg-muted; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "http://user:pass@proxy.example:8080";
+                                            input-type: password;
+                                            text <=> root.settings-proxy-secret;
+                                        }
+                                        ActionButton {
+                                            label: "Save Keyring";
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && root.settings-proxy-secret != "";
+                                            clicked => { root.save-proxy-secret(root.settings-proxy-secret); }
+                                        }
+                                        ActionButton {
+                                            label: "Clear";
+                                            danger: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected;
+                                            clicked => { root.clear-proxy-secret(); }
+                                        }
+                                    }
+                                }
+
+                                if root.settings-tab == "queues" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Named Queues"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "New queue name (e.g. Night Batch)...";
+                                            text <=> root.new-queue-name;
+                                        }
+                                        ActionButton {
+                                            label: "Create Queue";
+                                            primary: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && root.new-queue-name != "";
+                                            clicked => { root.create-queue(root.new-queue-name); }
+                                        }
+                                    }
+                                    for qr in root.queue-manage-rows : Rectangle {
+                                        height: 38px;
+                                        border-radius: 6px;
+                                        background: root.surface-subtle;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                Text { text: qr.name; font-size: 12px; font-weight: 600; color: root.fg; overflow: elide; }
+                                                Text { text: qr.meta; font-size: 10px; color: root.fg-muted; overflow: elide; }
+                                            }
+                                            ActionButton { label: "Pause"; ghost: true; dark: root.dark-mode; clicked => { root.pause-queue(qr.id); } }
+                                            ActionButton { label: "Resume"; ghost: true; dark: root.dark-mode; clicked => { root.resume-queue(qr.id); } }
+                                            if qr.id != "1" : ActionButton { label: "Delete"; danger: true; ghost: true; dark: root.dark-mode; clicked => { root.delete-queue(qr.id); } }
+                                        }
+                                    }
+                                }
+
+                                if root.settings-tab == "sidecars" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Media Sidecars"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    Text { text: root.settings-sidecar-summary; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton {
+                                            label: root.settings-sidecars-busy ? "Working..." : "Install / Update";
+                                            primary: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && !root.settings-sidecars-busy;
+                                            clicked => { root.install-sidecars(); }
+                                        }
+                                        ActionButton {
+                                            label: "Remove Managed";
+                                            danger: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && !root.settings-sidecars-busy;
+                                            clicked => { root.remove-sidecars(); }
+                                        }
+                                    }
+                                    for sc in root.settings-sidecars : Rectangle {
+                                        height: 28px;
+                                        border-radius: 5px;
+                                        background: root.surface-subtle;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text { text: sc.name; font-size: 11px; font-weight: 600; color: root.fg; width: 110px; vertical-alignment: center; }
+                                            Text { text: sc.version; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                            Text {
+                                                text: sc.status;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: sc.verified ? (root.dark-mode ? #5de4c7 : #0f766e) : #fbbf24;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.settings-tab == "diagnostics" : VerticalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Diagnostics"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    Rectangle {
+                                        border-radius: 6px;
+                                        background: root.surface-subtle;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 6px;
+                                            Text { text: "Keyring: " + root.settings-keyring-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
+                                            Text { text: "Proxy: " + root.settings-proxy-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
+                                            Text { text: "Protocol: " + root.protocol-version-label + " · App v" + root.app-version; font-size: 11px; color: root.fg-muted; }
+                                            Text { text: root.diagnostics-text; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+
+                                if root.settings-tab == "appearance" : VerticalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Appearance"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                    Text { text: "Theme"; font-size: 11px; color: root.fg-muted; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton { label: "Dark"; primary: root.theme-mode == "dark"; dark: root.dark-mode; clicked => { root.set-theme-mode("dark"); } }
+                                        ActionButton { label: "AMOLED"; primary: root.theme-mode == "amoled"; dark: root.dark-mode; clicked => { root.set-theme-mode("amoled"); } }
+                                        ActionButton { label: "Light"; primary: root.theme-mode == "light"; dark: root.dark-mode; clicked => { root.set-theme-mode("light"); } }
+                                    }
+                                    Text { text: "Row Density"; font-size: 11px; color: root.fg-muted; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionButton { label: "Comfortable (40px)"; primary: !root.compact-mode; dark: root.dark-mode; clicked => { if (root.compact-mode) { root.toggle-compact(); } } }
+                                        ActionButton { label: "Compact (28px)"; primary: root.compact-mode; dark: root.dark-mode; clicked => { if (!root.compact-mode) { root.toggle-compact(); } } }
+                                    }
                                 }
                             }
                         }
@@ -1407,7 +1869,7 @@ export component MainWindow inherits Window {
                             spacing: 8px;
                             ActionButton { label: "Close"; dark: root.dark-mode; clicked => { root.show-settings-dialog = false; } }
                             ActionButton {
-                                label: "Save";
+                                label: "Save Settings";
                                 primary: true;
                                 dark: root.dark-mode;
                                 enabled: root.connected && root.settings-loaded;
@@ -1417,6 +1879,7 @@ export component MainWindow inherits Window {
                                         root.settings-speed-kbps,
                                         root.settings-proxy,
                                         root.settings-max-concurrent,
+                                        root.settings-max-per-host,
                                         root.settings-connections,
                                         root.settings-check-updates,
                                     );

@@ -3,8 +3,9 @@
 use afflux_ipc::{
     AddDownloadRequest, AddMediaDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE,
     DaemonSettings, DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode,
-    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, RefreshDownloadUrlRequest,
-    ResponsePayload, default_endpoint, read_json, write_json,
+    HandshakeRequest, IpcStream, ListDownloadsRequest, PROTOCOL_VERSION, QueueInfo,
+    RefreshDownloadUrlRequest, ResponsePayload, UpsertQueueRequest, default_endpoint, read_json,
+    write_json,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -23,13 +24,22 @@ mod ui {
     slint::include_modules!();
 }
 
-use ui::{DownloadRow, MainWindow, MediaTrackRow, SegmentBar, SidecarRow};
+use ui::{
+    DownloadRow, FilterChipRow, MainWindow, MediaTrackRow, QueueManageRow, SegmentBar, SidecarRow,
+};
 
 const SPARKLINE_LEN: usize = 40;
+const MAX_BATCH_URLS: usize = 500;
+
+fn default_theme_mode() -> String {
+    "dark".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPrefs {
     dark_mode: bool,
+    #[serde(default = "default_theme_mode")]
+    theme_mode: String,
     #[serde(default)]
     compact_mode: bool,
     #[serde(default = "default_true")]
@@ -44,8 +54,24 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            theme_mode: default_theme_mode(),
             compact_mode: false,
             show_details: true,
+        }
+    }
+}
+
+fn normalize_theme_mode(raw: &str, dark_fallback: bool) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dark" => "dark".into(),
+        "amoled" => "amoled".into(),
+        "light" => "light".into(),
+        _ => {
+            if dark_fallback {
+                "dark".into()
+            } else {
+                "light".into()
+            }
         }
     }
 }
@@ -95,6 +121,10 @@ enum UiCmd {
     Pause(u64),
     Resume(u64),
     Cancel(u64),
+    Remove {
+        id: u64,
+        delete_file: bool,
+    },
     PauseAll,
     ResumeAll,
     RefreshLink {
@@ -106,6 +136,12 @@ enum UiCmd {
     },
     FetchSettings,
     SaveSettings(DaemonSettings),
+    SaveProxySecret(Option<String>),
+    FetchQueues,
+    CreateQueue(String),
+    PauseQueue(u64),
+    ResumeQueue(u64),
+    DeleteQueue(u64),
     InstallSidecars,
     RemoveSidecars,
     CheckForUpdates,
@@ -122,6 +158,7 @@ struct MediaTrackMeta {
 #[derive(Clone)]
 struct SharedViewState {
     downloads: BTreeMap<u64, DownloadInfo>,
+    queues: Vec<QueueInfo>,
     media_track_meta: BTreeMap<String, MediaTrackMeta>,
     media_source_url: String,
     media_title: Option<String>,
@@ -129,6 +166,9 @@ struct SharedViewState {
     speeds: VecDeque<u64>,
     selected_id: Option<u64>,
     active_filter: String,
+    active_category: String,
+    active_queue_id: Option<u64>,
+    search_query: String,
     sort_column: String,
     sort_ascending: bool,
     max_per_host: u32,
@@ -138,6 +178,7 @@ impl Default for SharedViewState {
     fn default() -> Self {
         Self {
             downloads: BTreeMap::new(),
+            queues: Vec::new(),
             media_track_meta: BTreeMap::new(),
             media_source_url: String::new(),
             media_title: None,
@@ -145,6 +186,9 @@ impl Default for SharedViewState {
             speeds: VecDeque::from(vec![0u64; SPARKLINE_LEN]),
             selected_id: None,
             active_filter: "all".into(),
+            active_category: String::new(),
+            active_queue_id: None,
+            search_query: String::new(),
             sort_column: "id".into(),
             sort_ascending: false,
             max_per_host: 4,
@@ -216,8 +260,10 @@ fn spawn_daemon_detached(daemon_bin: &Path, endpoint: &str) -> std::io::Result<(
 
 fn main() {
     let prefs = load_prefs();
+    let initial_theme = normalize_theme_mode(&prefs.theme_mode, prefs.dark_mode);
     let window = MainWindow::new().expect("create Slint MainWindow");
-    window.set_dark_mode(prefs.dark_mode);
+    window.set_theme_mode(initial_theme.clone().into());
+    window.set_dark_mode(initial_theme != "light");
     window.set_compact_mode(prefs.compact_mode);
     window.set_show_details(prefs.show_details);
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -239,15 +285,39 @@ fn main() {
         })
         .expect("spawn IPC worker thread");
 
-    // Theme, density & details drawer toggles (persisted in ui-prefs.json)
+    // Theme (Dark -> AMOLED -> Light), density & details drawer toggles (persisted in ui-prefs.json)
     {
         let w = window.as_weak();
         window.on_toggle_theme(move || {
             if let Some(win) = w.upgrade() {
-                let next = !win.get_dark_mode();
-                win.set_dark_mode(next);
+                let next = match win.get_theme_mode().as_str() {
+                    "dark" => "amoled",
+                    "amoled" => "light",
+                    _ => "dark",
+                };
+                let is_dark = next != "light";
+                win.set_theme_mode(next.into());
+                win.set_dark_mode(is_dark);
                 save_prefs(&UiPrefs {
-                    dark_mode: next,
+                    dark_mode: is_dark,
+                    theme_mode: next.into(),
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_set_theme_mode(move |mode| {
+            if let Some(win) = w.upgrade() {
+                let next = normalize_theme_mode(mode.as_str(), true);
+                let is_dark = next != "light";
+                win.set_theme_mode(next.clone().into());
+                win.set_dark_mode(is_dark);
+                save_prefs(&UiPrefs {
+                    dark_mode: is_dark,
+                    theme_mode: next,
                     compact_mode: win.get_compact_mode(),
                     show_details: win.get_show_details(),
                 });
@@ -260,8 +330,10 @@ fn main() {
             if let Some(win) = w.upgrade() {
                 let next = !win.get_compact_mode();
                 win.set_compact_mode(next);
+                let mode = win.get_theme_mode().to_string();
                 save_prefs(&UiPrefs {
-                    dark_mode: win.get_dark_mode(),
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
                     compact_mode: next,
                     show_details: win.get_show_details(),
                 });
@@ -274,8 +346,10 @@ fn main() {
             if let Some(win) = w.upgrade() {
                 let next = !win.get_show_details();
                 win.set_show_details(next);
+                let mode = win.get_theme_mode().to_string();
                 save_prefs(&UiPrefs {
-                    dark_mode: win.get_dark_mode(),
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
                     compact_mode: win.get_compact_mode(),
                     show_details: next,
                 });
@@ -305,6 +379,264 @@ fn main() {
             if let Some(win) = w.upgrade() {
                 win.set_active_filter(filter);
                 refresh_ui_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_category_changed(move |cat| {
+            if let Ok(mut g) = st.lock() {
+                g.active_category = cat.to_string();
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_active_category(cat);
+                refresh_ui_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_queue_filter_changed(move |qid| {
+            if let Ok(mut g) = st.lock() {
+                g.active_queue_id = qid.trim().parse::<u64>().ok();
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_active_queue_id(qid);
+                refresh_ui_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_search_changed(move |q| {
+            if let Ok(mut g) = st.lock() {
+                g.search_query = q.to_string();
+            }
+            if let Some(win) = w.upgrade() {
+                refresh_ui_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_move_selection(move |delta| {
+            if let Some(win) = w.upgrade() {
+                let rows = win.get_rows();
+                let count = rows.row_count();
+                if count == 0 {
+                    return;
+                }
+                let cur_id = win.get_selected_id();
+                let cur_idx =
+                    (0..count).find(|&i| rows.row_data(i).is_some_and(|r| r.id == cur_id));
+                let next_idx = match cur_idx {
+                    Some(i) if delta > 0 => (i + 1).min(count - 1),
+                    Some(i) if delta < 0 => i.saturating_sub(1),
+                    Some(i) => i,
+                    None => 0,
+                };
+                if let Some(row) = rows.row_data(next_idx) {
+                    if let Ok(mut g) = st.lock() {
+                        g.selected_id = row.id.parse::<u64>().ok();
+                    }
+                    win.set_selected_id(row.id);
+                    refresh_ui_model(&win, &st);
+                }
+            }
+        });
+    }
+    // Batch import preview & submit
+    {
+        let w = window.as_weak();
+        window.on_preview_batch(move |raw| {
+            if let Some(win) = w.upgrade() {
+                let expanded = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
+                let msg = if expanded.is_empty() {
+                    "No valid http:// or https:// URLs found.".into()
+                } else if expanded.len() >= MAX_BATCH_URLS {
+                    format!(
+                        "Preview: {} URLs (capped at {MAX_BATCH_URLS})",
+                        expanded.len()
+                    )
+                } else {
+                    format!("Preview: {} URL(s) ready to add", expanded.len())
+                };
+                win.set_batch_preview_text(msg.into());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_submit_batch(move |raw| {
+            let expanded = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
+            if let Some(win) = w.upgrade() {
+                let mut sent = 0usize;
+                for url in expanded {
+                    if enqueue(
+                        &tx,
+                        UiCmd::AddDownload {
+                            url,
+                            filename: None,
+                            headers: BTreeMap::new(),
+                        },
+                        Some(&win),
+                    ) {
+                        sent += 1;
+                    } else {
+                        break;
+                    }
+                }
+                win.set_show_batch_dialog(false);
+                win.set_batch_input(SharedString::default());
+                win.set_status_banner(
+                    format!("Queued {sent} download(s) from batch import.").into(),
+                );
+            }
+        });
+    }
+    // Open file / Open folder / Remove confirmation
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_open_selected_file(move || {
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+                && let Some(path) = st
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.downloads.get(&id).and_then(|d| d.final_path.clone()))
+            {
+                let _ = open_local_path(Path::new(&path));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_open_selected_folder(move || {
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+                && let Some(folder) = st.lock().ok().and_then(|g| {
+                    let d = g.downloads.get(&id)?;
+                    if let Some(ref fp) = d.final_path {
+                        Path::new(fp)
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        Some(d.output_dir.clone())
+                    }
+                })
+            {
+                let _ = open_local_path(Path::new(&folder));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_open_remove_dialog(move || {
+            if let Some(win) = w.upgrade()
+                && let Some(id) = parse_selected_id(&win)
+            {
+                let label = st
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.downloads
+                            .get(&id)
+                            .map(|d| format!("#{} — {}", d.id, d.filename))
+                    })
+                    .unwrap_or_else(|| format!("#{id}"));
+                win.set_remove_target_label(label.into());
+                win.set_remove_delete_file(false);
+                win.set_show_remove_dialog(true);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_confirm_remove(move |delete_file| {
+            if let Some(win) = w.upgrade() {
+                if let Some(id) = parse_selected_id(&win) {
+                    enqueue(&tx, UiCmd::Remove { id, delete_file }, Some(&win));
+                }
+                win.set_show_remove_dialog(false);
+            }
+        });
+    }
+    // Proxy secret & queue management callbacks
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_save_proxy_secret(move |secret| {
+            if let Some(win) = w.upgrade() {
+                enqueue(
+                    &tx,
+                    UiCmd::SaveProxySecret(non_empty(secret.as_str())),
+                    Some(&win),
+                );
+                win.set_settings_proxy_secret(SharedString::default());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_clear_proxy_secret(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::SaveProxySecret(None), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_create_queue(move |name| {
+            if let Some(win) = w.upgrade() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    enqueue(&tx, UiCmd::CreateQueue(trimmed), Some(&win));
+                    win.set_new_queue_name(SharedString::default());
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_pause_queue(move |qid| {
+            if let Some(win) = w.upgrade()
+                && let Ok(id) = qid.parse::<u64>()
+            {
+                enqueue(&tx, UiCmd::PauseQueue(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_resume_queue(move |qid| {
+            if let Some(win) = w.upgrade()
+                && let Ok(id) = qid.parse::<u64>()
+            {
+                enqueue(&tx, UiCmd::ResumeQueue(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_delete_queue(move |qid| {
+            if let Some(win) = w.upgrade()
+                && let Ok(id) = qid.parse::<u64>()
+            {
+                enqueue(&tx, UiCmd::DeleteQueue(id), Some(&win));
             }
         });
     }
@@ -673,6 +1005,7 @@ fn main() {
                 win.set_settings_loaded(false);
                 win.set_show_settings_dialog(true);
                 enqueue(&tx, UiCmd::FetchSettings, Some(&win));
+                enqueue(&tx, UiCmd::FetchQueues, Some(&win));
             }
         });
     }
@@ -716,75 +1049,90 @@ fn main() {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
         let st_save = view_state.clone();
-        window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns, check_upd| {
-            let kbps = match parse_speed_kbps(&speed_kbps) {
-                Some(v) => v,
-                None => {
-                    if let Some(win) = w.upgrade() {
-                        win.set_settings_note(format!(
-                            "Invalid speed limit \"{}\": use a number like 500, 500k or 2m (KB/s), or leave empty for unlimited.",
-                            speed_kbps.trim()
-                        ).into());
+        window.on_save_settings(
+            move |dir, speed_kbps, proxy, max_conc, max_host, conns, check_upd| {
+                let kbps = match parse_speed_kbps(&speed_kbps) {
+                    Some(v) => v,
+                    None => {
+                        if let Some(win) = w.upgrade() {
+                            win.set_settings_note(format!(
+                                "Invalid speed limit \"{}\": use a number like 500, 500k or 2m (KB/s), or leave empty for unlimited.",
+                                speed_kbps.trim()
+                            ).into());
+                        }
+                        return;
                     }
-                    return;
-                }
-            };
-            let max_concurrent = match max_conc.trim().parse::<u32>() {
-                Ok(v) if v >= 1 => v,
-                _ => {
-                    if let Some(win) = w.upgrade() {
-                        win.set_settings_note(
-                            format!(
-                                "Invalid max concurrent \"{}\": enter a whole number >= 1.",
-                                max_conc.trim()
-                            )
-                            .into(),
-                        );
+                };
+                let max_concurrent = match max_conc.trim().parse::<u32>() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        if let Some(win) = w.upgrade() {
+                            win.set_settings_note(
+                                format!(
+                                    "Invalid max concurrent \"{}\": enter a whole number >= 1.",
+                                    max_conc.trim()
+                                )
+                                .into(),
+                            );
+                        }
+                        return;
                     }
-                    return;
-                }
-            };
-            let default_connections = match conns.trim().parse::<u8>() {
-                Ok(v) if (1..=16).contains(&v) => v,
-                _ => {
-                    if let Some(win) = w.upgrade() {
-                        win.set_settings_note(
-                            format!(
-                                "Invalid connections \"{}\": enter a whole number from 1 to 16.",
-                                conns.trim()
-                            )
-                            .into(),
-                        );
+                };
+                let max_per_host = match max_host.trim().parse::<u32>() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        if let Some(win) = w.upgrade() {
+                            win.set_settings_note(
+                                format!(
+                                    "Invalid max per host \"{}\": enter a whole number >= 1.",
+                                    max_host.trim()
+                                )
+                                .into(),
+                            );
+                        }
+                        return;
                     }
-                    return;
+                };
+                let default_connections = match conns.trim().parse::<u8>() {
+                    Ok(v) if (1..=16).contains(&v) => v,
+                    _ => {
+                        if let Some(win) = w.upgrade() {
+                            win.set_settings_note(
+                                format!(
+                                    "Invalid connections \"{}\": enter a whole number from 1 to 16.",
+                                    conns.trim()
+                                )
+                                .into(),
+                            );
+                        }
+                        return;
+                    }
+                };
+                if let Some(win) = w.upgrade() {
+                    if !win.get_settings_loaded() {
+                        win.set_settings_note("Waiting for current settings to load...".into());
+                        return;
+                    }
+                    win.set_settings_note("Saving…".into());
+                    let _ = st_save.lock().map(|mut g| g.max_per_host = max_per_host);
+                    if !enqueue(
+                        &tx,
+                        UiCmd::SaveSettings(DaemonSettings {
+                            default_download_dir: dir.trim().to_string(),
+                            global_speed_limit_bps: kbps.saturating_mul(1024),
+                            proxy_url: non_empty(proxy.as_str()),
+                            max_concurrent,
+                            max_per_host,
+                            default_connections,
+                            check_updates_enabled: check_upd,
+                        }),
+                        Some(&win),
+                    ) {
+                        win.set_settings_note("Save failed: command queue full.".into());
+                    }
                 }
-            };
-            if let Some(win) = w.upgrade() {
-                if !win.get_settings_loaded() {
-                    win.set_settings_note("Waiting for current settings to load...".into());
-                    return;
-                }
-                win.set_settings_note("Saving…".into());
-                if !enqueue(
-                    &tx,
-                    UiCmd::SaveSettings(DaemonSettings {
-                        default_download_dir: dir.trim().to_string(),
-                        global_speed_limit_bps: kbps.saturating_mul(1024),
-                        proxy_url: non_empty(proxy.as_str()),
-                        max_concurrent,
-                        max_per_host: st_save
-                            .lock()
-                            .map(|g| g.max_per_host.max(1))
-                            .unwrap_or(4),
-                        default_connections,
-                        check_updates_enabled: check_upd,
-                    }),
-                    Some(&win),
-                ) {
-                    win.set_settings_note("Save failed: command queue full.".into());
-                }
-            }
-        });
+            },
+        );
     }
 
     window.run().expect("run Slint event loop");
@@ -1033,6 +1381,8 @@ async fn ipc_worker(
         .await;
         let status_sent = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
         let settings_sent = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::GetProxyStatus).await;
         if list_req_id.is_none() || status_sent.is_none() || settings_sent.is_none() {
             reader_task.abort();
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1174,12 +1524,16 @@ async fn ipc_worker(
                                         g.max_per_host = cfg.max_per_host.max(1);
                                     }
                                     update_ui(&weak, move |win| {
-                                        win.set_settings_download_dir(cfg.default_download_dir.into());
+                                        win.set_settings_download_dir(cfg.default_download_dir.clone().into());
                                         win.set_settings_speed_kbps((cfg.global_speed_limit_bps / 1024).to_string().into());
                                         win.set_settings_proxy(cfg.proxy_url.unwrap_or_default().into());
                                         win.set_settings_max_concurrent(cfg.max_concurrent.to_string().into());
+                                        win.set_settings_max_per_host(cfg.max_per_host.to_string().into());
                                         win.set_settings_connections(cfg.default_connections.to_string().into());
                                         win.set_settings_check_updates(cfg.check_updates_enabled);
+                                        win.set_diagnostics_text(
+                                            format!("Download dir: {}", cfg.default_download_dir).into(),
+                                        );
                                         win.set_settings_loaded(true);
                                         if was_save {
                                             win.set_settings_note("Settings saved.".into());
@@ -1187,7 +1541,41 @@ async fn ipc_worker(
                                     });
                                     if was_save {
                                         let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
+                                        let _ = send_req(&mut writer, &mut next_id, Command::GetProxyStatus).await;
                                     }
+                                }
+                                ResponsePayload::QueueList(list) => {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.queues = list;
+                                    }
+                                    dirty = true;
+                                }
+                                ResponsePayload::Queue(_) => {
+                                    let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
+                                }
+                                ResponsePayload::ProxyStatus(ps) => {
+                                    let summary = if ps.configured_in_keyring {
+                                        format!(
+                                            "OS Keyring ({}://{}{})",
+                                            ps.scheme.unwrap_or_else(|| "proxy".into()),
+                                            ps.host.unwrap_or_else(|| "configured".into()),
+                                            if ps.restart_required {
+                                                " — restart affluxd to apply"
+                                            } else {
+                                                ""
+                                            }
+                                        )
+                                    } else if let Some(host) = ps.host {
+                                        format!(
+                                            "{}://{host} (settings.json, no creds)",
+                                            ps.scheme.unwrap_or_else(|| "proxy".into())
+                                        )
+                                    } else {
+                                        "Not configured (system proxy)".into()
+                                    };
+                                    update_ui(&weak, move |win| {
+                                        win.set_settings_proxy_status(summary.into());
+                                    });
                                 }
                                 ResponsePayload::Ok => {
                                     if media_add_req_ids.remove(&id) {
@@ -1414,13 +1802,10 @@ async fn ipc_worker(
                                 }
                                 ResponsePayload::Handshake(_)
                                 | ResponsePayload::Pong
-                                | ResponsePayload::Queue(_)
-                                | ResponsePayload::QueueList(_)
                                 | ResponsePayload::Schedule(_)
                                 | ResponsePayload::ScheduleList(_)
                                 | ResponsePayload::Category(_)
-                                | ResponsePayload::CategoryList(_)
-                                | ResponsePayload::ProxyStatus(_) => {}
+                                | ResponsePayload::CategoryList(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {
@@ -1688,6 +2073,52 @@ async fn ipc_worker(
                                 });
                             }
                         }
+                        UiCmd::Remove { id, delete_file } => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::RemoveDownload { id, delete_file },
+                            )
+                            .await;
+                        }
+                        UiCmd::SaveProxySecret(proxy_url) => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::SetProxySecret { proxy_url },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetProxyStatus).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetDaemonStatus).await;
+                        }
+                        UiCmd::FetchQueues => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
+                        }
+                        UiCmd::CreateQueue(name) => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::UpsertQueue(UpsertQueueRequest {
+                                    id: None,
+                                    name,
+                                    max_concurrent: 3,
+                                    speed_limit_bps: 0,
+                                    enabled: true,
+                                    post_action: None,
+                                }),
+                            )
+                            .await;
+                        }
+                        UiCmd::PauseQueue(queue_id) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::PauseQueue { queue_id }).await;
+                        }
+                        UiCmd::ResumeQueue(queue_id) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ResumeQueue { queue_id }).await;
+                        }
+                        UiCmd::DeleteQueue(id) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::DeleteQueue { id }).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
+                        }
                     }
                 }
             }
@@ -1773,10 +2204,37 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         return;
     };
 
+    let search_lower = guard.search_query.trim().to_ascii_lowercase();
     let mut filtered: Vec<&DownloadInfo> = guard
         .downloads
         .values()
-        .filter(|d| matches_filter(d, &guard.active_filter))
+        .filter(|d| {
+            if !matches_filter(d, &guard.active_filter) {
+                return false;
+            }
+            if !guard.active_category.is_empty()
+                && !d.category.eq_ignore_ascii_case(&guard.active_category)
+            {
+                return false;
+            }
+            if let Some(qid) = guard.active_queue_id
+                && d.queue_id != qid
+            {
+                return false;
+            }
+            if !search_lower.is_empty() {
+                let hay_name = d.filename.to_ascii_lowercase();
+                let hay_host = d.host.to_ascii_lowercase();
+                let hay_cat = d.category.to_ascii_lowercase();
+                if !hay_name.contains(&search_lower)
+                    && !hay_host.contains(&search_lower)
+                    && !hay_cat.contains(&search_lower)
+                {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
 
     filtered.sort_by(|a, b| {
@@ -1915,6 +2373,76 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
     win.set_count_completed(completed_count.to_string().into());
     win.set_count_failed(failed_count.to_string().into());
 
+    // Build dynamic category & queue sidebar filters + settings queue manager rows.
+    let mut cat_counts = BTreeMap::<String, usize>::new();
+    let mut q_counts = BTreeMap::<u64, usize>::new();
+    for d in guard.downloads.values() {
+        if !d.category.trim().is_empty() {
+            *cat_counts.entry(d.category.clone()).or_insert(0) += 1;
+        }
+        *q_counts.entry(d.queue_id).or_insert(0) += 1;
+    }
+    let cat_rows: Vec<FilterChipRow> = cat_counts
+        .into_iter()
+        .map(|(name, cnt)| FilterChipRow {
+            key: name.clone().into(),
+            label: name.into(),
+            count: cnt.to_string().into(),
+        })
+        .collect();
+    win.set_category_filters(ModelRc::from(Rc::new(VecModel::from(cat_rows))));
+
+    let q_filter_rows: Vec<FilterChipRow> = guard
+        .queues
+        .iter()
+        .map(|q| FilterChipRow {
+            key: q.id.to_string().into(),
+            label: q.name.clone().into(),
+            count: q_counts.get(&q.id).copied().unwrap_or(0).to_string().into(),
+        })
+        .collect();
+    win.set_queue_filters(ModelRc::from(Rc::new(VecModel::from(q_filter_rows))));
+
+    let q_manage_rows: Vec<QueueManageRow> = guard
+        .queues
+        .iter()
+        .map(|q| {
+            let cap = if q.speed_limit_bps > 0 {
+                format_speed(q.speed_limit_bps)
+            } else {
+                "unlimited".into()
+            };
+            QueueManageRow {
+                id: q.id.to_string().into(),
+                name: q.name.clone().into(),
+                meta: format!(
+                    "max {} · {} · {}",
+                    q.max_concurrent,
+                    cap,
+                    if q.enabled { "enabled" } else { "paused" }
+                )
+                .into(),
+                enabled: q.enabled,
+            }
+        })
+        .collect();
+    win.set_queue_manage_rows(ModelRc::from(Rc::new(VecModel::from(q_manage_rows))));
+
+    let q_count = guard.queues.len().max(1);
+    let agg_speed_kpi: u64 = guard
+        .downloads
+        .values()
+        .filter(|d| d.state == DownloadState::Downloading)
+        .map(|d| d.speed_bps)
+        .sum();
+    win.set_kpi_summary_text(
+        format!(
+            "Active: {active_count}  ·  Speed: {}  ·  Queued: {queued_count}  ·  Completed: {completed_count}  ·  Queues: {q_count}",
+            format_speed(agg_speed_kpi)
+        )
+        .into(),
+    );
+
     // Populate right-hand details drawer for the active selection.
     if let Some(info) = effective_selected.and_then(|id| guard.downloads.get(&id)) {
         let ratio = progress_ratio(info);
@@ -1965,6 +2493,35 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 "—".into()
             },
         );
+        win.set_detail_eta_text(format_eta(info).into());
+        win.set_detail_category_text(info.category.clone().into());
+        let queue_name = guard
+            .queues
+            .iter()
+            .find(|q| q.id == info.queue_id)
+            .map(|q| q.name.clone())
+            .unwrap_or_else(|| {
+                if info.queue_id == 1 {
+                    "Main Queue".into()
+                } else {
+                    format!("Queue #{}", info.queue_id)
+                }
+            });
+        win.set_detail_queue_text(queue_name.into());
+        win.set_detail_path_text(
+            info.final_path
+                .clone()
+                .unwrap_or_else(|| info.output_dir.clone())
+                .into(),
+        );
+        win.set_detail_auth_text(
+            if info.has_auth_data {
+                "Encrypted (keyring/RAM)"
+            } else {
+                ""
+            }
+            .into(),
+        );
         win.set_detail_connections_text(info.connections.to_string().into());
         win.set_detail_range_text(
             if info.supports_range {
@@ -1990,6 +2547,11 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         win.set_detail_progress_text(SharedString::default());
         win.set_detail_size_text(SharedString::default());
         win.set_detail_speed_text(SharedString::default());
+        win.set_detail_eta_text("—".into());
+        win.set_detail_category_text(SharedString::default());
+        win.set_detail_queue_text(SharedString::default());
+        win.set_detail_path_text(SharedString::default());
+        win.set_detail_auth_text(SharedString::default());
         win.set_detail_connections_text(SharedString::default());
         win.set_detail_range_text(SharedString::default());
         win.set_detail_error_text(SharedString::default());
@@ -2042,9 +2604,138 @@ pub fn format_speed(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
 
+pub fn format_eta(info: &DownloadInfo) -> String {
+    if info.state != DownloadState::Downloading || info.speed_bps == 0 {
+        return "—".into();
+    }
+    let Some(total) = info.total_bytes else {
+        return "—".into();
+    };
+    let remaining = total.saturating_sub(info.downloaded_bytes);
+    if remaining == 0 {
+        return "0s".into();
+    }
+    let secs = remaining / info.speed_bps;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Expands multi-URL input (whitespace/comma separated) including numeric wildcard
+/// ranges like `https://example.com/part[01-10].zip`, capped at `max_urls`.
+pub fn expand_batch_urls(raw: &str, max_urls: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() || out.len() >= max_urls {
+            continue;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once('[')
+            && let Some((range_spec, suffix)) = rest.split_once(']')
+            && let Some((start_s, end_s)) = range_spec.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_s.parse::<u32>(), end_s.parse::<u32>())
+            && start <= end
+        {
+            let width = start_s.len().max(end_s.len());
+            for n in start..=end {
+                if out.len() >= max_urls {
+                    break;
+                }
+                let candidate = format!("{prefix}{n:0width$}{suffix}");
+                if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                    out.push(candidate);
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn open_local_path(path: &Path) -> std::io::Result<()> {
+    let mut cmd = if cfg!(windows) {
+        std::process::Command::new("explorer.exe")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_import_expands_ranges_and_enforces_cap() {
+        let urls = expand_batch_urls(
+            "https://example.com/part[01-03].zip ftp://ignored.example/x https://example.com/b.iso",
+            10,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/part01.zip",
+                "https://example.com/part02.zip",
+                "https://example.com/part03.zip",
+                "https://example.com/b.iso",
+            ]
+        );
+        let capped = expand_batch_urls("https://example.com/f[1-50].bin", 5);
+        assert_eq!(capped.len(), 5);
+    }
+
+    #[test]
+    fn eta_formats_cleanly() {
+        let mut info = DownloadInfo {
+            id: 1,
+            host: "example.com".into(),
+            filename: "a.bin".into(),
+            state: DownloadState::Downloading,
+            total_bytes: Some(125_000),
+            downloaded_bytes: 0,
+            speed_bps: 1_000,
+            supports_range: true,
+            connections: 4,
+            etag: None,
+            last_modified: None,
+            error_code: None,
+            error: None,
+            segments: vec![],
+            category: "General".into(),
+            queue_id: 1,
+            post_action: None,
+            priority: 0,
+            output_dir: "/tmp".into(),
+            final_path: None,
+            source_kind: "http".into(),
+            speed_limit_bps: 0,
+            has_auth_data: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert_eq!(format_eta(&info), "2m 05s");
+        info.speed_bps = 10_000;
+        assert_eq!(format_eta(&info), "12s");
+        info.state = DownloadState::Paused;
+        assert_eq!(format_eta(&info), "—");
+    }
 
     #[test]
     fn formats_bytes_and_speed() {
