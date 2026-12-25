@@ -20,6 +20,7 @@
     "gecko": {
       "id": "io.afflux.extension",
       "strict_min_version": "140.0",
+      "update_url": "https://github.com/rockerrishabh/afflux/releases/latest/download/updates.json",
       "data_collection_permissions": {
         "required": ["browsingActivity", "websiteContent", "websiteActivity"]
       }

@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  extensions:
+    name: Package browser extensions
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build, test, and package extensions
+        run: |
+          node extensions/tests/run.mjs
+          node extensions/package.mjs
+
+      - name: Sign Firefox XPI via AMO (stable tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${WEB_EXT_API_KEY}" || -z "${WEB_EXT_API_SECRET}" ]]; then
+            echo "::error::Missing AMO_JWT_ISSUER or AMO_JWT_SECRET repository secret for stable tag signing."
+            exit 1
+          fi
+          ver="$(node -p "JSON.parse(require('fs').readFileSync('extensions/dist/firefox/manifest.json','utf8')).version")"
+          if [[ "$RELEASE_TAG" != "v$ver" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match Firefox manifest version v$ver."
+            exit 1
+          fi
+          rm -rf extensions/dist/signed extensions/dist/afflux-firefox-v*.xpi
+          npx --yes web-ext@10.10.0 sign \
+            --channel=unlisted \
+            --source-dir=extensions/dist/firefox \
+            --artifacts-dir=extensions/dist/signed
+          signed_xpis=(extensions/dist/signed/*.xpi)
+          if [[ "${#signed_xpis[@]}" -ne 1 || ! -f "${signed_xpis[0]}" ]]; then
+            echo "::error::Expected exactly one signed XPI from web-ext sign."
+            exit 1
+          fi
+          out_xpi="extensions/dist/afflux-firefox-v${ver}.xpi"
+          cp "${signed_xpis[0]}" "$out_xpi"
+          xpi_sha="$(sha256sum "$out_xpi" | awk '{print $1}')"
+          node -e '
+            const fs = require("fs");
+            const [ver, tag, repo, sha] = process.argv.slice(1);
+            const manifest = JSON.parse(fs.readFileSync("extensions/dist/firefox/manifest.json", "utf8"));
+            const id = manifest.browser_specific_settings.gecko.id;
+            const minVer = manifest.browser_specific_settings.gecko.strict_min_version;
+            const updates = {
+              addons: {
+                [id]: {
+                  updates: [{
+                    version: ver,
+                    update_link: `https://github.com/${repo}/releases/download/${tag}/afflux-firefox-v${ver}.xpi`,
+                    update_hash: `sha256:${sha}`,
+                    applications: { gecko: { strict_min_version: minVer } },
+                  }],
+                },
+              },
+            };
+            fs.writeFileSync("extensions/dist/updates.json", JSON.stringify(updates, null, 2) + "\n");
+          ' "$ver" "$RELEASE_TAG" "$REPO_SLUG" "$xpi_sha"
+          (cd extensions/dist && sha256sum afflux-chromium-v*.zip afflux-firefox-v*.xpi updates.json > SHA256SUMS.txt)
+
+      - name: Label unsigned Firefox XPI (prerelease or manual dispatch)
+        if: "!(startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))"
+        run: |
+          for f in extensions/dist/afflux-firefox-v*.xpi; do
+            mv "$f" "${f/afflux-firefox-v/afflux-firefox-unsigned-v}"
+          done
+          sed -i 's/afflux-firefox-v/afflux-firefox-unsigned-v/g' extensions/dist/SHA256SUMS.txt
+
+      - name: Upload extension packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: afflux-extensions
+          path: |
+            extensions/dist/afflux-chromium-v*.zip
+            extensions/dist/afflux-firefox-*.xpi
+            extensions/dist/updates.json
+            extensions/dist/SHA256SUMS.txt
+
+  build-desktop:
+    name: Build desktop bundle (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+            ext: .exe
+          - os: ubuntu-26.04
+            target: linux-x86_64
+            ext: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.101.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
+
+      # Build each desktop binary individually with -p to avoid Cargo feature unification.
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p affluxd
+          cargo build --release --locked -p afflux-desktop
+          cargo build --release --locked -p afflux-tray
+          cargo build --release --locked -p afflux-cli
+          cargo build --release --locked -p afflux-nmh
+          cargo build --release --locked -p afflux-installer
+
+      - name: Stage bundle (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p bundle
+          for bin in affluxd afflux-desktop afflux-tray afflux-cli afflux-nmh afflux-installer; do
+            cp "target/release/$bin" "bundle/$bin"
+          done
+          cp LICENSE THIRD-PARTY-NOTICES.md bundle/
+          tar -czf "afflux-${{ matrix.target }}.tar.gz" -C bundle .
+          sha256sum "afflux-${{ matrix.target }}.tar.gz" > "afflux-${{ matrix.target }}.tar.gz.sha256"
+
+      - name: Stage bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bundle | Out-Null
+          foreach ($bin in 'affluxd','afflux-desktop','afflux-tray','afflux-cli','afflux-nmh','afflux-installer') {
+            Copy-Item "target/release/$bin.exe" "bundle/$bin.exe"
+          }
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES.md bundle/
+          Compress-Archive -Path bundle/* -DestinationPath "afflux-${{ matrix.target }}.zip" -Force
+          $h = (Get-FileHash "afflux-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$h  afflux-${{ matrix.target }}.zip" | Out-File -Encoding ascii "afflux-${{ matrix.target }}.zip.sha256"
+
+      - name: Upload desktop bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: afflux-${{ matrix.target }}
+          path: |
+            afflux-${{ matrix.target }}.*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [extensions, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ "$tag" == *-* ]]; then
+            args=(--generate-notes --prerelease --title "Afflux $tag" --notes "Prerelease build. Chromium extension ZIP is for unpacked loading; Firefox XPI is unsigned (development/testing only).")
+          else
+            args=(--generate-notes --title "Afflux $tag" --notes "Stable release. Chromium extension ZIP is for unpacked loading; Firefox XPI is Mozilla AMO-signed (unlisted self-hosted) with auto-updates via updates.json.")
+          fi
+          gh release create "$tag" dist/* "${args[@]}"
+

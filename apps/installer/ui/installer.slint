@@ -1,0 +1,181 @@
+import { CheckBox, Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export component InstallerWindow inherits Window {
+    title: "Afflux Setup";
+    preferred-width: 520px;
+    preferred-height: 410px;
+    min-width: 480px;
+    min-height: 380px;
+    background: #111318;
+
+    in property <string> app-version: "0.1.0";
+    in property <string> install-dir: "";
+    in property <bool> already-installed: false;
+    in property <bool> busy: false;
+    in property <string> status-text: "Ready to install Afflux for your user account (no administrator rights required).";
+    in property <bool> is-error: false;
+    in property <bool> finished: false;
+
+    in-out property <bool> register-nmh: true;
+    in-out property <bool> register-autostart: true;
+    in-out property <bool> create-shortcut: true;
+
+    callback install-clicked();
+    callback uninstall-clicked();
+    callback close-clicked();
+
+    VerticalBox {
+        padding: 20px;
+        spacing: 12px;
+
+        // Header
+        HorizontalBox {
+            spacing: 12px;
+            alignment: start;
+
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 10px;
+                background: #3b82f6;
+
+                Text {
+                    text: "A";
+                    color: #ffffff;
+                    font-size: 22px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.already-installed ? "Afflux Setup — Update / Manage" : "Afflux Setup";
+                    color: #f3f4f6;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Version " + root.app-version + " · Per-user install (no admin/sudo required)";
+                    color: #9ca3af;
+                    font-size: 12px;
+                }
+            }
+        }
+
+        // Target directory card
+        Rectangle {
+            background: #181b22;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #272c38;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+
+                Text {
+                    text: "Install Location";
+                    color: #9ca3af;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.install-dir;
+                    color: #e5e7eb;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Options card
+        Rectangle {
+            background: #181b22;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #272c38;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                CheckBox {
+                    text: "Register browser Native Messaging host (Chrome, Edge, Firefox)";
+                    checked <=> root.register-nmh;
+                    enabled: !root.busy;
+                }
+                CheckBox {
+                    text: "Start Afflux Tray automatically at sign-in";
+                    checked <=> root.register-autostart;
+                    enabled: !root.busy;
+                }
+                CheckBox {
+                    text: "Create application menu shortcut";
+                    checked <=> root.create-shortcut;
+                    enabled: !root.busy;
+                }
+            }
+        }
+
+        // Status banner
+        Rectangle {
+            background: root.is-error ? #2d1619 : #1f242e;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.is-error ? #7f1d1d : #2e3545;
+
+            VerticalLayout {
+                padding: 10px;
+                Text {
+                    text: root.status-text;
+                    color: root.is-error ? #fca5a5 : #d1d5db;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Footer credits & action buttons
+        HorizontalBox {
+            spacing: 8px;
+            alignment: space-between;
+
+            Text {
+                text: "GPL-3.0-only · UI built with Slint";
+                color: #6b7280;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                if root.already-installed : Button {
+                    text: "Uninstall";
+                    enabled: !root.busy;
+                    clicked => { root.uninstall-clicked(); }
+                }
+
+                Button {
+                    text: root.finished ? "Close" : "Cancel";
+                    enabled: !root.busy;
+                    clicked => { root.close-clicked(); }
+                }
+
+                Button {
+                    text: root.busy ? "Working…" : (root.already-installed ? "Update / Repair" : "Install");
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.install-clicked(); }
+                }
+            }
+        }
+    }
+}
