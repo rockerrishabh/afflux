@@ -8,10 +8,19 @@ fn main() {
 
 fn embed_windows_icon(rel_ico_path: &str) {
     println!("cargo:rerun-if-changed={rel_ico_path}");
+    println!("cargo:rerun-if-env-changed=PATH");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
         return;
+    }
+    for root in [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ] {
+        if Path::new(root).exists() {
+            println!("cargo:rerun-if-changed={root}");
+        }
     }
 
     let manifest_dir =
@@ -20,10 +29,14 @@ fn embed_windows_icon(rel_ico_path: &str) {
         .join(rel_ico_path)
         .canonicalize()
         .expect("afflux.ico must exist");
-    let ico_rc = ico_path
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .replace('\\', "/");
+    let raw = ico_path.to_string_lossy();
+    let ico_rc = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let rc_path = out_dir.join("afflux.rc");
