@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 6 when typed queues, schedules, categories, post-download actions,
-/// keyring proxy commands, and power-action countdown events were added.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Bumped to 7 when `ExtractPlaylist` and bounded `RecordLiveStream` were added.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -266,6 +265,42 @@ pub struct EnqueueMediaRequest {
     pub user_agent: Option<String>,
 }
 
+/// Trusted desktop/CLI request to record a bounded live stream to crash-safe `.mkv`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordLiveStreamRequest {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Maximum duration in seconds (defaults to 7200 = 2 hours).
+    #[serde(default)]
+    pub max_secs: Option<u64>,
+    /// Maximum output size in bytes (defaults to 10 GiB).
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistEntryView {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistInfoView {
+    pub source_url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub items: Vec<PlaylistEntryView>,
+}
+
 /// Trusted desktop/CLI request to download and mux an adaptive HLS/DASH stream or
 /// explicit video + audio track pair using the provisioned `ffmpeg` sidecar.
 /// Excluded from the `afflux-nmh` allowlist.
@@ -330,6 +365,10 @@ pub enum Command {
     ExtractMedia {
         url: String,
     },
+    ExtractPlaylist {
+        url: String,
+    },
+    RecordLiveStream(RecordLiveStreamRequest),
     GetSidecarStatus,
     InstallSidecars,
     RemoveSidecars,
@@ -857,6 +896,7 @@ pub enum ResponsePayload {
     SidecarStatus(MediaSidecarStatus),
     UpdateCheck(UpdateCheckInfo),
     MediaInfo(MediaInfoView),
+    PlaylistInfo(PlaylistInfoView),
     Ok,
     Error(ErrorPayload),
 }
@@ -919,7 +959,8 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
             | ResponsePayload::ProxyStatus(_)
             | ResponsePayload::SidecarStatus(_)
             | ResponsePayload::UpdateCheck(_)
-            | ResponsePayload::MediaInfo(_) => {
+            | ResponsePayload::MediaInfo(_)
+            | ResponsePayload::PlaylistInfo(_) => {
                 Self::Error(BrowserErrorPayload::from(ErrorCode::Forbidden))
             }
             ResponsePayload::Ok => Self::Ok,
@@ -1037,6 +1078,19 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::ExtractMedia {
             url: "https://www.youtube.com/watch?v=abc".into()
         }));
+        assert!(!is_allowed_for_nmh(&Command::ExtractPlaylist {
+            url: "https://www.youtube.com/playlist?list=PL1".into()
+        }));
+        assert!(!is_allowed_for_nmh(&Command::RecordLiveStream(
+            RecordLiveStreamRequest {
+                url: "https://example.com/live.m3u8".into(),
+                filename: None,
+                max_secs: None,
+                max_bytes: None,
+                referer: None,
+                user_agent: None,
+            }
+        )));
         assert!(!is_allowed_for_nmh(&Command::AddMediaDownload(
             AddMediaDownloadRequest {
                 source_url: "https://example.com/watch".into(),

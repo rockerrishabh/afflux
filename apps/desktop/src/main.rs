@@ -1817,7 +1817,8 @@ async fn ipc_worker(
                                 | ResponsePayload::Schedule(_)
                                 | ResponsePayload::ScheduleList(_)
                                 | ResponsePayload::Category(_)
-                                | ResponsePayload::CategoryList(_) => {}
+                                | ResponsePayload::CategoryList(_)
+                                | ResponsePayload::PlaylistInfo(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {

@@ -311,9 +311,69 @@ pub fn build_ffmpeg_mux_args(req: &MuxRequest) -> Result<Vec<String>, CoreError>
         args.push("-metadata".to_string());
         args.push(format!("artist={artist}"));
     }
+    // Preserve chapters and stream metadata from the primary input by default.
+    args.push("-map_metadata".to_string());
+    args.push("0".to_string());
+    args.push("-map_chapters".to_string());
+    args.push("0".to_string());
 
     args.push("-c".to_string());
     args.push("copy".to_string());
+    args.push(safe_ffmpeg_path(&req.output_path)?);
+    Ok(args)
+}
+
+/// Default bounded live-stream recording duration (2 hours).
+pub const DEFAULT_LIVE_MAX_SECS: u64 = 2 * 60 * 60;
+
+/// Default bounded live-stream recording file-size cap (10 GiB).
+pub const DEFAULT_LIVE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Request for a bounded, crash-safe live-stream recording into Matroska (`.mkv`).
+#[derive(Debug, Clone)]
+pub struct LiveRecordRequest {
+    pub stream_url: String,
+    pub output_path: PathBuf,
+    pub max_secs: u64,
+    pub max_bytes: u64,
+    pub overwrite: bool,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// Builds a shell-free argv list for bounded live-stream recording using `ffmpeg`.
+/// Uses Matroska (`.mkv`) so stopping early or hitting a crash leaves a playable file.
+pub fn build_ffmpeg_live_record_args(req: &LiveRecordRequest) -> Result<Vec<String>, CoreError> {
+    let url = crate::media::validate_http_url(&req.stream_url)?;
+    let max_secs = req.max_secs.clamp(10, 24 * 60 * 60);
+    let max_bytes = req.max_bytes.max(1024 * 1024);
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        if req.overwrite { "-y" } else { "-n" }.to_string(),
+    ];
+    if let Some(ua) = &req.user_agent
+        && !ua.contains(['\r', '\n'])
+    {
+        args.push("-user_agent".to_string());
+        args.push(ua.clone());
+    }
+    if let Some(rf) = &req.referer
+        && !rf.contains(['\r', '\n'])
+    {
+        args.push("-headers".to_string());
+        args.push(format!("Referer: {rf}\r\n"));
+    }
+    args.push("-i".to_string());
+    args.push(url.to_string());
+    args.push("-c".to_string());
+    args.push("copy".to_string());
+    args.push("-t".to_string());
+    args.push(max_secs.to_string());
+    args.push("-fs".to_string());
+    args.push(max_bytes.to_string());
+    args.push("-f".to_string());
+    args.push("matroska".to_string());
     args.push(safe_ffmpeg_path(&req.output_path)?);
     Ok(args)
 }
@@ -726,8 +786,28 @@ mod tests {
         .unwrap();
         assert!(mux.contains(&"file:./-evil-video.mp4".to_string()));
         assert!(mux.contains(&"file:./concat:a|b".to_string()));
+        assert!(mux.contains(&"-map_metadata".to_string()));
+        assert!(mux.contains(&"-map_chapters".to_string()));
         assert!(mux.contains(&"-c".to_string()));
         assert!(mux.contains(&"copy".to_string()));
+    }
+
+    #[test]
+    fn live_record_args_enforce_caps_and_mkv_container() {
+        let req = LiveRecordRequest {
+            stream_url: "https://cdn.example.com/live/stream.m3u8".into(),
+            output_path: PathBuf::from("/tmp/recording.mkv"),
+            max_secs: DEFAULT_LIVE_MAX_SECS,
+            max_bytes: DEFAULT_LIVE_MAX_BYTES,
+            overwrite: true,
+            referer: Some("https://example.com".into()),
+            user_agent: Some("Afflux/0.3".into()),
+        };
+        let argv = build_ffmpeg_live_record_args(&req).unwrap();
+        assert!(argv.windows(2).any(|w| w == ["-f", "matroska"]));
+        assert!(argv.windows(2).any(|w| w == ["-t", "7200"]));
+        assert!(argv.windows(2).any(|w| w == ["-fs", "10737418240"]));
+        assert!(argv.windows(2).any(|w| w == ["-c", "copy"]));
     }
 
     #[test]

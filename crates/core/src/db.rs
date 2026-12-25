@@ -257,6 +257,12 @@ enum DbCmd {
         error_message: Option<String>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    UpdateMetadata {
+        id: u64,
+        filename: String,
+        category: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     MarkCompleted {
         id: u64,
         final_path: String,
@@ -561,6 +567,25 @@ impl Database {
                 state,
                 error_code,
                 error_message,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn update_filename_and_category(
+        &self,
+        id: u64,
+        filename: String,
+        category: String,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpdateMetadata {
+                id,
+                filename,
+                category,
                 reply,
             })
             .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
@@ -1108,6 +1133,21 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                     conn.execute(
                         "UPDATE downloads SET state = ?1, error_code = ?2, error_message = ?3, updated_at_ms = ?4 WHERE id = ?5",
                         params![state.as_str(), code_json, error_message, now_ms(), id as i64],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::UpdateMetadata {
+                id,
+                filename,
+                category,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE downloads SET filename = ?1, category = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                        params![filename, category, now_ms(), id as i64],
                     )
                     .map(|_| ())
                     .map_err(CoreError::from),

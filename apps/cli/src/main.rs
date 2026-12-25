@@ -970,6 +970,9 @@ async fn main() {
                 serde_json::to_string_pretty(&info).unwrap_or_default()
             );
         }
+        ResponsePayload::PlaylistInfo(pl) => {
+            println!("{}", serde_json::to_string_pretty(&pl).unwrap_or_default());
+        }
         ResponsePayload::Error(err) => {
             eprintln!("error ({:?}): {}", err.code, err.message);
             std::process::exit(1);

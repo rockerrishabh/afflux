@@ -602,9 +602,12 @@ async fn run_yt_dlp_json(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let total_started = std::time::Instant::now();
+    let spawn_started = std::time::Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| CoreError::ExtractorUnavailable(format!("failed to start yt-dlp: {e}")))?;
+    let spawn_ms = spawn_started.elapsed().as_millis();
     let child_pid = child.id();
 
     let stdout = child
@@ -619,6 +622,7 @@ async fn run_yt_dlp_json(
     let out_task = tokio::spawn(read_bounded(stdout, MAX_MANIFEST_BYTES));
     let err_task = tokio::spawn(read_drain_bounded(stderr, 64 * 1024));
 
+    let extract_started = std::time::Instant::now();
     let status = match tokio::time::timeout(YT_DLP_TIMEOUT, child.wait()).await {
         Ok(res) => res.map_err(|e| CoreError::Internal(format!("yt-dlp wait failed: {e}")))?,
         Err(_) => {
@@ -631,6 +635,15 @@ async fn run_yt_dlp_json(
             ));
         }
     };
+    let extract_ms = extract_started.elapsed().as_millis();
+    let total_ms = total_started.elapsed().as_millis();
+    tracing::info!(
+        playlist,
+        spawn_ms,
+        extract_ms,
+        total_ms,
+        "yt-dlp metadata extraction finished"
+    );
 
     let out_bytes = out_task
         .await
@@ -793,6 +806,147 @@ pub async fn run_ffmpeg_mux(mgr: &SidecarManager, req: &MuxRequest) -> Result<()
         )));
     }
     Ok(())
+}
+
+/// Segment-level checkpoint persisted as `adaptive-state.json` inside the deterministic
+/// per-download staging dir. Intentionally stores ONLY completed segment indices and
+/// counts — never raw signed CDN URLs, cookies, or headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptiveCheckpoint {
+    pub total_video: usize,
+    pub total_audio: usize,
+    pub completed_video: Vec<usize>,
+    pub completed_audio: Vec<usize>,
+}
+
+impl AdaptiveCheckpoint {
+    pub fn load(stage_dir: &Path) -> Self {
+        std::fs::read_to_string(stage_dir.join("adaptive-state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, stage_dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(stage_dir)?;
+        let path = stage_dir.join("adaptive-state.json");
+        let tmp = stage_dir.join("adaptive-state.json.tmp");
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp, &path)
+    }
+
+    pub fn is_video_done(&self, idx: usize) -> bool {
+        self.completed_video.contains(&idx)
+    }
+
+    pub fn is_audio_done(&self, idx: usize) -> bool {
+        self.completed_audio.contains(&idx)
+    }
+}
+
+/// Deterministic staging dir for resumable adaptive HLS/DASH downloads.
+pub fn adaptive_staging_dir(output_dir: &Path, download_id: u64) -> PathBuf {
+    output_dir.join(format!(".afflux-stage-{download_id}"))
+}
+
+/// Records a live stream into a crash-safe Matroska (`.mkv`) file using `ffmpeg`,
+/// bounded by `max_secs` and `max_bytes`. Sends `q\n` to stdin when `stop_rx` triggers
+/// so the recorded file remains cleanly playable.
+pub async fn record_live_stream_mkv(
+    mgr: &SidecarManager,
+    req: &crate::media::extractor::LiveRecordRequest,
+    mut stop_rx: tokio::sync::watch::Receiver<crate::ControlSignal>,
+) -> Result<PathBuf, CoreError> {
+    let ffmpeg_path = mgr.resolve_verified(SidecarKind::Ffmpeg)?;
+    let args = crate::media::extractor::build_ffmpeg_live_record_args(req)?;
+    if let Some(parent) = req.output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new(&ffmpeg_path);
+    apply_no_window_tokio(&mut cmd);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CoreError::ExtractorUnavailable(format!("failed to start ffmpeg: {e}")))?;
+    let child_pid = child.id();
+    let mut stdin = child.stdin.take();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Internal("missing ffmpeg stderr pipe".into()))?;
+    let mut err_task = Some(tokio::spawn(read_drain_bounded(stderr, 64 * 1024)));
+
+    let max_wait = Duration::from_secs(req.max_secs.clamp(10, 24 * 60 * 60).saturating_add(30));
+    let timeout_fut = tokio::time::sleep(max_wait);
+    tokio::pin!(timeout_fut);
+
+    let stopped_early = tokio::select! {
+        wait_res = child.wait() => {
+            let status = wait_res.map_err(|e| CoreError::Internal(format!("ffmpeg wait failed: {e}")))?;
+            let (err_bytes, truncated) = err_task
+                .take()
+                .expect("err_task present")
+                .await
+                .map_err(|_| CoreError::Internal("ffmpeg stderr reader panicked".into()))??;
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&err_bytes);
+                let safe_err = crate::redact::redact_urls_in_text(stderr_text.trim());
+                let suffix = if truncated { " ...[truncated]" } else { "" };
+                return Err(CoreError::Internal(format!(
+                    "ffmpeg live record exited with status {status}: {safe_err}{suffix}"
+                )));
+            }
+            false
+        }
+        _ = async {
+            loop {
+                let sig = *stop_rx.borrow();
+                if sig != crate::ControlSignal::Run {
+                    break;
+                }
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => true,
+        _ = &mut timeout_fut => true,
+    };
+
+    if stopped_early {
+        // Ask ffmpeg to finalize the MKV header cleanly before falling back to hard kill.
+        if let Some(ref mut si) = stdin {
+            use tokio::io::AsyncWriteExt;
+            let _ = si.write_all(b"q\n").await;
+            let _ = si.flush().await;
+        }
+        drop(stdin);
+        match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
+            Ok(_) => {}
+            Err(_) => {
+                terminate_process_tree(child_pid).await;
+                let _ = child.kill().await;
+            }
+        }
+        if let Some(t) = err_task.take() {
+            t.abort();
+        }
+    }
+    Ok(req.output_path.clone())
 }
 
 fn build_adaptive_headers(
@@ -1686,6 +1840,26 @@ mod tests {
             assert!(arts.iter().any(|a| a.kind == SidecarKind::QuickJs));
             assert!(arts.iter().any(|a| a.kind == SidecarKind::Ffmpeg));
         }
+    }
+
+    #[test]
+    fn adaptive_checkpoint_roundtrips_indices_without_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = adaptive_staging_dir(dir.path(), 42);
+        let cp = AdaptiveCheckpoint {
+            total_video: 10,
+            total_audio: 5,
+            completed_video: vec![0, 1, 2],
+            completed_audio: vec![0],
+        };
+        cp.save(&stage).unwrap();
+        let raw = std::fs::read_to_string(stage.join("adaptive-state.json")).unwrap();
+        assert!(!raw.contains("http"));
+        let loaded = AdaptiveCheckpoint::load(&stage);
+        assert_eq!(loaded, cp);
+        assert!(loaded.is_video_done(1));
+        assert!(!loaded.is_video_done(9));
+        assert!(loaded.is_audio_done(0));
     }
 
     #[test]
