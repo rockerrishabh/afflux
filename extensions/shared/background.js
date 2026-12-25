@@ -881,8 +881,10 @@ class AffluxBackgroundImpl {
         if (!url) return { ok: false, code: "invalid_request", message: "Missing media URL" };
         try {
           if (msg.isManifest || isManifestUrl(url) || isYouTubeUrl(url)) {
+            const cookies = await this.#getCookiesForUrl(url);
             await this.bridge.enqueueMedia({
               url,
+              cookies,
               referer: msg.referer || null,
               userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
             });
@@ -910,8 +912,10 @@ class AffluxBackgroundImpl {
           !src || src.startsWith("blob:") || src.startsWith("mediasource:");
         try {
           if (!isVirtualSrc && isManifestUrl(src)) {
+            const cookies = await this.#getCookiesForUrl(src);
             await this.bridge.enqueueMedia({
               url: src,
+              cookies,
               referer: pageUrl || null,
               userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
             });

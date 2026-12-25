@@ -3,6 +3,7 @@ use afflux_core::media::sidecar_provision::{
     AdaptiveDownloadRequest, SidecarStatusReport, UpstreamSidecarManifest,
     check_github_release_update, current_platform_key, download_and_mux_adaptive,
     inspect_sidecar_status, install_sidecars, open_local_sidecar_manager, run_yt_dlp_extract,
+    sweep_stale_adaptive_dirs,
 };
 use afflux_core::media::{
     MediaDownloaderConfig, MediaInfo, build_media_http_client, is_adaptive_manifest_url,
@@ -357,6 +358,8 @@ async fn main() {
     } else {
         DbDurability::Normal
     };
+    let startup_output_dir = config.default_output_dir.clone();
+    let adaptive_max = config.max_concurrent.max(1);
 
     let engine = if args.session_only_auth {
         DownloadEngine::open_with_auth(
@@ -395,6 +398,12 @@ async fn main() {
         Err(err) => tracing::warn!("Failed to auto-resume pending downloads: {err}"),
     }
 
+    let swept = sweep_stale_adaptive_dirs(&startup_output_dir);
+    if swept > 0 {
+        tracing::info!("Swept {swept} stale adaptive media staging dir(s)");
+    }
+    let adaptive_sem = Arc::new(tokio::sync::Semaphore::new(adaptive_max));
+
     tracing::info!(
         "affluxd listening on {endpoint} (engine={}, ipc=v{PROTOCOL_VERSION})",
         afflux_core::ENGINE_NAME
@@ -421,7 +430,8 @@ async fn main() {
                         let stx = shutdown_tx.clone();
                         let sst = settings_state.clone();
                         let scd = sidecar_dir.clone();
-                        tokio::spawn(handle_client(stream, eng, sst, scd, stx));
+                        let asem = adaptive_sem.clone();
+                        tokio::spawn(handle_client(stream, eng, sst, scd, asem, stx));
                     }
                     Err(err) => {
                         tracing::warn!("IPC accept error: {err}");
@@ -464,6 +474,7 @@ async fn handle_client(
     engine: DownloadEngine,
     settings: SettingsState,
     sidecar_dir: PathBuf,
+    adaptive_sem: Arc<tokio::sync::Semaphore>,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -526,6 +537,7 @@ async fn handle_client(
                                 &engine,
                                 &settings,
                                 &sidecar_dir,
+                                &adaptive_sem,
                                 &reply_tx,
                                 &shutdown_tx,
                             ).await else {
@@ -559,6 +571,7 @@ async fn handle_client(
                                 &engine,
                                 &settings,
                                 &sidecar_dir,
+                                &adaptive_sem,
                                 &reply_tx,
                                 &shutdown_tx,
                             )
@@ -588,6 +601,7 @@ async fn process_envelope(
     engine: &DownloadEngine,
     settings: &SettingsState,
     sidecar_dir: &Path,
+    adaptive_sem: &Arc<tokio::sync::Semaphore>,
     reply_tx: &tokio::sync::mpsc::Sender<Envelope>,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
@@ -713,12 +727,19 @@ async fn process_envelope(
                     audio_url: None,
                     output_dir: PathBuf::from(cur_settings.default_download_dir),
                     filename: None,
+                    audio_only: false,
                     headers: std::collections::BTreeMap::new(),
-                    cookies: None,
+                    audio_headers: std::collections::BTreeMap::new(),
+                    cookies: req.cookies,
                     referer: req.referer,
                     user_agent: req.user_agent,
+                    proxy_url: cur_settings.proxy_url,
                 };
+                let sem = adaptive_sem.clone();
                 tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
                     match download_and_mux_adaptive(&mgr, &adaptive_req).await {
                         Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
                         Err(err) => tracing::warn!(
@@ -801,22 +822,61 @@ async fn process_envelope(
                     "ffmpeg sidecar is required for adaptive streams (Settings → Install Sidecars)",
                 ));
             }
-            let audio_url = best_video
-                .is_some()
-                .then(|| best_audio.map(|a| a.url.clone()))
-                .flatten();
+            // Direct non-manifest audio track can use the normal resumable engine when no video exists.
+            if best_video.is_none()
+                && let Some(audio) = best_audio
+                && !is_adaptive_manifest_url(&audio.url)
+            {
+                let dl_opts = AddDownloadOptions {
+                    url: audio.url.clone(),
+                    output_dir: Some(PathBuf::from(cur_settings.default_download_dir)),
+                    filename: None,
+                    connections: Some(cur_settings.default_connections),
+                    conflict_mode: afflux_core::ConflictMode::AutoRename,
+                    priority: 0,
+                    expected_checksum: None,
+                    speed_limit_bps: 0,
+                    headers: audio.headers.clone(),
+                    cookies: req.cookies,
+                    referer: req.referer,
+                    user_agent: req.user_agent,
+                };
+                return match engine.add_download(dl_opts).await {
+                    Ok(dl_id) => match engine.get(dl_id).await {
+                        Ok(Some(rec)) => Some(Envelope::response_ok(
+                            id,
+                            ResponsePayload::Download(map_record(rec)),
+                        )),
+                        _ => Some(Envelope::response_err(
+                            id,
+                            ErrorCode::Internal,
+                            "media download created but could not be loaded",
+                        )),
+                    },
+                    Err(err) => Some(map_core_err(id, err)),
+                };
+            }
+            let audio_only = best_video.is_none();
+            let audio_pair = best_video.is_some().then_some(best_audio).flatten();
             let adaptive_req = AdaptiveDownloadRequest {
                 source_url: req.url,
                 video_url: primary.url.clone(),
-                audio_url,
+                audio_url: audio_pair.map(|a| a.url.clone()),
                 output_dir: PathBuf::from(cur_settings.default_download_dir),
                 filename: info.title.clone(),
+                audio_only,
                 headers: primary.headers.clone(),
-                cookies: None,
+                audio_headers: audio_pair.map(|a| a.headers.clone()).unwrap_or_default(),
+                cookies: req.cookies,
                 referer: req.referer,
                 user_agent: req.user_agent,
+                proxy_url: cur_settings.proxy_url,
             };
+            let sem = adaptive_sem.clone();
             tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
                 match download_and_mux_adaptive(&mgr, &adaptive_req).await {
                     Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
                     Err(err) => tracing::warn!(
@@ -857,18 +917,32 @@ async fn process_envelope(
                 ));
             }
             let cur_settings = settings.snapshot();
+            let audio_only = req.audio_url.is_none()
+                && req
+                    .headers
+                    .get("x-afflux-audio-only")
+                    .is_some_and(|v| v == "1");
+            let mut clean_headers = req.headers;
+            clean_headers.remove("x-afflux-audio-only");
             let adaptive_req = AdaptiveDownloadRequest {
                 source_url: req.source_url,
                 video_url: req.video_url,
                 audio_url: req.audio_url,
                 output_dir: PathBuf::from(cur_settings.default_download_dir),
                 filename: req.filename,
-                headers: req.headers,
+                audio_only,
+                headers: clean_headers,
+                audio_headers: req.audio_headers,
                 cookies: req.cookies,
                 referer: req.referer,
                 user_agent: req.user_agent,
+                proxy_url: cur_settings.proxy_url,
             };
+            let sem = adaptive_sem.clone();
             tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
                 match download_and_mux_adaptive(&mgr, &adaptive_req).await {
                     Ok(out) => tracing::info!(path = %out.display(), "adaptive media muxed"),
                     Err(err) => tracing::warn!(

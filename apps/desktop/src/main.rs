@@ -89,6 +89,7 @@ enum UiCmd {
         audio_url: Option<String>,
         filename: Option<String>,
         headers: BTreeMap<String, String>,
+        audio_headers: BTreeMap<String, String>,
     },
     Pause(u64),
     Resume(u64),
@@ -589,27 +590,40 @@ fn main() {
                     win.set_media_error("Not connected to affluxd.".into());
                     return;
                 }
-                let (meta_opt, source_url, title, best_audio) = st
+                let (meta_opt, source_url, title, best_audio, best_audio_headers) = st
                     .lock()
                     .ok()
                     .map(|g| {
+                        let ba = g.media_best_audio_url.clone();
+                        let bh = ba
+                            .as_ref()
+                            .and_then(|au| g.media_track_meta.get(au.trim()))
+                            .map(|m| m.headers.clone())
+                            .unwrap_or_default();
                         (
                             g.media_track_meta.get(&u).cloned(),
                             g.media_source_url.clone(),
                             g.media_title.clone(),
-                            g.media_best_audio_url.clone(),
+                            ba,
+                            bh,
                         )
                     })
-                    .unwrap_or((None, String::new(), None, None));
+                    .unwrap_or((None, String::new(), None, None, BTreeMap::new()));
                 let needs_mux = meta_opt
                     .as_ref()
                     .is_some_and(|m| m.is_manifest || m.kind == "video");
-                let headers = meta_opt
+                let mut headers = meta_opt
                     .as_ref()
                     .map(|m| m.headers.clone())
                     .unwrap_or_default();
                 let cmd = if needs_mux {
                     let is_video_only = meta_opt.as_ref().is_some_and(|m| m.kind == "video");
+                    let is_audio_manifest = meta_opt
+                        .as_ref()
+                        .is_some_and(|m| m.is_manifest && m.kind == "audio");
+                    if is_audio_manifest {
+                        headers.insert("x-afflux-audio-only".into(), "1".into());
+                    }
                     UiCmd::AddMediaDownload {
                         source_url: if source_url.is_empty() {
                             u.clone()
@@ -620,6 +634,11 @@ fn main() {
                         audio_url: is_video_only.then_some(best_audio).flatten(),
                         filename: title,
                         headers,
+                        audio_headers: if is_video_only {
+                            best_audio_headers
+                        } else {
+                            BTreeMap::new()
+                        },
                     }
                 } else {
                     UiCmd::AddDownload {
@@ -1422,6 +1441,7 @@ async fn ipc_worker(
                             audio_url,
                             filename,
                             headers,
+                            audio_headers,
                         } => {
                             media_add_req_id = send_req(
                                 &mut writer,
@@ -1432,6 +1452,7 @@ async fn ipc_worker(
                                     audio_url,
                                     filename,
                                     headers,
+                                    audio_headers,
                                     cookies: None,
                                     referer: None,
                                     user_agent: None,

@@ -174,10 +174,11 @@ class AffluxNativeBridge {
     });
   }
 
-  enqueueMedia({ url, referer, userAgent }) {
+  enqueueMedia({ url, cookies, referer, userAgent }) {
     return this.request({
       op: "enqueue_media",
       url,
+      cookies: cookies ?? null,
       referer: referer ?? null,
       user_agent: userAgent ?? null,
     });

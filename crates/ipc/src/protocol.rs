@@ -107,9 +107,12 @@ pub struct RefreshDownloadUrlRequest {
 
 /// Hands a media page URL (e.g. YouTube) or direct HLS/DASH manifest URL to `affluxd`.
 /// Deliberately carries no output directory, overwrite mode, or post-download action.
+/// Optional `cookies` are scoped strictly to the source URL's origin inside `affluxd`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnqueueMediaRequest {
     pub url: String,
+    #[serde(default)]
+    pub cookies: Option<String>,
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
@@ -129,6 +132,8 @@ pub struct AddMediaDownloadRequest {
     pub filename: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub audio_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub cookies: Option<String>,
     #[serde(default)]
@@ -740,6 +745,7 @@ mod tests {
         assert!(is_allowed_for_nmh(&Command::EnqueueMedia(
             EnqueueMediaRequest {
                 url: "https://www.youtube.com/watch?v=abc123".into(),
+                cookies: None,
                 referer: None,
                 user_agent: None,
             }
@@ -768,6 +774,7 @@ mod tests {
                 audio_url: None,
                 filename: Some("video.mp4".into()),
                 headers: BTreeMap::new(),
+                audio_headers: BTreeMap::new(),
                 cookies: None,
                 referer: None,
                 user_agent: None,
