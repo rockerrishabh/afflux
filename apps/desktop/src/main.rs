@@ -131,6 +131,7 @@ struct SharedViewState {
     active_filter: String,
     sort_column: String,
     sort_ascending: bool,
+    max_per_host: u32,
 }
 
 impl Default for SharedViewState {
@@ -146,6 +147,7 @@ impl Default for SharedViewState {
             active_filter: "all".into(),
             sort_column: "id".into(),
             sort_ascending: false,
+            max_per_host: 4,
         }
     }
 }
@@ -713,6 +715,7 @@ fn main() {
     {
         let w = window.as_weak();
         let tx = cmd_tx.clone();
+        let st_save = view_state.clone();
         window.on_save_settings(move |dir, speed_kbps, proxy, max_conc, conns, check_upd| {
             let kbps = match parse_speed_kbps(&speed_kbps) {
                 Some(v) => v,
@@ -769,6 +772,10 @@ fn main() {
                         global_speed_limit_bps: kbps.saturating_mul(1024),
                         proxy_url: non_empty(proxy.as_str()),
                         max_concurrent,
+                        max_per_host: st_save
+                            .lock()
+                            .map(|g| g.max_per_host.max(1))
+                            .unwrap_or(4),
                         default_connections,
                         check_updates_enabled: check_upd,
                     }),
@@ -1019,6 +1026,7 @@ async fn ipc_worker(
                 limit: Some(200),
                 filter: None,
                 category: None,
+                queue_id: None,
                 search: None,
             }),
         )
@@ -1095,6 +1103,7 @@ async fn ipc_worker(
                                                     limit: Some(200),
                                                     filter: None,
                                                     category: None,
+                                                    queue_id: None,
                                                     search: None,
                                                 }),
                                             ).await;
@@ -1115,7 +1124,7 @@ async fn ipc_worker(
                                     let dl_id = info.id;
                                     let dl_name = info.filename.clone();
                                     if let Ok(mut g) = state.lock() {
-                                        g.downloads.insert(dl_id, info);
+                                        g.downloads.insert(dl_id, *info);
                                     }
                                     dirty = true;
                                     if is_media_add {
@@ -1160,6 +1169,9 @@ async fn ipc_worker(
                                     let was_save = settings_save_req_id == Some(id);
                                     if was_save {
                                         settings_save_req_id = None;
+                                    }
+                                    if let Ok(mut g) = state.lock() {
+                                        g.max_per_host = cfg.max_per_host.max(1);
                                     }
                                     update_ui(&weak, move |win| {
                                         win.set_settings_download_dir(cfg.default_download_dir.into());
@@ -1400,7 +1412,15 @@ async fn ipc_worker(
                                         )));
                                     });
                                 }
-                                ResponsePayload::Handshake(_) | ResponsePayload::Pong => {}
+                                ResponsePayload::Handshake(_)
+                                | ResponsePayload::Pong
+                                | ResponsePayload::Queue(_)
+                                | ResponsePayload::QueueList(_)
+                                | ResponsePayload::Schedule(_)
+                                | ResponsePayload::ScheduleList(_)
+                                | ResponsePayload::Category(_)
+                                | ResponsePayload::CategoryList(_)
+                                | ResponsePayload::ProxyStatus(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {
@@ -1493,6 +1513,21 @@ async fn ipc_worker(
                                 staging_list.remove(&id);
                                 dirty = true;
                             }
+                            DownloadEvent::PowerCountdown {
+                                id,
+                                action,
+                                seconds,
+                            } => {
+                                banner_deadline = Some(Instant::now() + Duration::from_secs(seconds));
+                                update_ui(&weak, move |win| {
+                                    win.set_status_banner(
+                                        format!(
+                                            "#{id} completed: {action} scheduled in {seconds}s (run `afflux cancel-power` to abort)"
+                                        )
+                                        .into(),
+                                    );
+                                });
+                            }
                             DownloadEvent::ResyncRequired { .. } => {
                                 staging_list.clear();
                                 list_req_id = send_req(
@@ -1503,6 +1538,7 @@ async fn ipc_worker(
                                         limit: Some(200),
                                         filter: None,
                                         category: None,
+                                        queue_id: None,
                                         search: None,
                                     }),
                                 ).await;
@@ -1536,6 +1572,7 @@ async fn ipc_worker(
                                 expected_checksum: None,
                                 speed_limit_bps: 0,
                                 category: None,
+                                queue_id: None,
                                 priority: 0,
                                 headers,
                                 cookies: None,
@@ -2052,6 +2089,8 @@ mod tests {
             error: None,
             segments: vec![],
             category: "General".into(),
+            queue_id: 1,
+            post_action: None,
             priority: 0,
             output_dir: "/tmp".into(),
             final_path: None,

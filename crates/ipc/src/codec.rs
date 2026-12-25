@@ -161,7 +161,7 @@ mod tests {
     async fn download_response_has_no_duplicate_id_field() {
         let env = Envelope::response_ok(
             42,
-            ResponsePayload::Download(DownloadInfo {
+            ResponsePayload::Download(Box::new(DownloadInfo {
                 id: 7,
                 host: "example.com".into(),
                 filename: "file.bin".into(),
@@ -177,6 +177,8 @@ mod tests {
                 error: None,
                 segments: vec![],
                 category: "General".into(),
+                queue_id: 1,
+                post_action: None,
                 priority: 0,
                 output_dir: "/tmp".into(),
                 final_path: None,
@@ -185,7 +187,7 @@ mod tests {
                 has_auth_data: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
-            }),
+            })),
         );
 
         let mut buf = Vec::new();
