@@ -97,49 +97,35 @@ function renderMedia(items) {
 
     const btn = document.createElement("button");
     btn.type = "button";
-    if (item.isManifest) {
-      btn.textContent = "Copy URL";
-      btn.title = "Adaptive HLS/DASH stream — paste into Afflux desktop Media Extractor";
-      btn.addEventListener("click", async () => {
-        els.snifferStatus.hidden = false;
-        try {
-          await navigator.clipboard.writeText(item.url);
+    btn.textContent = "Send";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      els.snifferStatus.hidden = false;
+      els.snifferStatus.textContent = "Sending to Afflux…";
+      try {
+        const res = await api.runtime.sendMessage({
+          type: "afflux:sendMediaItem",
+          url: item.url,
+          filename: item.filename,
+          isManifest: !!item.isManifest,
+          referer: currentTabUrl,
+        });
+        if (res && res.ok) {
           els.snifferStatus.textContent =
-            "Copied manifest URL — open Afflux desktop Media Extractor.";
-        } catch {
+            res.mode === "media"
+              ? "Sent adaptive stream to Afflux (requires ffmpeg sidecar)."
+              : "Queued in Afflux.";
+          void refresh();
+        } else {
           els.snifferStatus.textContent =
-            "Clipboard unavailable — adaptive streams require Afflux desktop.";
+            (res && res.message) || "Failed to send media.";
         }
-      });
-    } else {
-      btn.textContent = "Send";
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        els.snifferStatus.hidden = false;
-        els.snifferStatus.textContent = "Sending to Afflux…";
-        try {
-          const res = await api.runtime.sendMessage({
-            type: "afflux:sendMediaItem",
-            url: item.url,
-            filename: item.filename,
-            isManifest: false,
-            referer: currentTabUrl,
-          });
-          if (res && res.ok) {
-            els.snifferStatus.textContent =
-              res.mode === "media" ? "Sent stream to Afflux." : "Queued in Afflux.";
-            void refresh();
-          } else {
-            els.snifferStatus.textContent =
-              (res && res.message) || "Failed to send media.";
-          }
-        } catch {
-          els.snifferStatus.textContent = "Could not reach Afflux daemon.";
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    }
+      } catch {
+        els.snifferStatus.textContent = "Could not reach Afflux daemon.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     li.append(info, btn);
     els.mediaList.appendChild(li);

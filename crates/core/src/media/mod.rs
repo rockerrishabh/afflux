@@ -228,6 +228,19 @@ impl Default for MediaDownloaderConfig {
     }
 }
 
+/// Returns true when `raw` is an HTTP(S) URL whose pathname ends in `.m3u8` or `.mpd`
+/// (correctly ignoring query strings and `#fragment` components).
+pub fn is_adaptive_manifest_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let lower = parsed.path().to_ascii_lowercase();
+    lower.ends_with(".m3u8") || lower.ends_with(".mpd")
+}
+
 /// Ensures a URL uses `http` or `https` (blocks `file:`, `javascript:`, `data:`, etc.).
 pub fn validate_http_url(raw: &str) -> Result<Url, CoreError> {
     let trimmed = raw.trim();
@@ -308,6 +321,24 @@ pub fn build_media_http_client(cfg: &MediaDownloaderConfig) -> Result<Client, Co
     builder
         .build()
         .map_err(|e| CoreError::Internal(format!("failed to build media HTTP client: {e}")))
+}
+
+/// Builds a strict HTTP/1.1-only streaming `reqwest::Client` without a total request
+/// deadline, using only connect and per-read timeouts so long progressive tracks succeed.
+pub fn build_media_stream_client(cfg: &MediaDownloaderConfig) -> Result<Client, CoreError> {
+    let mut builder = Client::builder()
+        .http1_only()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(cfg.timeout);
+    if let Some(proxy_raw) = cfg.proxy_url.as_deref() {
+        let proxy = reqwest::Proxy::all(proxy_raw)
+            .map_err(|_| CoreError::InvalidRequest("invalid proxy URL".into()))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| CoreError::Internal(format!("failed to build media stream client: {e}")))
 }
 
 fn build_request_headers(
@@ -517,6 +548,28 @@ pub async fn fetch_bytes(
     Err(CoreError::Internal("too many redirects".into()))
 }
 
+/// Fetches a UTF-8 manifest body up to [`MAX_MANIFEST_BYTES`], scoping any credentials
+/// strictly to `credential_origin` (never forwarding them to cross-origin child manifests).
+pub async fn fetch_manifest_text_with_origin(
+    client: &Client,
+    cfg: &MediaDownloaderConfig,
+    url_str: &str,
+    credential_origin: Option<&Url>,
+) -> Result<(String, Url), CoreError> {
+    let (bytes, final_url) = fetch_bytes(
+        client,
+        cfg,
+        url_str,
+        None,
+        MAX_MANIFEST_BYTES,
+        credential_origin,
+    )
+    .await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| CoreError::InvalidRequest("media manifest is not valid UTF-8".into()))?;
+    Ok((text, final_url))
+}
+
 /// Fetches a UTF-8 manifest body up to [`MAX_MANIFEST_BYTES`].
 pub async fn fetch_manifest_text(
     client: &Client,
@@ -524,18 +577,7 @@ pub async fn fetch_manifest_text(
     url_str: &str,
 ) -> Result<(String, Url), CoreError> {
     let origin = validate_http_url(url_str)?;
-    let (bytes, final_url) = fetch_bytes(
-        client,
-        cfg,
-        url_str,
-        None,
-        MAX_MANIFEST_BYTES,
-        Some(&origin),
-    )
-    .await?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| CoreError::InvalidRequest("media manifest is not valid UTF-8".into()))?;
-    Ok((text, final_url))
+    fetch_manifest_text_with_origin(client, cfg, url_str, Some(&origin)).await
 }
 
 /// Computes a stable SHA-256 fingerprint for a segment list (plus optional salt/key metadata)

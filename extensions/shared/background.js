@@ -880,21 +880,15 @@ class AffluxBackgroundImpl {
         const url = typeof msg.url === "string" ? msg.url.trim() : "";
         if (!url) return { ok: false, code: "invalid_request", message: "Missing media URL" };
         try {
-          if (isYouTubeUrl(url)) {
+          if (msg.isManifest || isManifestUrl(url) || isYouTubeUrl(url)) {
+            const cookies = await this.#getCookiesForUrl(url);
             await this.bridge.enqueueMedia({
               url,
+              cookies,
               referer: msg.referer || null,
               userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
             });
             return { ok: true, mode: "media" };
-          }
-          if (msg.isManifest || isManifestUrl(url)) {
-            return {
-              ok: false,
-              code: "unsupported_manifest",
-              message:
-                "Adaptive HLS/DASH streams must be opened in Afflux desktop's Media Extractor (copy URL).",
-            };
           }
           await this.#sendDirectDownload(url, msg.filename || null, msg.referer || null);
           try {
@@ -918,11 +912,14 @@ class AffluxBackgroundImpl {
           !src || src.startsWith("blob:") || src.startsWith("mediasource:");
         try {
           if (!isVirtualSrc && isManifestUrl(src)) {
-            return {
-              ok: false,
-              code: "unsupported_manifest",
-              message: "Adaptive stream — copy URL into Afflux desktop Media Extractor",
-            };
+            const cookies = await this.#getCookiesForUrl(src);
+            await this.bridge.enqueueMedia({
+              url: src,
+              cookies,
+              referer: pageUrl || null,
+              userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+            });
+            return { ok: true, mode: "media" };
           }
           if (isVirtualSrc || isYouTubeUrl(pageUrl)) {
             const target = pageUrl;

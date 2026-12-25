@@ -39,15 +39,15 @@ async function testBridgeWire() {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(JSON.parse(JSON.stringify(msg)));
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 4, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 5, id: msg.id, payload }), 0);
       const cmd = msg.command || {};
       switch (cmd.op) {
         case "handshake":
           assert.equal(msg.kind, "request");
-          assert.equal(msg.v, 4);
-          assert.equal(cmd.protocol_version, 4);
+          assert.equal(msg.v, 5);
+          assert.equal(cmd.protocol_version, 5);
           assert.equal(cmd.client, "nmh");
-          respond({ status: "handshake", protocol_version: 4, daemon_version: "0.1.0" });
+          respond({ status: "handshake", protocol_version: 5, daemon_version: "0.2.0" });
           break;
         case "add_download":
           assert.equal(cmd.url, "https://example.com/a.bin?token=SECRET");
@@ -91,7 +91,7 @@ async function testBridgeWire() {
 
   assert.equal((await bridge.ping()).status, "pong");
 
-  messageListener({ kind: "event", v: 4, event: { type: "completed", id: 1, total_bytes: 10 } });
+  messageListener({ kind: "event", v: 5, event: { type: "completed", id: 1, total_bytes: 10 } });
   assert.equal(
     JSON.stringify(events),
     JSON.stringify([{ type: "completed", id: 1, total_bytes: 10 }]),
@@ -116,10 +116,10 @@ async function testBridgeHandshakeRecovery() {
       onDisconnect: { addListener: (fn) => { port.discFn = fn; } },
       disconnect: () => { port.disconnected = true; },
       postMessage: (msg) => {
-        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 4, id: msg.id, payload }), 0);
+        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 5, id: msg.id, payload }), 0);
         if (msg.command.op === "handshake") {
           if (behavior === "fail") respond({ status: "error", code: "version_mismatch", message: "Protocol version mismatch" });
-          else respond({ status: "handshake", protocol_version: 4, daemon_version: "0.1.0" });
+          else respond({ status: "handshake", protocol_version: 5, daemon_version: "0.2.0" });
         } else if (msg.command.op === "ping") {
           respond({ status: "pong" });
         } else {
@@ -172,9 +172,9 @@ async function makeBackgroundEnv(probeState) {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(msg);
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 4, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 5, id: msg.id, payload }), 0);
       switch (msg.command.op) {
-        case "handshake": respond({ status: "handshake", protocol_version: 4, daemon_version: "0.1.0" }); break;
+        case "handshake": respond({ status: "handshake", protocol_version: 5, daemon_version: "0.2.0" }); break;
         case "ping": respond({ status: "pong" }); break;
         case "subscribe_events": respond({ status: "ok" }); break;
         case "add_download": respond({ status: "download", ...queuedView }); break;
@@ -441,22 +441,22 @@ async function testMediaSnifferAndPowerFeatures() {
   await new Promise((r) => setTimeout(r, 20));
   assert.equal((await env.sendMsg({ type: "afflux:getTabMedia", tabId: 9 })).items.length, 0);
 
-  // Manifest-only sends fail honestly with unsupported_manifest (including fragment URLs)
+  // Manifest-only sends route directly through enqueueMedia (with fragment URLs intact)
   const manifestSend = await env.sendMsg({
     type: "afflux:sendMediaItem",
     url: "https://cdn.example.com/live/master.m3u8?token=abc#frag",
     isManifest: true,
   });
-  assert.equal(manifestSend.ok, false);
-  assert.equal(manifestSend.code, "unsupported_manifest");
+  assert.equal(manifestSend.ok, true);
+  assert.equal(manifestSend.mode, "media");
 
   const overlayManifest = await env.sendMsg({
     type: "afflux:enqueueOverlayVideo",
     src: "https://cdn.example.com/vod/index.mpd?exp=1#t=5",
     pageUrl: "https://site.example.com/watch",
   });
-  assert.equal(overlayManifest.ok, false);
-  assert.equal(overlayManifest.code, "unsupported_manifest");
+  assert.equal(overlayManifest.ok, true);
+  assert.equal(overlayManifest.mode, "media");
 
   // Overlay video routing: blob / YouTube -> enqueue_media; direct MP4 -> add_download
   const blobRes = await env.sendMsg({

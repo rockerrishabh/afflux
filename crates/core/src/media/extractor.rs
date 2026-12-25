@@ -235,6 +235,7 @@ pub struct MuxRequest {
     pub artist: Option<String>,
     pub output_path: PathBuf,
     pub overwrite: bool,
+    pub audio_only: bool,
 }
 
 /// Builds a shell-free argv list for `ffmpeg` stream-copy muxing (no re-encoding).
@@ -274,14 +275,19 @@ pub fn build_ffmpeg_mux_args(req: &MuxRequest) -> Result<Vec<String>, CoreError>
         None
     };
 
-    args.push("-map".to_string());
-    args.push("0:v:0".to_string());
-    if let Some(a) = audio_idx {
+    if req.audio_only {
         args.push("-map".to_string());
-        args.push(format!("{a}:a:0"));
+        args.push("0:a:0".to_string());
     } else {
         args.push("-map".to_string());
-        args.push("0:a?".to_string());
+        args.push("0:v:0".to_string());
+        if let Some(a) = audio_idx {
+            args.push("-map".to_string());
+            args.push(format!("{a}:a:0"));
+        } else {
+            args.push("-map".to_string());
+            args.push("0:a?".to_string());
+        }
     }
     for (i, (sub_i, lang)) in sub_indices.iter().enumerate() {
         args.push("-map".to_string());
@@ -715,6 +721,7 @@ mod tests {
             artist: Some("Artist".into()),
             output_path: PathBuf::from("out.mkv"),
             overwrite: false,
+            audio_only: false,
         })
         .unwrap();
         assert!(mux.contains(&"file:./-evil-video.mp4".to_string()));
