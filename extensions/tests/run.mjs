@@ -178,6 +178,7 @@ async function makeBackgroundEnv(probeState) {
         case "ping": respond({ status: "pong" }); break;
         case "subscribe_events": respond({ status: "ok" }); break;
         case "add_download": respond({ status: "download", ...queuedView }); break;
+        case "enqueue_media": respond({ status: "ok" }); break;
         case "get_download": respond({ status: "download", ...probedView }); break;
         case "list_downloads": respond({ status: "download_list", downloads: [probedView], next_cursor: null }); break;
         default: respond({ status: "error", code: "internal", message: "unexpected op" });
@@ -185,19 +186,39 @@ async function makeBackgroundEnv(probeState) {
     },
   };
   let onCreatedFn = null;
+  let onHeadersFn = null;
+  let onRemovedFn = null;
+  let onUpdatedFn = null;
   let runtimeMsgFn = null;
-  const calls = { cancel: [], erase: [] };
+  const calls = { cancel: [], erase: [], badge: [], runtimeSent: [] };
   const storageData = {};
+  const sessionData = {};
+  let resolveStorageGate = null;
   const fakeApi = {
     runtime: {
       connectNative: () => fakePort,
+      getURL: (path = "") => `chrome-extension://ofaldcikemkgclnjoeahegfohnaeoakp/${path}`,
       onMessage: { addListener: (fn) => { runtimeMsgFn = fn; } },
-      sendMessage: () => Promise.reject(new Error("no popup")),
+      sendMessage: (msg) => {
+        calls.runtimeSent.push(msg);
+        return Promise.reject(new Error("no popup"));
+      },
     },
     storage: {
       local: {
-        get: async (keys) => Object.fromEntries(keys.filter((k) => k in storageData).map((k) => [k, storageData[k]])),
+        get: async (keys) => {
+          if (resolveStorageGate) {
+            await new Promise((r) => {
+              resolveStorageGate.push(r);
+            });
+          }
+          return Object.fromEntries(keys.filter((k) => k in storageData).map((k) => [k, storageData[k]]));
+        },
         set: async (obj) => { Object.assign(storageData, obj); },
+      },
+      session: {
+        get: async (keys) => Object.fromEntries(keys.filter((k) => k in sessionData).map((k) => [k, sessionData[k]])),
+        set: async (obj) => { Object.assign(sessionData, obj); },
       },
       onChanged: { addListener: () => {} },
     },
@@ -207,17 +228,33 @@ async function makeBackgroundEnv(probeState) {
       erase: async (q) => { calls.erase.push(q.id); },
       search: async () => [],
     },
+    webRequest: {
+      onHeadersReceived: { addListener: (fn) => { onHeadersFn = fn; } },
+    },
+    tabs: {
+      onRemoved: { addListener: (fn) => { onRemovedFn = fn; } },
+      onUpdated: { addListener: (fn) => { onUpdatedFn = fn; } },
+      onActivated: { addListener: () => {} },
+    },
     cookies: { getAll: async () => [{ name: "sid", value: "xyz" }] },
-    action: { setBadgeText: async () => {} },
+    action: {
+      setBadgeText: async (arg) => { calls.badge.push(arg); },
+      setBadgeBackgroundColor: async () => {},
+    },
   };
   const sandbox = freshSandbox();
   vm.runInContext(shared("bridge.js"), sandbox);
   vm.runInContext(shared("background.js"), sandbox);
   sandbox.AffluxBackground.init(fakeApi);
   return {
+    sandbox,
     sent,
     calls,
     triggerCreated: (item) => onCreatedFn(item),
+    triggerHeaders: (details) => onHeadersFn(details),
+    triggerTabRemoved: (tabId) => onRemovedFn(tabId),
+    triggerTabUpdated: (tabId, info) => onUpdatedFn(tabId, info),
+    sendMsg: (msg, sender = {}) => new Promise((resolve) => runtimeMsgFn(msg, sender, resolve)),
     getState: () => new Promise((resolve) => runtimeMsgFn({ type: "afflux:getState" }, {}, resolve)),
   };
 }
@@ -255,7 +292,224 @@ async function testBackgroundProbeGating() {
   console.log("background probe-gated interception: ok");
 }
 
+async function testMediaSnifferAndPowerFeatures() {
+  const env = await makeBackgroundEnv("downloading");
+  const classify = env.sandbox.AffluxClassifyMedia;
+
+  // HLS / DASH manifests accepted regardless of size
+  const hls = classify({
+    tabId: 7,
+    url: "https://cdn.example.com/live/master.m3u8?token=secret",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }],
+  });
+  assert.equal(hls.kind, "hls");
+  assert.equal(hls.isManifest, true);
+  assert.equal(hls.filename, "master.m3u8");
+
+  const dash = classify({
+    tabId: 7,
+    url: "https://cdn.example.com/vod/manifest.mpd",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/dash+xml; charset=utf-8" }],
+  });
+  assert.equal(dash.kind, "dash");
+  assert.equal(dash.isManifest, true);
+
+  // Direct MP4 with 206 byte 0 accepted, mid-stream 206 rejected
+  const mp4Start = classify({
+    tabId: 7,
+    url: "https://cdn.example.com/video.mp4",
+    statusCode: 206,
+    responseHeaders: [
+      { name: "Content-Type", value: "video/mp4" },
+      { name: "Content-Range", value: "bytes 0-65535/2097152" },
+    ],
+  });
+  assert.equal(mp4Start.kind, "video");
+  assert.equal(mp4Start.sizeBytes, 2097152);
+  assert.equal(mp4Start.isManifest, false);
+
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://cdn.example.com/video.mp4",
+      statusCode: 206,
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp4" },
+        { name: "Content-Range", value: "bytes 65536-131071/2097152" },
+      ],
+    }),
+    null,
+  );
+
+  // Segment chunks, tiny direct files, and embedded credentials rejected
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://cdn.example.com/seg001.ts",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp2t" }],
+    }),
+    null,
+  );
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://cdn.example.com/tiny.mp3",
+      statusCode: 200,
+      responseHeaders: [
+        { name: "Content-Type", value: "audio/mpeg" },
+        { name: "Content-Length", value: "4096" },
+      ],
+    }),
+    null,
+  );
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://user:pass@cdn.example.com/video.mp4",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    }),
+    null,
+  );
+
+  // End-to-end sniffer storage, dedupe, badge, and navigation cleanup
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/live/master.m3u8",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/x-mpegurl" }],
+  });
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/live/master.m3u8",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/x-mpegurl" }],
+  });
+  // Direct media with rotating query tokens dedupes by origin+pathname
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/clip.mp4?sig=1",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  env.triggerHeaders({
+    tabId: 7,
+    url: "https://cdn.example.com/clip.mp4?sig=2",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  // Chunk query param & googlevideo.com rejected
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://cdn.example.com/videoplayback?range=0-1000",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    }),
+    null,
+  );
+  assert.equal(
+    classify({
+      tabId: 7,
+      url: "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=22",
+      statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+    }),
+    null,
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  const tabMedia = await env.sendMsg({ type: "afflux:getTabMedia", tabId: 7 });
+  assert.equal(tabMedia.items.length, 2);
+  assert.ok(env.calls.badge.some((b) => b.tabId === 7 && b.text === "2"));
+  assert.ok(env.calls.runtimeSent.some((m) => m.type === "afflux:media_changed" && m.tabId === 7));
+
+  env.triggerTabUpdated(7, { url: "https://other.example.com/" });
+  assert.equal((await env.sendMsg({ type: "afflux:getTabMedia", tabId: 7 })).items.length, 0);
+
+  // Page-host bypass suppresses CDN media initiated from bypassed site
+  await env.sendMsg({ type: "afflux:addBypass", host: "skip.example.com" });
+  env.triggerHeaders({
+    tabId: 9,
+    initiator: "https://skip.example.com",
+    url: "https://cdn.other.com/video.mp4",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "100000" }],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await env.sendMsg({ type: "afflux:getTabMedia", tabId: 9 })).items.length, 0);
+
+  // Manifest-only sends fail honestly with unsupported_manifest (including fragment URLs)
+  const manifestSend = await env.sendMsg({
+    type: "afflux:sendMediaItem",
+    url: "https://cdn.example.com/live/master.m3u8?token=abc#frag",
+    isManifest: true,
+  });
+  assert.equal(manifestSend.ok, false);
+  assert.equal(manifestSend.code, "unsupported_manifest");
+
+  const overlayManifest = await env.sendMsg({
+    type: "afflux:enqueueOverlayVideo",
+    src: "https://cdn.example.com/vod/index.mpd?exp=1#t=5",
+    pageUrl: "https://site.example.com/watch",
+  });
+  assert.equal(overlayManifest.ok, false);
+  assert.equal(overlayManifest.code, "unsupported_manifest");
+
+  // Overlay video routing: blob / YouTube -> enqueue_media; direct MP4 -> add_download
+  const blobRes = await env.sendMsg({
+    type: "afflux:enqueueOverlayVideo",
+    src: "blob:https://www.youtube.com/1234",
+    pageUrl: "https://www.youtube.com/watch?v=abc",
+  });
+  assert.equal(blobRes.ok, true);
+  assert.equal(blobRes.mode, "media");
+
+  const directRes = await env.sendMsg({
+    type: "afflux:enqueueOverlayVideo",
+    src: "https://cdn.example.com/movie.mp4",
+    pageUrl: "https://site.example.com/watch",
+  });
+  assert.equal(directRes.ok, true);
+  assert.equal(directRes.mode, "download");
+
+  // Batch handoff validates URLs, skips manifests, and reports oversized counts
+  const batchRes = await env.sendMsg({
+    type: "afflux:sendBatchLinks",
+    referer: "https://site.example.com/files",
+    links: [
+      { url: "https://site.example.com/a.zip", filename: "a.zip" },
+      { url: "javascript:alert(1)", filename: "bad" },
+      { url: "https://user:pass@site.example.com/b.zip", filename: "cred.zip" },
+      { url: "https://site.example.com/stream.m3u8?t=1#x", filename: "stream.m3u8" },
+      { url: "https://site.example.com/c.pdf", filename: "c.pdf" },
+    ],
+  });
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.queued, 2);
+  assert.equal(batchRes.failed, 2);
+  assert.equal(batchRes.skippedManifests, 1);
+  assert.equal(batchRes.skippedLimit, 0);
+
+  // Content-script RPC isolation
+  const contentSender = { tab: { id: 1 }, url: "https://evil.example.com/" };
+  const blocked = await env.sendMsg({ type: "afflux:getState" }, contentSender);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "forbidden");
+  const blockedBatch = await env.sendMsg({ type: "afflux:sendBatchLinks", links: [] }, contentSender);
+  assert.equal(blockedBatch.ok, false);
+  assert.equal(blockedBatch.code, "forbidden");
+  const allowedCfg = await env.sendMsg({ type: "afflux:getContentConfig", host: "skip.example.com" }, contentSender);
+  assert.equal(allowedCfg.enabled, false);
+  assert.equal((await env.sendMsg({ type: "afflux:getContentConfig", host: "allow.example.com" }, contentSender)).enabled, true);
+
+  console.log("media sniffer / overlay / batch handoff / isolation: ok");
+}
+
 await testBridgeWire();
 await testBridgeHandshakeRecovery();
 await testBackgroundProbeGating();
+await testMediaSnifferAndPowerFeatures();
 console.log("ALL EXTENSION TESTS PASSED");

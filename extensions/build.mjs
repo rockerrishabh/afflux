@@ -8,7 +8,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = dirname(fileURLToPath(import.meta.url));
-const shared = ["bridge.js", "background.js", "popup.html", "popup.js", "popup.css"];
+const shared = [
+  "bridge.js",
+  "background.js",
+  "content.js",
+  "popup.html",
+  "popup.js",
+  "popup.css",
+];
 
 const targets = [
   {

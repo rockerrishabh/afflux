@@ -10,7 +10,7 @@
 
 const AFFLUX_PROTOCOL_VERSION = 4;
 const AFFLUX_NMH_HOST = "io.afflux.nmh";
-const AFFLUX_EXTENSION_VERSION = "0.1.0";
+const AFFLUX_EXTENSION_VERSION = "0.2.0";
 
 class AffluxNativeBridge {
   constructor(api) {

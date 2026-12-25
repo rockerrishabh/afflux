@@ -29,6 +29,43 @@
       <p id="media-status" class="media-status" hidden></p>
     </section>
 
+    <section id="sniffer-section" class="panel" hidden>
+      <div class="panel-header">
+        <h2>Detected media <span id="media-count" class="badge">0</span></h2>
+        <button id="clear-media" type="button" class="link-btn">Clear</button>
+      </div>
+      <ul id="media-list"></ul>
+      <p id="sniffer-status" class="media-status" hidden></p>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Page links</h2>
+        <button id="grab-links" type="button">Grab all links</button>
+      </div>
+      <div id="batch-panel" hidden>
+        <div class="filter-row" id="link-filters">
+          <button type="button" data-cat="all" class="chip active">All</button>
+          <button type="button" data-cat="media" class="chip">Media</button>
+          <button type="button" data-cat="archive" class="chip">Archives</button>
+          <button type="button" data-cat="document" class="chip">Docs</button>
+          <button type="button" data-cat="image" class="chip">Images</button>
+        </div>
+        <div class="batch-actions">
+          <button id="select-all-links" type="button" class="link-btn">Select page</button>
+          <button id="clear-links" type="button" class="link-btn">Clear</button>
+          <button id="send-selected-links" type="button" disabled>Send selected (0)</button>
+        </div>
+        <div id="links-pager" class="batch-actions" hidden>
+          <button id="links-prev" type="button" class="link-btn">← Prev</button>
+          <span id="links-page-info" class="download-meta"></span>
+          <button id="links-next" type="button" class="link-btn">Next →</button>
+        </div>
+        <ul id="links-list"></ul>
+        <p id="batch-status" class="media-status" hidden></p>
+      </div>
+    </section>
+
     <section>
       <h2>Downloads</h2>
       <p id="empty" class="empty">No downloads yet.</p>
