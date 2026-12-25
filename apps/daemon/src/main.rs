@@ -466,6 +466,7 @@ async fn handle_client(
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Envelope>(32);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Envelope>(32);
 
     // Dedicated reader task ensures `read_json` is NEVER dropped mid-frame inside `tokio::select!`.
     let reader_task = tokio::spawn(async move {
@@ -505,6 +506,14 @@ async fn handle_client(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                maybe_reply = reply_rx.recv() => {
+                    let Some(reply) = maybe_reply else {
+                        break;
+                    };
+                    if write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                        break;
+                    }
+                }
                 maybe_env = cmd_rx.recv() => {
                     match maybe_env {
                         Some(env) => {
@@ -515,6 +524,7 @@ async fn handle_client(
                                 &engine,
                                 &settings,
                                 &sidecar_dir,
+                                &reply_tx,
                                 &shutdown_tx,
                             ).await else {
                                 continue;
@@ -528,26 +538,39 @@ async fn handle_client(
                 }
             }
         } else {
-            match cmd_rx.recv().await {
-                Some(env) => {
-                    if let Some(reply) = process_envelope(
-                        env,
-                        &mut client_kind,
-                        &mut event_rx,
-                        &engine,
-                        &settings,
-                        &sidecar_dir,
-                        &shutdown_tx,
-                    )
-                    .await
-                        && write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE)
-                            .await
-                            .is_err()
-                    {
+            tokio::select! {
+                maybe_reply = reply_rx.recv() => {
+                    let Some(reply) = maybe_reply else {
+                        break;
+                    };
+                    if write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
                         break;
                     }
                 }
-                None => break,
+                maybe_env = cmd_rx.recv() => {
+                    match maybe_env {
+                        Some(env) => {
+                            if let Some(reply) = process_envelope(
+                                env,
+                                &mut client_kind,
+                                &mut event_rx,
+                                &engine,
+                                &settings,
+                                &sidecar_dir,
+                                &reply_tx,
+                                &shutdown_tx,
+                            )
+                            .await
+                                && write_json(&mut writer, &reply, DEFAULT_MAX_FRAME_SIZE)
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
     }
@@ -555,6 +578,7 @@ async fn handle_client(
     reader_task.abort();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_envelope(
     env: Envelope,
     client_kind: &mut Option<ClientKind>,
@@ -562,6 +586,7 @@ async fn process_envelope(
     engine: &DownloadEngine,
     settings: &SettingsState,
     sidecar_dir: &Path,
+    reply_tx: &tokio::sync::mpsc::Sender<Envelope>,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Option<Envelope> {
     let Envelope::Request { v, id, command } = env else {
@@ -746,13 +771,17 @@ async fn process_envelope(
                     ));
                 }
             };
-            match run_yt_dlp_extract(&mgr, &url, &ExtractOptions::default()).await {
-                Ok(info) => Some(Envelope::response_ok(
-                    id,
-                    ResponsePayload::MediaInfo(map_media_info(info)),
-                )),
-                Err(err) => Some(map_core_err(id, err)),
-            }
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let reply = match run_yt_dlp_extract(&mgr, &url, &ExtractOptions::default()).await {
+                    Ok(info) => {
+                        Envelope::response_ok(id, ResponsePayload::MediaInfo(map_media_info(info)))
+                    }
+                    Err(err) => map_core_err(id, err),
+                };
+                let _ = tx.send(reply).await;
+            });
+            None
         }
         Command::GetSidecarStatus => {
             let upstream = match UpstreamSidecarManifest::embedded() {
@@ -787,13 +816,19 @@ async fn process_envelope(
                 Ok(c) => c,
                 Err(err) => return Some(map_core_err(id, err)),
             };
-            match install_sidecars(&client, &cfg, sidecar_dir, &upstream, plat).await {
-                Ok(report) => Some(Envelope::response_ok(
-                    id,
-                    ResponsePayload::SidecarStatus(map_sidecar_status(report)),
-                )),
-                Err(err) => Some(map_core_err(id, err)),
-            }
+            let dir = sidecar_dir.to_path_buf();
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let reply = match install_sidecars(&client, &cfg, &dir, &upstream, plat).await {
+                    Ok(report) => Envelope::response_ok(
+                        id,
+                        ResponsePayload::SidecarStatus(map_sidecar_status(report)),
+                    ),
+                    Err(err) => map_core_err(id, err),
+                };
+                let _ = tx.send(reply).await;
+            });
+            None
         }
         Command::CheckForUpdates { force } => {
             let cur_settings = settings.snapshot();
@@ -818,20 +853,30 @@ async fn process_envelope(
                 Ok(c) => c,
                 Err(err) => return Some(map_core_err(id, err)),
             };
-            match check_github_release_update(&client, UPDATE_REPO, env!("CARGO_PKG_VERSION")).await
-            {
-                Ok(res) => Some(Envelope::response_ok(
-                    id,
-                    ResponsePayload::UpdateCheck(UpdateCheckInfo {
-                        current_version: res.current_version,
-                        latest_version: res.latest_version,
-                        update_available: res.update_available,
-                        release_url: res.release_url,
-                        skipped: false,
-                    }),
-                )),
-                Err(err) => Some(map_core_err(id, err)),
-            }
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let reply = match check_github_release_update(
+                    &client,
+                    UPDATE_REPO,
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .await
+                {
+                    Ok(res) => Envelope::response_ok(
+                        id,
+                        ResponsePayload::UpdateCheck(UpdateCheckInfo {
+                            current_version: res.current_version,
+                            latest_version: res.latest_version,
+                            update_available: res.update_available,
+                            release_url: res.release_url,
+                            skipped: false,
+                        }),
+                    ),
+                    Err(err) => map_core_err(id, err),
+                };
+                let _ = tx.send(reply).await;
+            });
+            None
         }
         Command::RefreshDownloadUrl(req) => {
             match engine
