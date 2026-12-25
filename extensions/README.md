@@ -14,7 +14,8 @@ Windows). No browser store listings are planned:
 - **Transport:** persistent `connectNative` port to `afflux-nmh` (no TCP port).
 - **Security boundary:** `afflux-nmh` enforces a strict command allowlist
   (handshake/ping/add/enqueue_media/get/list/subscribe only), strips target path/overwrite/
-  post-action fields from `AddDownload`, keeps `EnqueueMedia` to `{url, referer, user_agent}`,
+  post-action fields from `AddDownload`, keeps `EnqueueMedia` to `{url, cookies, referer, user_agent}`
+  (daemon never blindly forwards page cookies to unrelated extracted CDN tracks),
   keeps responses under `< 1 MiB`, and sends only a redacted `BrowserDownloadView`
   (host + filename only; no cookies, headers, or URL query/path tokens). The popup is
   therefore read-only.

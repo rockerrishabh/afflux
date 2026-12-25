@@ -4,7 +4,7 @@
   <img src="assets/icons/afflux-128.png" alt="Afflux logo" width="80" height="80" />
 </p>
 
-> **Status: `v0.2.0-alpha.1` (Pre-alpha)** — Desktop app (Signal Mint Fluent UI), daemon (`affluxd`), CLI, tray helper, Native Messaging host, MV3 browser extensions (`v0.2.0` with media sniffer, `<video>` overlay, batch link grabber), adaptive HLS/DASH muxing (`ffmpeg` sidecar), per-user Slint installer (`apps/installer`), and automated release workflow (`v*` tags + Firefox AMO self-hosted signing) are live. Android Compose app + built-in browser (`v0.3`) and BitTorrent/FTP (`v0.4`) are next.
+> **Status: `v0.2.0` (Desktop-first development toward `v0.3`)** — Desktop app (Signal Mint Fluent UI), daemon (`affluxd`), CLI, tray helper, Native Messaging host, MV3 browser extensions (`v0.2.0` with media sniffer, `<video>` overlay, batch link grabber), tracked adaptive HLS/DASH muxing (`ffmpeg` sidecar), per-user Slint installer (`apps/installer` + self-extracting `Afflux-Setup-*.exe` + `.deb`), and automated release workflow (`v*` tags + Firefox AMO self-hosted signing) are live. Desktop roadmap before Android: **`v0.3`** (IDM parity + hardening) → **`v0.4`** (Media extras, live recording, LinkGrabber, Packages, Archive Extractor) → **`v0.5`** (Extensions, Installer rollback, AppImage, signed updater) → **`v0.6`** (feature-gated BitTorrent + FTP/FTPS/SFTP) → **`v0.7+`** (Android Compose + browser).
 
 Cross-platform, low-overhead download manager inspired by **IDM / 1DM / MDM (Mister Download Manager)** for **Windows, Linux, and Android**, licensed under **`GPL-3.0-only`**.
 
@@ -24,7 +24,7 @@ afflux/
       rust/      afflux-android Proc-macro UniFFI bridge (in-process afflux-core)
   crates/
     core/        afflux-core    Download engine, SQLite WAL, keyring auth, optional media feature
-    ipc/         afflux-ipc     4-byte LE JSON protocol v3 & SID/SO_PEERCRED local transport
+    ipc/         afflux-ipc     4-byte LE JSON protocol v5 & SID/SO_PEERCRED local transport
   extensions/                   MV3 extensions (unpacked Chromium, self-hosted signed Firefox XPI)
   fuzz/                         cargo-fuzz targets (IPC, HTTP parsers, redactor, HLS/DASH)
   docs/adr/                     Architecture Decision Records

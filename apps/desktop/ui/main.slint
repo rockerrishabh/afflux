@@ -327,8 +327,8 @@ export component MainWindow inherits Window {
 
     // About modal
     in-out property <bool> show-about-dialog: false;
-    in property <string> app-version: "0.1.0";
-    in property <string> protocol-version-label: "IPC v4";
+    in property <string> app-version: "0.2.0";
+    in property <string> protocol-version-label: "IPC v5";
 
     // Callbacks handled by Rust controller
     callback toggle-theme();
@@ -1201,7 +1201,7 @@ export component MainWindow inherits Window {
                                 for tr in root.media-tracks : Rectangle {
                                     height: 36px;
                                     border-radius: 5px;
-                                    background: root.dark-mode ? #1b2029 : #ffffff;
+                                    background: root.surface-elevated;
                                     border-width: 1px;
                                     border-color: root.border;
                                     HorizontalLayout {

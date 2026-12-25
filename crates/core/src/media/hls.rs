@@ -150,9 +150,8 @@ pub fn parse_m3u8(input: &str, base_url: &str) -> Result<HlsPlaylist, CoreError>
 
     let mut pending_stream_inf: Option<Vec<(String, String)>> = None;
     let mut pending_extinf: Option<(f64, Option<String>)> = None;
-    let mut pending_byte_range: Option<ByteRange> = None;
+    let mut pending_byte_range_raw: Option<String> = None;
     let mut last_range_end: HashMap<String, u64> = HashMap::new();
-    let mut last_range_cursor: Option<u64> = None;
     let mut current_key: Option<HlsKey> = None;
     let mut next_sequence: u64 = 0;
     let mut sequence_initialized = false;
@@ -226,7 +225,7 @@ pub fn parse_m3u8(input: &str, base_url: &str) -> Result<HlsPlaylist, CoreError>
             let duration_secs = dur_str.parse::<f64>().unwrap_or(0.0).max(0.0);
             pending_extinf = Some((duration_secs, title));
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            pending_byte_range = parse_byte_range(rest.trim(), last_range_cursor);
+            pending_byte_range_raw = Some(rest.trim().to_string());
         } else if line.starts_with('#') {
             // Ignore unknown/informational comments and tags per RFC 8216 §6.3.1.
             continue;
@@ -257,16 +256,12 @@ pub fn parse_m3u8(input: &str, base_url: &str) -> Result<HlsPlaylist, CoreError>
             });
         } else if let Some((duration_secs, title)) = pending_extinf.take() {
             let uri = resolve_http_ref(&base, line)?;
-            let byte_range = pending_byte_range.take().map(|br| {
-                let resolved_offset = br.offset;
-                if let Some(end) = resolved_offset.checked_add(br.length) {
+            let byte_range = pending_byte_range_raw.take().and_then(|raw| {
+                let br = parse_byte_range(&raw, last_range_end.get(&uri).copied())?;
+                if let Some(end) = br.offset.checked_add(br.length) {
                     last_range_end.insert(uri.clone(), end);
-                    last_range_cursor = Some(end);
                 }
-                ByteRange {
-                    offset: resolved_offset,
-                    length: br.length,
-                }
+                Some(br)
             });
             segments.push(HlsSegment {
                 sequence: next_sequence,
@@ -797,6 +792,37 @@ media.mp4
             media.segments[0].key.as_ref().unwrap().iv,
             Some(sequence_iv(10))
         );
+    }
+
+    #[test]
+    fn parses_interleaved_byterange_offsets_per_uri() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-TARGETDURATION:6
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:100@0
+a.ts
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:50@10
+b.ts
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:40
+a.ts
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:20
+b.ts
+#EXT-X-ENDLIST
+";
+        let HlsPlaylist::Media(media) = parse_m3u8(m3u8, "https://example.com/list.m3u8").unwrap()
+        else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(media.segments.len(), 4);
+        assert_eq!(media.segments[0].byte_range.unwrap().offset, 0);
+        assert_eq!(media.segments[1].byte_range.unwrap().offset, 10);
+        assert_eq!(media.segments[2].byte_range.unwrap().offset, 100);
+        assert_eq!(media.segments[3].byte_range.unwrap().offset, 60);
     }
 
     #[test]

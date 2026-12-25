@@ -3,9 +3,9 @@
 // (crates/ipc/src/protocol.rs, apps/nmh/src/main.rs).
 //
 // Wire shape (serde internally-tagged enums):
-//   request:  {"kind":"request","v":2,"id":N,"command":{"op":"add_download",...fields}}
-//   response: {"kind":"response","v":2,"id":N,"payload":{"status":"download_list",...}}
-//   event:    {"kind":"event","v":2,"event":{"type":"progress",...}}  (BrowserEvent)
+//   request:  {"kind":"request","v":5,"id":N,"command":{"op":"add_download",...fields}}
+//   response: {"kind":"response","v":5,"id":N,"payload":{"status":"download_list",...}}
+//   event:    {"kind":"event","v":5,"event":{"type":"progress",...}}  (BrowserEvent)
 "use strict";
 
 const AFFLUX_PROTOCOL_VERSION = 5;

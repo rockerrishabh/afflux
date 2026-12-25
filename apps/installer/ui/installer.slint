@@ -97,6 +97,7 @@ export component InstallerWindow inherits Window {
     in property <string> install-dir: "";
     in property <bool> already-installed: false;
     in property <bool> busy: false;
+    in property <bool> uninstalling: false;
     in property <string> status-text: "Install for your account without administrator access.";
     in property <bool> is-error: false;
     in property <bool> finished: false;
@@ -168,7 +169,7 @@ export component InstallerWindow inherits Window {
                     done: root.busy || root.finished;
                 }
                 StepPill {
-                    label: "02 Install";
+                    label: root.uninstalling ? "02 Remove" : "02 Install";
                     active: root.busy;
                     done: root.finished && !root.is-error;
                 }
@@ -183,7 +184,7 @@ export component InstallerWindow inherits Window {
                 spacing: 4px;
                 Text {
                     text: root.busy
-                        ? "Installing Afflux..."
+                        ? (root.uninstalling ? "Removing Afflux..." : "Installing Afflux...")
                         : (root.finished && !root.is-error)
                             ? (root.already-installed ? "Afflux is installed" : "Afflux was removed")
                             : (root.already-installed ? "Update or manage Afflux" : "Install Afflux");
@@ -229,7 +230,7 @@ export component InstallerWindow inherits Window {
 
                     if root.busy : HorizontalLayout {
                         Text {
-                            text: "Installing application files";
+                            text: root.uninstalling ? "Removing application files" : "Installing application files";
                             color: #EEF5F8;
                             font-size: 12px;
                             font-weight: 600;

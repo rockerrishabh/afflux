@@ -371,10 +371,16 @@ async fn main() {
                     read_json::<_, Envelope>(&mut d_stream, DEFAULT_MAX_FRAME_SIZE),
                 )
                 .await;
-                if !matches!(hs_resp, Ok(Ok(Some(_)))) {
+                if !matches!(
+                    hs_resp,
+                    Ok(Ok(Some(Envelope::Response {
+                        payload: afflux_ipc::ResponsePayload::Handshake(_),
+                        ..
+                    })))
+                ) {
                     let _ = write_json(
                         &mut browser_out,
-                        &BrowserEnvelope::error(req_id, ErrorCode::Internal),
+                        &BrowserEnvelope::error(req_id, ErrorCode::VersionMismatch),
                         NMH_MAX_RESPONSE_SIZE,
                     )
                     .await;
