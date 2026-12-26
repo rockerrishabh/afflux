@@ -8,8 +8,8 @@ use bundle::{extract_bundle_if_present, pack_bundle};
 use clap::Parser;
 use ops::{
     InstallOptions, bin_filename, default_downloads_dir, default_paths, detect_browsers,
-    detect_sidecars, install, is_installed, read_manifest, uninstall_with_options,
-    verify_installation,
+    detect_sidecars, disk_space_info, install, is_installed, open_target, pick_folder_dialog,
+    read_manifest, uninstall_with_options, verify_installation,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
@@ -127,8 +127,40 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+fn apply_disk_space(win: &InstallerWindow, info: Option<(String, f32, f32, f32)>) {
+    if let Some((label, free_gib, total_gib, used_ratio)) = info {
+        win.set_disk_label(label.into());
+        win.set_disk_summary(format!("{free_gib:.1} GB free of {total_gib:.0} GB").into());
+        win.set_disk_used_ratio(used_ratio);
+    } else {
+        win.set_disk_summary("Space check unavailable".into());
+    }
+}
+
 fn populate_checks(win: &InstallerWindow) {
-    let browsers: Vec<BrowserStatusRow> = detect_browsers()
+    let detected_list = detect_browsers();
+    let mut detected_count = 0i32;
+    for b in &detected_list {
+        if b.detected {
+            detected_count += 1;
+        }
+        let low = b.name.to_ascii_lowercase();
+        if low.contains("chrome") {
+            win.set_chrome_status(b.status_label.clone().into());
+            win.set_chrome_detected(b.detected);
+        } else if low.contains("edge") {
+            win.set_edge_status(b.status_label.clone().into());
+            win.set_edge_detected(b.detected);
+        } else if low.contains("brave") {
+            win.set_brave_status(b.status_label.clone().into());
+            win.set_brave_detected(b.detected);
+        } else if low.contains("firefox") {
+            win.set_firefox_status(b.status_label.clone().into());
+            win.set_firefox_detected(b.detected);
+        }
+    }
+    win.set_browsers_detected_count(detected_count);
+    let browsers: Vec<BrowserStatusRow> = detected_list
         .into_iter()
         .map(|b| BrowserStatusRow {
             name: b.name.into(),
@@ -311,6 +343,7 @@ fn main() {
             register_autostart: !args.no_autostart,
             create_shortcut: !args.no_shortcut,
             dry_run: args.dry_run,
+            ..Default::default()
         };
         match install(&paths, &opts) {
             Ok(report) => {
@@ -338,11 +371,24 @@ fn main() {
     window.set_already_installed(installed);
     window.set_installed_version(prev_ver.clone().into());
     window.set_register_nmh(!args.no_nmh);
+    window.set_nmh_chrome(!args.no_nmh);
+    window.set_nmh_edge(!args.no_nmh);
+    window.set_nmh_brave(!args.no_nmh);
+    window.set_nmh_firefox(!args.no_nmh);
     window.set_register_autostart(!args.no_autostart);
     window.set_create_shortcut(!args.no_shortcut);
     populate_checks(&window);
+    {
+        let w = window.as_weak();
+        let initial_dir = paths.install_dir.clone();
+        std::thread::spawn(move || {
+            let info = disk_space_info(&initial_dir);
+            let _ = w.upgrade_in_event_loop(move |win| apply_disk_space(&win, info));
+        });
+    }
     if args.uninstall_gui {
         window.set_purge_data(args.purge_data);
+        window.set_preserve_data(!args.purge_data);
         window.set_screen(11);
     } else if installed {
         populate_verify(&window, &paths);
@@ -351,6 +397,41 @@ fn main() {
         } else {
             window.set_screen(10); // Maintenance (Repair / Uninstall)
         }
+    }
+
+    {
+        let w = window.as_weak();
+        window.on_browse_install_dir(move || {
+            let initial = w
+                .upgrade()
+                .map(|win| win.get_install_dir().to_string())
+                .unwrap_or_default();
+            let w_bg = w.clone();
+            std::thread::spawn(move || {
+                if let Some(chosen) = pick_folder_dialog(&initial) {
+                    let info = disk_space_info(Path::new(&chosen));
+                    let _ = w_bg.upgrade_in_event_loop(move |win| {
+                        win.set_install_dir(chosen.into());
+                        apply_disk_space(&win, info);
+                    });
+                }
+            });
+        });
+    }
+
+    {
+        let w = window.as_weak();
+        window.on_open_downloads(move || {
+            if let Some(win) = w.upgrade() {
+                open_target(win.get_downloads_dir().as_str());
+            }
+        });
+    }
+
+    {
+        window.on_open_extension_guide(move || {
+            open_target("https://github.com/rockerrishabh/afflux#browser-extensions");
+        });
     }
 
     {
@@ -414,14 +495,30 @@ fn main() {
             }
             win.set_screen(7);
             win.set_busy(true);
-            win.set_progress(0.25);
+            win.set_progress(0.2);
             win.set_is_error(false);
+            win.set_step_manifest("Done".into());
+            win.set_step_bins("Working".into());
+            win.set_step_nmh("Pending".into());
+            win.set_step_shortcuts("Pending".into());
+            win.set_step_verify("Pending".into());
+            win.set_step_finalize("Pending".into());
+            win.set_live_log("Starting installation…\n".into());
             win.set_status_text("Installing binaries and registering browsers…".into());
+            let any_nmh = win.get_nmh_chrome()
+                || win.get_nmh_edge()
+                || win.get_nmh_brave()
+                || win.get_nmh_firefox();
             let opts = InstallOptions {
                 source_dir: src.clone(),
-                register_nmh: win.get_register_nmh(),
+                register_nmh: any_nmh,
+                nmh_chrome: win.get_nmh_chrome(),
+                nmh_edge: win.get_nmh_edge(),
+                nmh_brave: win.get_nmh_brave(),
+                nmh_firefox: win.get_nmh_firefox(),
                 register_autostart: win.get_register_autostart(),
                 create_shortcut: win.get_create_shortcut(),
+                add_cli_to_path: win.get_add_cli_path(),
                 dry_run: false,
             };
             let w_bg = w.clone();
@@ -434,12 +531,32 @@ fn main() {
                             win.set_already_installed(true);
                             win.set_installed_version(env!("CARGO_PKG_VERSION").into());
                             win.set_is_error(false);
+                            win.set_step_manifest("Done".into());
+                            win.set_step_bins("Done".into());
+                            win.set_step_nmh(if opts.register_nmh {
+                                "Done".into()
+                            } else {
+                                "Skipped".into()
+                            });
+                            win.set_step_shortcuts(
+                                if opts.create_shortcut || opts.register_autostart {
+                                    "Done".into()
+                                } else {
+                                    "Skipped".into()
+                                },
+                            );
+                            win.set_step_verify("Done".into());
+                            win.set_step_finalize("Done".into());
+                            let log_txt = report.actions.join("\n");
+                            win.set_live_log(log_txt.into());
                             win.set_status_text(report.summary.into());
                             populate_verify(&win, &p_bg);
                             win.set_screen(8);
                         }
                         Err(err) => {
                             win.set_is_error(true);
+                            win.set_step_bins("Error".into());
+                            win.set_live_log(err.clone().into());
                             win.set_status_text(err.into());
                         }
                     }
@@ -469,7 +586,7 @@ fn main() {
                 );
                 return;
             }
-            let purge_data = win.get_purge_data();
+            let purge_data = !win.get_preserve_data();
             win.set_busy(true);
             win.set_is_error(false);
             win.set_status_text("Removing Afflux binaries and integrations…".into());

@@ -33,8 +33,9 @@ function showSection(name) {
   for (const btn of navButtons) {
     btn.classList.toggle("active", btn.dataset.section === valid);
   }
-  for (const panel of panels) {
-    panel.hidden = panel.id !== `sec-${valid}`;
+  const target = document.getElementById(`sec-${valid}`);
+  if (target && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 }
 

@@ -1,9 +1,11 @@
 use super::enqueue;
 use crate::models::{non_empty, parse_speed_kbps};
-use crate::prefs::{UiPrefs, save_prefs};
+use crate::prefs::{
+    UiPrefs, export_diagnostics_file, pick_folder_dialog, save_prefs, set_launch_on_login,
+};
 use crate::state::{SharedViewState, UiCmd};
 use crate::ui::MainWindow;
-use afflux_ipc::{DaemonSettings, PackagizerRuleInfo};
+use afflux_ipc::{DaemonSettings, OverwriteMode, PackagizerRuleInfo, PostActionSpec};
 use slint::{ComponentHandle, SharedString};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -63,6 +65,7 @@ pub(crate) fn wire(
                     show_details: win.get_show_details(),
                     external_archive_tool_path: p.clone(),
                     keep_original_archive: win.get_keep_original_archive(),
+                    launch_on_login: win.get_settings_launch_on_login(),
                 });
                 win.set_archive_settings_note(if p.is_empty() {
                     "Cleared external RAR tool path.".into()
@@ -182,10 +185,83 @@ pub(crate) fn wire(
     }
     {
         let w = window.as_weak();
+        window.on_browse_download_dir(move || {
+            let initial = w
+                .upgrade()
+                .map(|win| win.get_settings_download_dir().to_string())
+                .unwrap_or_default();
+            let w_bg = w.clone();
+            std::thread::spawn(move || {
+                if let Some(chosen) = pick_folder_dialog(&initial) {
+                    let _ = w_bg.upgrade_in_event_loop(move |win| {
+                        win.set_settings_download_dir(chosen.into());
+                    });
+                }
+            });
+        });
+    }
+
+    {
+        let w = window.as_weak();
+        window.on_toggle_launch_on_login(move |enabled| {
+            let mut prefs = crate::prefs::load_prefs();
+            match set_launch_on_login(enabled) {
+                Ok(()) => {
+                    prefs.launch_on_login = enabled;
+                    save_prefs(&prefs);
+                    if let Some(win) = w.upgrade() {
+                        win.set_settings_note(
+                            if enabled {
+                                "Login autostart enabled for Afflux Tray."
+                            } else {
+                                "Login autostart disabled."
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(win) = w.upgrade() {
+                        win.set_settings_launch_on_login(!enabled);
+                        win.set_settings_note(err.into());
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let w = window.as_weak();
+        window.on_export_diagnostics(move || {
+            let Some(win) = w.upgrade() else { return };
+            let report = format!(
+                "Afflux Diagnostics (redacted)\nVersion: {}\nProtocol: {}\nConnected: {}\nKeyring: {}\nProxy: {}\n{}\n",
+                win.get_app_version(),
+                win.get_protocol_version_label(),
+                win.get_connected(),
+                win.get_settings_keyring_status(),
+                win.get_settings_proxy_status(),
+                win.get_diagnostics_text(),
+            );
+            match export_diagnostics_file(&report) {
+                Ok(path) => {
+                    win.set_diagnostics_export_status(
+                        format!("Exported to {}", path.display()).into(),
+                    );
+                }
+                Err(err) => {
+                    win.set_diagnostics_export_status(format!("Export failed: {err}").into());
+                }
+            }
+        });
+    }
+
+    {
+        let w = window.as_weak();
         let tx = cmd_tx.clone();
         let st_save = view_state.clone();
         window.on_save_settings(
-            move |dir, speed_kbps, proxy, max_conc, max_host, conns, check_upd| {
+            move |dir, speed_kbps, proxy, max_conc, max_host, conns, check_upd, conflict_mode, post_action| {
                 let kbps = match parse_speed_kbps(&speed_kbps) {
                     Some(v) => v,
                     None => {
@@ -250,6 +326,17 @@ pub(crate) fn wire(
                     }
                     win.set_settings_note("Saving…".into());
                     let _ = st_save.lock().map(|mut g| g.max_per_host = max_per_host);
+                    let default_conflict_mode = match conflict_mode.as_str() {
+                        "overwrite" => OverwriteMode::Overwrite,
+                        "skip" => OverwriteMode::Skip,
+                        _ => OverwriteMode::AutoRename,
+                    };
+                    let default_post_action = match post_action.as_str() {
+                        "open_file" => PostActionSpec::OpenFile,
+                        "open_folder" => PostActionSpec::OpenFolder,
+                        "notify" => PostActionSpec::Notify,
+                        _ => PostActionSpec::None,
+                    };
                     if !enqueue(
                         &tx,
                         UiCmd::SaveSettings(DaemonSettings {
@@ -260,6 +347,8 @@ pub(crate) fn wire(
                             max_per_host,
                             default_connections,
                             check_updates_enabled: check_upd,
+                            default_conflict_mode,
+                            default_post_action,
                         }),
                         Some(&win),
                     ) {

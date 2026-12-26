@@ -58,9 +58,10 @@ pub struct HandshakeResponse {
     pub daemon_version: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverwriteMode {
+    #[default]
     AutoRename,
     Overwrite,
     Skip,
@@ -653,6 +654,10 @@ pub struct DaemonSettings {
     pub default_connections: u8,
     #[serde(default = "default_true")]
     pub check_updates_enabled: bool,
+    #[serde(default)]
+    pub default_conflict_mode: OverwriteMode,
+    #[serde(default)]
+    pub default_post_action: PostActionSpec,
 }
 
 /// Verification status for one desktop media sidecar (`yt-dlp`, `yt-dlp-ejs`, `quick_js`, `ffmpeg`).

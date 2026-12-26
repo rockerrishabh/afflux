@@ -36,13 +36,36 @@
         </nav>
 
         <main class="content">
+          <div class="dash-head">
+            <div>
+              <h1>Connection &amp; onboarding</h1>
+              <p class="muted">Connect your browser to the local Afflux download manager.</p>
+            </div>
+            <button id="check-connection" type="button" class="btn-primary">Check connection</button>
+          </div>
+
           <section id="sec-connection" class="card section-panel">
             <div class="section-head">
-              <div>
-                <h1>Connection &amp; diagnostics</h1>
-                <p class="muted">Connect your browser extension to the local Afflux daemon via Native Messaging.</p>
+              <strong>Native messaging</strong>
+              <span class="muted-small">Host: io.afflux.nmh</span>
+            </div>
+            <div class="browser-strip">
+              <div class="meta-box">
+                <div class="meta-value">Chrome</div>
+                <div class="muted-small">Installer-managed</div>
               </div>
-              <button id="check-connection" type="button" class="btn-primary">Check connection</button>
+              <div class="meta-box">
+                <div class="meta-value">Edge</div>
+                <div class="muted-small">Installer-managed</div>
+              </div>
+              <div class="meta-box">
+                <div class="meta-value">Brave</div>
+                <div class="muted-small">Installer-managed</div>
+              </div>
+              <div class="meta-box">
+                <div class="meta-value">Firefox</div>
+                <div class="muted-small">Unlisted · updates.json</div>
+              </div>
             </div>
             <div class="grid-meta">
               <div class="meta-box">
@@ -65,8 +88,8 @@
             <p id="conn-note" class="note" hidden></p>
           </section>
 
-          <section id="sec-onboarding" class="card section-panel" hidden>
-            <h1>Setup checklist</h1>
+          <section id="sec-onboarding" class="card section-panel">
+            <h2>Setup checklist</h2>
             <p class="muted">Follow these steps if the extension cannot reach affluxd.</p>
             <ol class="checklist">
               <li>
@@ -87,14 +110,15 @@
                 <span class="step-num">03</span>
                 <div class="step-body">
                   <strong>Load unpacked in Chromium or install the signed Firefox .xpi</strong>
-                  <p class="muted">Firefox uses an unlisted self-hosted <code>.xpi</code> with an <code>updates.json</code> feed during Phase B.</p>
+                  <p class="muted">Firefox uses an unlisted self-hosted <code>.xpi</code> with an <code>updates.json</code> feed.</p>
                 </div>
               </li>
             </ol>
           </section>
 
-          <section id="sec-bypass" class="card section-panel" hidden>
-            <h1>Bypass these sites</h1>
+          <div class="two-col-cards">
+          <section id="sec-bypass" class="card section-panel">
+            <h2>Bypass these sites</h2>
             <p class="muted">Bypassed domains keep downloads in the browser and suppress media sniffing and the floating video overlay.</p>
             <div class="form-row">
               <input id="bypass-input" type="text" placeholder="example.com" />
@@ -108,8 +132,8 @@
             <p id="bypass-empty" class="muted">No bypassed sites configured.</p>
           </section>
 
-          <section id="sec-rules" class="card section-panel" hidden>
-            <h1>Interception rules</h1>
+          <section id="sec-rules" class="card section-panel">
+            <h2>Interception rules</h2>
             <p class="muted">Control browser capture shortcuts, overlay behavior, and MIME / extension preferences.</p>
 
             <label class="toggle-row">
@@ -156,9 +180,10 @@
             </div>
             <p id="options-note" class="note" hidden></p>
           </section>
+          </div>
 
-          <section id="sec-privacy" class="card section-panel" hidden>
-            <h1>Privacy &amp; security boundary</h1>
+          <section id="sec-privacy" class="card section-panel">
+            <h2>Privacy &amp; security boundary</h2>
             <div class="privacy-banner">
               <strong>Browser never receives cookies, headers, or URL tokens back from affluxd.</strong>
               <p class="muted">
