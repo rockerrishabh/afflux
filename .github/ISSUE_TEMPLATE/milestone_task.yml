@@ -1,0 +1,60 @@
+name: Milestone task
+description: Track a scoped engineering task under a roadmap milestone (M04–M10)
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What user-visible or engineering outcome does this issue deliver?
+    validations:
+      required: true
+  - type: textarea
+    id: current_behavior
+    attributes:
+      label: Current behavior
+      description: Verified current behavior with links to relevant source/tests.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed_behavior
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & non-goals
+      placeholder: |
+        Scope:
+        - [ ] ...
+        Non-goals:
+        - ...
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Required issues, interfaces, schema changes, or decisions.
+  - type: textarea
+    id: security
+    attributes:
+      label: Security and privacy
+      description: Trust boundaries, sensitive data, authorization, filesystem/network/process impact.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: |
+        - [ ] Observable criterion
+        - [ ] Failure-path criterion
+        - [ ] Documentation criterion
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification evidence & rollback
+      description: Tests, benchmarks, manual qualification, risks, and rollback strategy.
