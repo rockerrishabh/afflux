@@ -8,7 +8,8 @@ use bundle::{extract_bundle_if_present, pack_bundle};
 use clap::Parser;
 use ops::{
     InstallOptions, bin_filename, default_downloads_dir, default_paths, detect_browsers,
-    detect_sidecars, install, is_installed, read_manifest, uninstall, verify_installation,
+    detect_sidecars, install, is_installed, read_manifest, uninstall_with_options,
+    verify_installation,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,14 @@ struct Args {
     /// Uninstall Afflux (keeps downloads and user history intact).
     #[arg(long)]
     uninstall: bool,
+
+    /// Launch the interactive Uninstall confirmation screen (Screen 11).
+    #[arg(long)]
+    uninstall_gui: bool,
+
+    /// Also remove app config, SQLite history, logs, and managed sidecars (never Downloads).
+    #[arg(long)]
+    purge_data: bool,
 
     /// Verify installed files and NMH manifests, then exit.
     #[arg(long)]
@@ -278,7 +287,7 @@ fn main() {
     }
 
     if args.uninstall {
-        match uninstall(&paths, args.dry_run) {
+        match uninstall_with_options(&paths, args.dry_run, args.purge_data) {
             Ok(report) => {
                 if args.silent || args.dry_run {
                     for a in &report.actions {
@@ -332,10 +341,15 @@ fn main() {
     window.set_register_autostart(!args.no_autostart);
     window.set_create_shortcut(!args.no_shortcut);
     populate_checks(&window);
-    if installed {
+    if args.uninstall_gui {
+        window.set_purge_data(args.purge_data);
+        window.set_screen(11);
+    } else if installed {
         populate_verify(&window, &paths);
         if !prev_ver.is_empty() && updater::is_newer_version(env!("CARGO_PKG_VERSION"), &prev_ver) {
             window.set_screen(9); // Update screen (strictly newer package only)
+        } else {
+            window.set_screen(10); // Maintenance (Repair / Uninstall)
         }
     }
 
@@ -455,12 +469,13 @@ fn main() {
                 );
                 return;
             }
+            let purge_data = win.get_purge_data();
             win.set_busy(true);
             win.set_is_error(false);
             win.set_status_text("Removing Afflux binaries and integrations…".into());
             let w_bg = w.clone();
             std::thread::spawn(move || {
-                let result = uninstall(&p_bg, false);
+                let result = uninstall_with_options(&p_bg, false, purge_data);
                 let _ = w_bg.upgrade_in_event_loop(move |win| {
                     match result {
                         Ok(report) => {

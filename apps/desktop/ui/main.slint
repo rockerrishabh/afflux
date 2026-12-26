@@ -309,6 +309,7 @@ export component MainWindow inherits Window {
     callback add-packagizer-rule(string, string, string, string, bool);
     callback delete-packagizer-rule(string);
     callback dismiss-event-lagged();
+    callback quit-app();
     callback open-settings-dialog();
     callback save-settings(string, string, string, string, string, string, bool);
     callback save-proxy-secret(string);
@@ -628,6 +629,12 @@ export component MainWindow inherits Window {
                         label: root.theme-mode == "dark" ? "Theme: Dark" : (root.theme-mode == "amoled" ? "Theme: AMOLED" : "Theme: Light");
                         dark: root.dark-mode;
                         clicked => { root.toggle-theme(); }
+                    }
+
+                    SidebarItem {
+                        label: "Quit Afflux (stop daemon)";
+                        dark: root.dark-mode;
+                        clicked => { root.quit-app(); }
                     }
                 }
             }

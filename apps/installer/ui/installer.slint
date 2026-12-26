@@ -175,6 +175,7 @@ export component InstallerWindow inherits Window {
     in-out property <bool> register-nmh: true;
     in-out property <bool> register-autostart: true;
     in-out property <bool> create-shortcut: true;
+    in-out property <bool> purge-data: false;
 
     in property <[BrowserStatusRow]> browsers: [];
     in property <[SidecarCheckRow]> sidecars: [];
@@ -572,9 +573,13 @@ export component InstallerWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 6px;
-                            Text { text: "✓ Preserves downloads and history"; font-size: 12px; font-weight: 600; color: #5DE4C7; }
+                            Text { text: "✓ Downloads folder is always preserved"; font-size: 12px; font-weight: 600; color: #5DE4C7; }
                             Text { text: "Only files listed in install-manifest.json are removed. Your files in " + root.downloads-dir + " are left untouched."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
                         }
+                    }
+                    CheckBox {
+                        text: "Also remove app config, SQLite history, logs, and managed sidecars (Downloads folder is always kept)";
+                        checked <=> root.purge-data;
                     }
                     if root.is-error : Text { text: root.status-text; font-size: 11px; color: #FCA5A5; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
