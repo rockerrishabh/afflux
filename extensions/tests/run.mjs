@@ -169,6 +169,11 @@ async function testBridgeHandshakeRecovery() {
   port2.discFn(); // stale disconnect must not clear the newer connection
   assert.equal(bridge.port, port3);
   assert.equal(disconnects, 1);
+
+  // Explicit disconnect settles pending requests and notifies listeners immediately.
+  bridge.disconnect();
+  assert.equal(bridge.port, null);
+  assert.equal(disconnects, 2);
   console.log("bridge handshake recovery/disconnect guard: ok");
 }
 
@@ -552,6 +557,33 @@ async function testMediaSnifferAndPowerFeatures() {
   assert.equal((await env.sendMsg({ type: "afflux:altClickLink", url: "javascript:alert(1)" }, contentSender)).ok, false);
   await env.sendMsg({ type: "afflux:saveOptions", altClickEnabled: false });
   assert.equal((await env.sendMsg({ type: "afflux:altClickLink", url: "https://site.example.com/file.zip" }, contentSender)).ok, false);
+  await env.sendMsg({ type: "afflux:saveOptions", altClickEnabled: true });
+
+  // Embedded iframe inherits bypass from top-level tab URL (both overlay config & alt-click).
+  const bypassedIframeSender = { tab: { id: 2, url: "https://skip.example.com/watch" }, url: "https://player.other.net/embed" };
+  const iframeCfg = await env.sendMsg({ type: "afflux:getContentConfig", host: "player.other.net" }, bypassedIframeSender);
+  assert.equal(iframeCfg.enabled, false);
+  assert.equal(iframeCfg.altClickEnabled, false);
+  assert.equal((await env.sendMsg({ type: "afflux:altClickLink", url: "https://cdn.other.net/file.zip" }, bypassedIframeSender)).ok, false);
+
+  // Intercept rules filter non-matching extensions when configured and allow all when empty/disabled.
+  await env.sendMsg({
+    type: "afflux:saveOptions",
+    interceptRules: { mimeEnabled: true, mimeTypes: ["application/zip"], extEnabled: true, extensions: ["iso"] },
+  });
+  const callsBefore = env.sent.filter((m) => m.command.op === "add_download").length;
+  env.triggerCreated({ id: 99, url: "https://example.com/notes.txt", finalUrl: "https://example.com/notes.txt", filename: "notes.txt", mime: "text/plain" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(env.sent.filter((m) => m.command.op === "add_download").length, callsBefore, "non-matching ext/mime not intercepted");
+
+  // Empty lists allow all HTTP/HTTPS downloads again.
+  await env.sendMsg({
+    type: "afflux:saveOptions",
+    interceptRules: { mimeEnabled: false, mimeTypes: [], extEnabled: false, extensions: [] },
+  });
+  env.triggerCreated({ id: 100, url: "https://example.com/notes.txt", finalUrl: "https://example.com/notes.txt", filename: "notes.txt", mime: "text/plain" });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(env.sent.filter((m) => m.command.op === "add_download").length, callsBefore + 1, "disabled rules allow interception");
 
   console.log("media sniffer / overlay / batch handoff / isolation: ok");
 }

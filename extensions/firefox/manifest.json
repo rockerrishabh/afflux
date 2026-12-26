@@ -3,7 +3,7 @@
   "name": "Afflux Download Manager",
   "version": "0.3.0",
   "description": "Send browser downloads, sniffed media streams, HTML5 videos, and batch links to Afflux (affluxd via afflux-nmh).",
-  "permissions": ["downloads", "cookies", "storage", "nativeMessaging", "webRequest", "tabs", "contextMenus"],
+  "permissions": ["downloads", "cookies", "storage", "nativeMessaging", "webRequest", "tabs", "contextMenus", "webNavigation"],
   "host_permissions": ["*://*/*"],
   "background": {
     "scripts": ["bridge.js", "background.js", "bootstrap.js"]

@@ -746,8 +746,9 @@ pub struct MediaInfoView {
 /// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
 /// Privileged commands (`Shutdown`, `RefreshDownloadUrl`, settings, post-download
 /// actions, bulk controls) are rejected at the NMH boundary. Single-item ID-only
-/// `PauseDownload`, `ResumeDownload`, and `CancelDownload` are permitted so the
-/// browser popup can control individual transfers without exposing paths or secrets.
+/// `PauseDownload`, `ResumeDownload`, and `CancelDownload` (which discards partial
+/// files for that transfer) are permitted so the browser popup can control
+/// individual transfers without exposing paths or secrets.
 pub fn is_allowed_for_nmh(cmd: &Command) -> bool {
     matches!(
         cmd,

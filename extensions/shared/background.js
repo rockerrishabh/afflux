@@ -16,6 +16,7 @@ const AFFLUX_STORAGE_OVERLAY = "afflux_overlay_enabled";
 const AFFLUX_STORAGE_ALT_CLICK = "afflux_alt_click_enabled";
 const AFFLUX_STORAGE_INTERCEPT_RULES = "afflux_intercept_rules";
 const SESSION_GRABBED_KEY = "afflux_grabbed_links";
+const SESSION_LAST_ERROR_KEY = "afflux_last_error";
 const DEFAULT_INTERCEPT_RULES = {
   mimeEnabled: true,
   mimeTypes: ["application/zip", "application/x-7z-compressed", "application/octet-stream"],
@@ -493,9 +494,8 @@ class AffluxBackgroundImpl {
           break;
         }
         case "afflux:grab-all-links": {
-          if (tab && typeof tab.id === "number" && this.api.tabs && this.api.tabs.sendMessage) {
-            const res = await this.api.tabs.sendMessage(tab.id, { type: "afflux:collectLinks" });
-            const links = (res && Array.isArray(res.links) && res.links) || [];
+          if (tab && typeof tab.id === "number") {
+            const links = await this.#collectAllFrameLinks(tab.id);
             const session = this.api.storage && this.api.storage.session;
             if (session && session.set) {
               await session.set({ [SESSION_GRABBED_KEY]: { tabId: tab.id, links } }).catch(() => {});
@@ -506,9 +506,48 @@ class AffluxBackgroundImpl {
         default:
           break;
       }
-    } catch {
-      // Errors surface in the popup when opened.
+    } catch (err) {
+      const msg = (err && err.message) || "Context menu action failed";
+      console.warn("[afflux]", msg);
+      const session = this.api.storage && this.api.storage.session;
+      if (session && session.set) {
+        await session
+          .set({ [SESSION_LAST_ERROR_KEY]: { message: msg, timestamp: Date.now() } })
+          .catch(() => {});
+      }
     }
+  }
+
+  async #collectAllFrameLinks(tabId) {
+    if (!this.api.tabs || !this.api.tabs.sendMessage) return [];
+    let frameIds = [0];
+    if (this.api.webNavigation && typeof this.api.webNavigation.getAllFrames === "function") {
+      try {
+        const frames = await this.api.webNavigation.getAllFrames({ tabId });
+        if (Array.isArray(frames) && frames.length > 0) {
+          frameIds = [...new Set(frames.map((f) => f.frameId).filter((id) => typeof id === "number"))];
+        }
+      } catch {
+        frameIds = [0];
+      }
+    }
+    const results = await Promise.allSettled(
+      frameIds.map((frameId) =>
+        this.api.tabs.sendMessage(tabId, { type: "afflux:collectLinks" }, { frameId }),
+      ),
+    );
+    const seen = new Set();
+    const combined = [];
+    for (const r of results) {
+      if (r.status !== "fulfilled" || !r.value || !Array.isArray(r.value.links)) continue;
+      for (const link of r.value.links) {
+        if (!link || typeof link.url !== "string" || seen.has(link.url)) continue;
+        seen.add(link.url);
+        combined.push(link);
+        if (combined.length >= 500) return combined;
+      }
+    }
+    return combined;
   }
 
   #onHeadersReceived(details) {
@@ -607,6 +646,30 @@ class AffluxBackgroundImpl {
 
   // ---- interception -------------------------------------------------------
 
+  #matchesInterceptRules(item, parsed) {
+    const r = this.interceptRules;
+    if (!r || (!r.mimeEnabled && !r.extEnabled)) return true;
+    const mimes = r.mimeEnabled ? r.mimeTypes : [];
+    const exts = r.extEnabled ? r.extensions : [];
+    if (mimes.length === 0 && exts.length === 0) return true;
+    const mime =
+      typeof item.mime === "string"
+        ? item.mime.split(";")[0].trim().toLowerCase()
+        : "";
+    if (
+      mime &&
+      mimes.some((m) => mime === m || (m.endsWith("/") && mime.startsWith(m)))
+    ) {
+      return true;
+    }
+    const urlExt = extFromPathname(parsed.pathname);
+    const fileExt = extFromPathname(item.filename || "");
+    if ((urlExt && exts.includes(urlExt)) || (fileExt && exts.includes(fileExt))) {
+      return true;
+    }
+    return false;
+  }
+
   #interceptTarget(item) {
     if (!this.enabled) return null;
     const url = item.finalUrl || item.url || "";
@@ -618,6 +681,7 @@ class AffluxBackgroundImpl {
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (isHostBypassedByRules(parsed.hostname, this.bypassRules)) return null;
+    if (!this.#matchesInterceptRules(item, parsed)) return null;
     return { url, host: parsed.hostname };
   }
 
@@ -1151,7 +1215,35 @@ class AffluxBackgroundImpl {
         }
         return { ok: true };
       }
+      case "afflux:collectTabLinks": {
+        const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+        if (tabId < 0) return { links: [] };
+        const links = await this.#collectAllFrameLinks(tabId);
+        return { links };
+      }
+      case "afflux:getLastError": {
+        const session = this.api.storage && this.api.storage.session;
+        if (!session || !session.get) return { error: null };
+        try {
+          const data = await session.get([SESSION_LAST_ERROR_KEY]);
+          const err = (data && data[SESSION_LAST_ERROR_KEY]) || null;
+          if (err && session.set) {
+            await session.set({ [SESSION_LAST_ERROR_KEY]: null }).catch(() => {});
+          }
+          return { error: err };
+        } catch {
+          return { error: null };
+        }
+      }
       case "afflux:altClickLink": {
+        const tabHost = hostFromUrl(sender && sender.tab && sender.tab.url);
+        const frameHost = hostFromUrl(sender && sender.url);
+        if (
+          isHostBypassedByRules(tabHost, this.bypassRules) ||
+          isHostBypassedByRules(frameHost, this.bypassRules)
+        ) {
+          return { ok: false, message: "Site is bypassed" };
+        }
         if (!this.enabled || !this.altClickEnabled) {
           return { ok: false, message: "Alt+Click capture disabled" };
         }
@@ -1204,7 +1296,12 @@ class AffluxBackgroundImpl {
       }
       case "afflux:getContentConfig": {
         const host = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
-        const bypassed = isHostBypassedByRules(host, this.bypassRules);
+        const tabHost = hostFromUrl(sender && sender.tab && sender.tab.url);
+        const frameHost = hostFromUrl(sender && sender.url);
+        const bypassed =
+          isHostBypassedByRules(host, this.bypassRules) ||
+          isHostBypassedByRules(tabHost, this.bypassRules) ||
+          isHostBypassedByRules(frameHost, this.bypassRules);
         return {
           enabled: this.enabled && this.overlayEnabled && !bypassed,
           altClickEnabled: this.enabled && this.altClickEnabled && !bypassed,

@@ -297,7 +297,22 @@ function renderDownloads(rows) {
         b.className = "btn-danger-ghost";
         b.textContent = "Cancel";
         b.disabled = !isConnected;
-        b.addEventListener("click", () => void runDownloadAction("afflux:cancelDownload", row.id, "Cancel"));
+        let armed = false;
+        let armTimer = null;
+        b.addEventListener("click", () => {
+          if (!armed) {
+            armed = true;
+            b.textContent = "Confirm?";
+            armTimer = setTimeout(() => {
+              armed = false;
+              b.textContent = "Cancel";
+            }, 4000);
+            return;
+          }
+          if (armTimer) clearTimeout(armTimer);
+          armed = false;
+          void runDownloadAction("afflux:cancelDownload", row.id, "Cancel");
+        });
         actions.appendChild(b);
       }
       li.appendChild(actions);
@@ -354,6 +369,18 @@ async function refreshMedia() {
     renderMedia((res && res.items) || []);
   } catch {
     renderMedia([]);
+  }
+}
+
+async function loadLastError() {
+  try {
+    const res = await api.runtime.sendMessage({ type: "afflux:getLastError" });
+    if (res && res.error && res.error.message) {
+      els.dlActionStatus.hidden = false;
+      els.dlActionStatus.textContent = `Last context menu error: ${res.error.message}`;
+    }
+  } catch {
+    // Ignore session error.
   }
 }
 
@@ -460,8 +487,9 @@ els.grabLinks.addEventListener("click", async () => {
   els.batchStatus.hidden = false;
   els.batchStatus.textContent = "Scanning page…";
   try {
-    const res = await api.tabs.sendMessage(currentTabId, {
-      type: "afflux:collectLinks",
+    const res = await api.runtime.sendMessage({
+      type: "afflux:collectTabLinks",
+      tabId: currentTabId,
     });
     grabbedLinks = (res && Array.isArray(res.links) && res.links) || [];
     currentLinksPage = 0;
@@ -603,5 +631,5 @@ api.runtime.onMessage.addListener((msg) => {
   els.currentHost.textContent = currentHostname || "No active web page";
   els.addBypass.disabled = !currentHostname;
   els.mediaHandoff.hidden = !currentTabUrl || !isYouTubePageUrl(currentTabUrl);
-  await Promise.all([refresh(), refreshMedia(), loadPreGrabbed()]);
+  await Promise.all([refresh(), refreshMedia(), loadPreGrabbed(), loadLastError()]);
 })();

@@ -337,6 +337,27 @@
     }
   }
 
+  function showToast(message, isError = false) {
+    const t = document.createElement("div");
+    t.style.cssText =
+      "position:fixed;bottom:16px;right:16px;z-index:2147483647;pointer-events:none;";
+    const sh = t.attachShadow({ mode: "closed" });
+    const box = document.createElement("div");
+    box.textContent = message;
+    box.style.cssText = `
+      background: rgba(16, 22, 29, 0.95);
+      color: ${isError ? "#fca5a5" : "#5de4c7"};
+      border: 1px solid ${isError ? "rgba(248, 113, 113, 0.6)" : "rgba(93, 228, 199, 0.6)"};
+      border-radius: 8px;
+      padding: 8px 12px;
+      font: 600 12px/1.3 system-ui, -apple-system, sans-serif;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    `;
+    sh.appendChild(box);
+    (document.documentElement || document.body).appendChild(t);
+    setTimeout(() => t.remove(), isError ? 4000 : 2200);
+  }
+
   // Alt+Click direct link capture (only on trusted user clicks to http/https links).
   document.addEventListener(
     "click",
@@ -349,13 +370,23 @@
       if (!parsed) return;
       ev.preventDefault();
       ev.stopPropagation();
-      void api.runtime
+      api.runtime
         .sendMessage({
           type: "afflux:altClickLink",
           url: parsed.href,
           referer: location.href,
         })
-        .catch(() => {});
+        .then((res) => {
+          if (res && res.ok) {
+            showToast("Sent link to Afflux", false);
+          } else {
+            const reason = (res && res.message) || "Afflux unavailable";
+            showToast(`Afflux: ${reason} — right-click to save`, true);
+          }
+        })
+        .catch(() => {
+          showToast("Afflux unreachable — right-click link to save", true);
+        });
     },
     true,
   );

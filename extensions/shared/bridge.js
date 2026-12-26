@@ -213,12 +213,13 @@ class AffluxNativeBridge {
   disconnect() {
     const port = this.port;
     if (!port) return;
-    this.port = null;
-    this.ready = null;
     try {
       port.disconnect();
     } catch {
       // Already gone.
+    }
+    if (this.port === port) {
+      this.#onDisconnect();
     }
   }
 
