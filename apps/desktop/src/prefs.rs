@@ -17,8 +17,6 @@ pub(crate) struct UiPrefs {
     #[serde(default = "default_true")]
     pub(crate) keep_original_archive: bool,
     #[serde(default)]
-    pub(crate) minimize_to_tray: bool,
-    #[serde(default)]
     pub(crate) launch_on_login: bool,
 }
 
@@ -35,7 +33,6 @@ impl Default for UiPrefs {
             show_details: true,
             external_archive_tool_path: String::new(),
             keep_original_archive: true,
-            minimize_to_tray: false,
             launch_on_login: false,
         }
     }

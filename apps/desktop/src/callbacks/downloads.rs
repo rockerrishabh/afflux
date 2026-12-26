@@ -37,7 +37,6 @@ pub(crate) fn wire(
                     show_details: win.get_show_details(),
                     external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
                     keep_original_archive: win.get_keep_original_archive(),
-                    minimize_to_tray: win.get_settings_minimize_to_tray(),
                     launch_on_login: win.get_settings_launch_on_login(),
                 });
             }
@@ -58,7 +57,6 @@ pub(crate) fn wire(
                     show_details: win.get_show_details(),
                     external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
                     keep_original_archive: win.get_keep_original_archive(),
-                    minimize_to_tray: win.get_settings_minimize_to_tray(),
                     launch_on_login: win.get_settings_launch_on_login(),
                 });
             }
@@ -78,7 +76,6 @@ pub(crate) fn wire(
                     show_details: win.get_show_details(),
                     external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
                     keep_original_archive: win.get_keep_original_archive(),
-                    minimize_to_tray: win.get_settings_minimize_to_tray(),
                     launch_on_login: win.get_settings_launch_on_login(),
                 });
             }
@@ -98,7 +95,6 @@ pub(crate) fn wire(
                     show_details: next,
                     external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
                     keep_original_archive: win.get_keep_original_archive(),
-                    minimize_to_tray: win.get_settings_minimize_to_tray(),
                     launch_on_login: win.get_settings_launch_on_login(),
                 });
             }

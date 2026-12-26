@@ -65,7 +65,6 @@ pub(crate) fn wire(
                     show_details: win.get_show_details(),
                     external_archive_tool_path: p.clone(),
                     keep_original_archive: win.get_keep_original_archive(),
-                    minimize_to_tray: win.get_settings_minimize_to_tray(),
                     launch_on_login: win.get_settings_launch_on_login(),
                 });
                 win.set_archive_settings_note(if p.is_empty() {
@@ -227,25 +226,6 @@ pub(crate) fn wire(
                         win.set_settings_note(err.into());
                     }
                 }
-            }
-        });
-    }
-
-    {
-        let w = window.as_weak();
-        window.on_toggle_minimize_to_tray(move |enabled| {
-            let mut prefs = crate::prefs::load_prefs();
-            prefs.minimize_to_tray = enabled;
-            save_prefs(&prefs);
-            if let Some(win) = w.upgrade() {
-                win.set_settings_note(
-                    if enabled {
-                        "Minimize-to-tray preference saved."
-                    } else {
-                        "Window close will exit the desktop UI."
-                    }
-                    .into(),
-                );
             }
         });
     }

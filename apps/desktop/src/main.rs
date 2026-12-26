@@ -32,7 +32,6 @@ fn main() {
     window.set_keep_original_archive(prefs.keep_original_archive);
     window.set_external_archive_tool_path(prefs.external_archive_tool_path.clone().into());
     window.set_settings_launch_on_login(is_launch_on_login_enabled());
-    window.set_settings_minimize_to_tray(prefs.minimize_to_tray);
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     window.set_protocol_version_label(format!("IPC v{PROTOCOL_VERSION}").into());
 

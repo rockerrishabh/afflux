@@ -238,7 +238,6 @@ export component MainWindow inherits Window {
     in-out property <string> settings-conflict-mode: "auto_rename";
     in-out property <string> settings-post-action: "none";
     in-out property <bool> settings-launch-on-login: false;
-    in-out property <bool> settings-minimize-to-tray: false;
     in property <string> diagnostics-export-status: "";
     in property <string> settings-keyring-status: "";
     in property <string> settings-note: "";
@@ -322,7 +321,6 @@ export component MainWindow inherits Window {
     callback save-settings(string, string, string, string, string, string, bool, string, string);
     callback browse-download-dir();
     callback toggle-launch-on-login(bool);
-    callback toggle-minimize-to-tray(bool);
     callback export-diagnostics();
     callback save-proxy-secret(string);
     callback clear-proxy-secret();
