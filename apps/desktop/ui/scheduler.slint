@@ -1,0 +1,399 @@
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ActionButton, QueueManageRow, ScheduleRow, StateBadge, Theme, TimelineSegment } from "components.slint";
+
+export component SchedulerWorkspace inherits Rectangle {
+    in property <bool> connected: false;
+    in property <string> status-note: "";
+    in property <[QueueManageRow]> queues: [];
+    in property <[ScheduleRow]> schedules: [];
+    in property <[TimelineSegment]> timeline-segments: [];
+
+    in-out property <string> new-queue-name: "";
+    in-out property <string> sched-name: "";
+    in-out property <string> sched-queue-id: "";
+    in-out property <string> sched-start: "22:00";
+    in-out property <string> sched-end: "06:00";
+    in-out property <string> sched-speed-kbps: "0";
+    in-out property <bool> sched-pause-on-end: true;
+    in-out property <bool> day-mon: true;
+    in-out property <bool> day-tue: true;
+    in-out property <bool> day-wed: true;
+    in-out property <bool> day-thu: true;
+    in-out property <bool> day-fri: true;
+    in-out property <bool> day-sat: true;
+    in-out property <bool> day-sun: true;
+
+    callback refresh();
+    callback create-queue(string);
+    callback pause-queue(string);
+    callback resume-queue(string);
+    callback delete-queue(string);
+    callback add-schedule(string, string, string, string, string, int, bool);
+    callback toggle-schedule(string, bool);
+    callback delete-schedule(string);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        // Header
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: "Scheduler & Queues";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.fg;
+                    }
+                    Text {
+                        text: "Set transfer limits, named queues, and recurring 24-hour time windows.";
+                        font-size: 11px;
+                        color: Theme.fg-muted;
+                    }
+                }
+                ActionButton {
+                    label: "Refresh";
+                    ghost: true;
+                    dark: Theme.dark;
+                    enabled: root.connected;
+                    clicked => { root.refresh(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        if root.status-note != "" : Rectangle {
+            height: 28px;
+            background: Theme.surface-subtle;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: root.status-note;
+                    font-size: 11px;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+        if root.status-note != "" : Rectangle { height: 1px; background: Theme.border; }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                padding: 14px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 14px;
+
+                    // Left: Named Queues
+                    Rectangle {
+                        width: 280px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: "NAMED QUEUES";
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.fg-muted;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Queue name...";
+                                    text <=> root.new-queue-name;
+                                }
+                                ActionButton {
+                                    label: "+ New";
+                                    primary: true;
+                                    dark: Theme.dark;
+                                    enabled: root.connected && root.new-queue-name != "";
+                                    clicked => { root.create-queue(root.new-queue-name); }
+                                }
+                            }
+                            for qr in root.queues : Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface-subtle;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: qr.name + " (#" + qr.id + ")";
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.fg;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        StateBadge {
+                                            label: qr.enabled ? "Enabled" : "Paused";
+                                            state-key: qr.enabled ? "completed" : "paused";
+                                            dark: Theme.dark;
+                                        }
+                                    }
+                                    Text {
+                                        text: qr.meta;
+                                        font-size: 10px;
+                                        color: Theme.fg-muted;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: end;
+                                        if qr.enabled : ActionButton {
+                                            label: "Pause";
+                                            ghost: true;
+                                            dark: Theme.dark;
+                                            height: 24px;
+                                            clicked => { root.pause-queue(qr.id); }
+                                        }
+                                        if !qr.enabled : ActionButton {
+                                            label: "Resume";
+                                            ghost: true;
+                                            dark: Theme.dark;
+                                            height: 24px;
+                                            clicked => { root.resume-queue(qr.id); }
+                                        }
+                                        if qr.id != "1" : ActionButton {
+                                            label: "Delete";
+                                            ghost: true;
+                                            danger: true;
+                                            dark: Theme.dark;
+                                            height: 24px;
+                                            clicked => { root.delete-queue(qr.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right: Time-Window Schedules
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            Text {
+                                text: "TIME-WINDOW SCHEDULES";
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.fg-muted;
+                            }
+
+                            // Add Window Form
+                            Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface-subtle;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 2;
+                                            placeholder-text: "Schedule name (e.g. Night Saver)";
+                                            text <=> root.sched-name;
+                                        }
+                                        LineEdit {
+                                            width: 90px;
+                                            placeholder-text: "Queue #";
+                                            text <=> root.sched-queue-id;
+                                        }
+                                        LineEdit {
+                                            width: 72px;
+                                            placeholder-text: "22:00";
+                                            text <=> root.sched-start;
+                                        }
+                                        Text { text: "→"; color: Theme.fg-muted; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 72px;
+                                            placeholder-text: "06:00";
+                                            text <=> root.sched-end;
+                                        }
+                                        LineEdit {
+                                            width: 96px;
+                                            placeholder-text: "KB/s (0=unlim)";
+                                            text <=> root.sched-speed-kbps;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        CheckBox { text: "Mon"; checked <=> root.day-mon; }
+                                        CheckBox { text: "Tue"; checked <=> root.day-tue; }
+                                        CheckBox { text: "Wed"; checked <=> root.day-wed; }
+                                        CheckBox { text: "Thu"; checked <=> root.day-thu; }
+                                        CheckBox { text: "Fri"; checked <=> root.day-fri; }
+                                        CheckBox { text: "Sat"; checked <=> root.day-sat; }
+                                        CheckBox { text: "Sun"; checked <=> root.day-sun; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        CheckBox { text: "Pause on end"; checked <=> root.sched-pause-on-end; }
+                                        ActionButton {
+                                            label: "+ Add Window";
+                                            primary: true;
+                                            dark: Theme.dark;
+                                            enabled: root.connected && root.sched-name != "";
+                                            clicked => {
+                                                root.add-schedule(
+                                                    root.sched-name,
+                                                    root.sched-queue-id,
+                                                    root.sched-start,
+                                                    root.sched-end,
+                                                    root.sched-speed-kbps,
+                                                    (root.day-mon ? 1 : 0)
+                                                        + (root.day-tue ? 2 : 0)
+                                                        + (root.day-wed ? 4 : 0)
+                                                        + (root.day-thu ? 8 : 0)
+                                                        + (root.day-fri ? 16 : 0)
+                                                        + (root.day-sat ? 32 : 0)
+                                                        + (root.day-sun ? 64 : 0),
+                                                    root.sched-pause-on-end,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.schedules.length == 0 : Text {
+                                text: "No recurring schedules yet. Add a window above to automate queue resume/pause and speed caps.";
+                                font-size: 11px;
+                                color: Theme.fg-muted;
+                            }
+
+                            for sc in root.schedules : Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface-subtle;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: sc.name;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.fg;
+                                            vertical-alignment: center;
+                                        }
+                                        StateBadge {
+                                            label: sc.queue_label;
+                                            state-key: "queued";
+                                            dark: Theme.dark;
+                                        }
+                                        StateBadge {
+                                            label: sc.days_label;
+                                            state-key: sc.enabled ? "completed" : "paused";
+                                            dark: Theme.dark;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        ActionButton {
+                                            label: sc.enabled ? "Disable" : "Enable";
+                                            ghost: true;
+                                            dark: Theme.dark;
+                                            height: 24px;
+                                            clicked => { root.toggle-schedule(sc.id, !sc.enabled); }
+                                        }
+                                        ActionButton {
+                                            label: "Delete";
+                                            ghost: true;
+                                            danger: true;
+                                            dark: Theme.dark;
+                                            height: 24px;
+                                            clicked => { root.delete-schedule(sc.id); }
+                                        }
+                                    }
+                                    Text {
+                                        text: sc.window_label + " · " + sc.actions_label;
+                                        font-size: 11px;
+                                        color: Theme.fg-muted;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Today's 24h Coverage Timeline
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Text {
+                                text: "24-HOUR COVERAGE TIMELINE (LOCAL TIME)";
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: Theme.fg-muted;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: root.timeline-segments.length + " window(s) today";
+                                font-size: 11px;
+                                color: Theme.fg-muted;
+                            }
+                        }
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 5px;
+                            background: Theme.track-bg;
+                            clip: true;
+
+                            for seg in root.timeline-segments : Rectangle {
+                                x: parent.width * Math.clamp(seg.start_frac, 0.0, 1.0);
+                                y: 4px;
+                                height: parent.height - 8px;
+                                width: Math.max(4px, parent.width * Math.max(0.0, Math.clamp(seg.end_frac, 0.0, 1.0) - Math.clamp(seg.start_frac, 0.0, 1.0)));
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: "00:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "04:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "08:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "12:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "16:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "20:00"; font-size: 10px; color: Theme.fg-muted; horizontal-stretch: 1; }
+                            Text { text: "24:00"; font-size: 10px; color: Theme.fg-muted; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,316 +1,50 @@
 import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import {
+    ActionButton,
+    ArchiveRow,
+    DownloadRow,
+    FilterChipRow,
+    InfoCard,
+    LinkGrabberGroupRow,
+    LinkGrabberItemRow,
+    MediaTrackRow,
+    PackageFileRow,
+    PackageRow,
+    PackagizerRuleRow,
+    PlaylistItemRow,
+    QueueManageRow,
+    ScheduleRow,
+    SegmentBar,
+    SidecarRow,
+    SidebarItem,
+    SortHeader,
+    StateBadge,
+    SubtitleOptionRow,
+    Theme,
+    TimelineSegment,
+} from "components.slint";
+import { LinkGrabberWorkspace } from "linkgrabber.slint";
+import { PackagesWorkspace } from "packages.slint";
+import { SchedulerWorkspace } from "scheduler.slint";
 
-export struct DownloadRow {
-    // Download IDs are u64; carrying them as string avoids Slint `int` (i32)
-    // truncation for very large IDs.
-    id: string,
-    filename: string,
-    host: string,
-    status_label: string,
-    state_key: string,
-    progress_percent: float,
-    progress_text: string,
-    size_text: string,
-    speed_text: string,
-    error_text: string,
-    selected: bool,
+export {
+    ArchiveRow,
+    DownloadRow,
+    FilterChipRow,
+    LinkGrabberGroupRow,
+    LinkGrabberItemRow,
+    MediaTrackRow,
+    PackageFileRow,
+    PackageRow,
+    PackagizerRuleRow,
+    PlaylistItemRow,
+    QueueManageRow,
+    ScheduleRow,
+    SegmentBar,
+    SidecarRow,
+    SubtitleOptionRow,
+    TimelineSegment,
 }
-
-export struct SegmentBar {
-    percent: float,
-    completed: bool,
-}
-
-export struct MediaTrackRow {
-    id: string,
-    kind: string,
-    label: string,
-    meta: string,
-    url: string,
-    queueable: bool,
-}
-
-export struct SidecarRow {
-    name: string,
-    version: string,
-    status: string,
-    verified: bool,
-}
-
-export struct FilterChipRow {
-    key: string,
-    label: string,
-    count: string,
-}
-
-export struct QueueManageRow {
-    id: string,
-    name: string,
-    meta: string,
-    enabled: bool,
-}
-
-export struct SubtitleOptionRow {
-    language: string,
-    label: string,
-    url: string,
-    ext: string,
-    selected: bool,
-}
-
-export struct PlaylistItemRow {
-    id: string,
-    title: string,
-    url: string,
-    duration: string,
-    selected: bool,
-}
-
-component ActionButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> primary: false;
-    in property <bool> danger: false;
-    in property <bool> ghost: false;
-    in property <bool> enabled: true;
-    in property <bool> dark: true;
-    callback clicked();
-
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-
-    height: 30px;
-    horizontal-stretch: 0;
-    border-radius: 6px;
-    border-width: fs.has-focus ? 2px : (root.ghost && !ta.has-hover ? 0px : 1px);
-    border-color: fs.has-focus
-        ? (root.dark ? #5de4c7 : #0f766e)
-        : !root.enabled
-            ? (root.dark ? #202d38 : #dce5e3)
-            : root.primary
-                ? (root.dark ? #5de4c7 : #0f766e)
-                : root.danger
-                    ? (root.dark ? #6e2b2e : #f5b8ba)
-                    : (root.dark ? #2b3c4b : #cbd7d4);
-    background: !root.enabled
-        ? (root.ghost ? transparent : (root.dark ? #141d25 : #edf3f2))
-        : root.primary
-            ? (ta.pressed
-                ? (root.dark ? #3ecfb0 : #115e59)
-                : ta.has-hover
-                    ? (root.dark ? #7cebd3 : #0d9488)
-                    : (root.dark ? #5de4c7 : #0f766e))
-            : root.danger
-                ? (ta.pressed ? #b91c1c : ta.has-hover ? #dc2626 : (root.dark ? #2c1a1d : #fef2f2))
-                : root.ghost
-                    ? (ta.pressed
-                        ? (root.dark ? #21303d : #dfe9e6)
-                        : ta.has-hover
-                            ? (root.dark ? #19242e : #e9f1ef)
-                            : transparent)
-                    : (ta.pressed
-                        ? (root.dark ? #263645 : #dfe9e6)
-                        : ta.has-hover
-                            ? (root.dark ? #1f2e3b : #eef4f2)
-                            : (root.dark ? #1c2934 : #ffffff));
-
-    Text {
-        text: root.label;
-        font-size: 12px;
-        font-weight: root.primary ? 600 : 500;
-        color: !root.enabled
-            ? (root.dark ? #536677 : #8fa19d)
-            : root.primary
-                ? (root.dark ? #0b1b18 : #ffffff)
-                : root.danger
-                    ? (ta.has-hover ? #ffffff : (root.dark ? #f87171 : #b91c1c))
-                    : (root.dark ? #eef5f8 : #10201d);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    min-width: label-measure.preferred-width + 20px;
-    label-measure := Text {
-        text: root.label;
-        font-size: 12px;
-        font-weight: root.primary ? 600 : 500;
-        visible: false;
-    }
-
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-        ta := TouchArea {
-            enabled: root.enabled;
-            clicked => {
-                fs.focus();
-                root.clicked();
-            }
-        }
-    }
-}
-
-component SidebarItem inherits Rectangle {
-    in property <string> label;
-    in property <string> count: "";
-    in property <bool> active: false;
-    in property <bool> dark: true;
-    callback clicked();
-
-    accessible-role: button;
-    accessible-label: root.label;
-
-    height: 30px;
-    border-radius: 6px;
-    border-width: fs.has-focus ? 2px : 0px;
-    border-color: root.dark ? #5de4c7 : #0f766e;
-    background: root.active
-        ? (root.dark ? #14332c : #dff4ee)
-        : ta.has-hover
-            ? (root.dark ? #19242e : #ecf3f1)
-            : transparent;
-
-    if root.active : Rectangle {
-        x: 2px;
-        y: 6px;
-        width: 3px;
-        height: parent.height - 12px;
-        border-radius: 2px;
-        background: root.dark ? #5de4c7 : #0f766e;
-    }
-
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 10px;
-        spacing: 6px;
-        Text {
-            text: root.label;
-            font-size: 12px;
-            font-weight: root.active ? 600 : 400;
-            color: root.active
-                ? (root.dark ? #eef5f8 : #0b3d35)
-                : (root.dark ? #97adbe : #49605c);
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
-        }
-        if root.count != "" : Text {
-            text: root.count;
-            font-size: 11px;
-            font-weight: 500;
-            color: root.active
-                ? (root.dark ? #5de4c7 : #0f766e)
-                : (root.dark ? #6a8093 : #69807b);
-            vertical-alignment: center;
-        }
-    }
-
-    fs := FocusScope {
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-        ta := TouchArea {
-            clicked => {
-                fs.focus();
-                root.clicked();
-            }
-        }
-    }
-}
-
-component SortHeader inherits Rectangle {
-    in property <string> label;
-    in property <bool> active: false;
-    in property <bool> ascending: true;
-    in property <bool> dark: true;
-    callback clicked();
-
-    accessible-role: button;
-    accessible-label: "Sort by " + root.label;
-
-    height: 28px;
-    border-width: fs.has-focus ? 1px : 0px;
-    border-color: root.dark ? #5de4c7 : #0f766e;
-    background: ta.has-hover ? (root.dark ? #19242e : #e9f1ef) : transparent;
-
-    HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 4px;
-        alignment: start;
-        Text {
-            text: root.active ? (root.ascending ? root.label + " ▲" : root.label + " ▼") : root.label;
-            font-size: 11px;
-            font-weight: 600;
-            color: root.active
-                ? (root.dark ? #5de4c7 : #0f766e)
-                : (root.dark ? #8ca0b2 : #546a66);
-            vertical-alignment: center;
-        }
-    }
-
-    fs := FocusScope {
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-        ta := TouchArea {
-            clicked => {
-                fs.focus();
-                root.clicked();
-            }
-        }
-    }
-}
-
-component StateBadge inherits Rectangle {
-    in property <string> label;
-    in property <string> state-key;
-    in property <bool> dark: true;
-
-    height: 20px;
-    width: Math.min(96px, txt.preferred-width + 14px);
-    border-radius: 10px;
-    background: root.state-key == "completed"
-        ? (root.dark ? #14332c : #dcf5ee)
-        : root.state-key == "downloading" || root.state-key == "probing"
-            ? (root.dark ? #132c36 : #d9f2f0)
-            : (root.state-key == "failed" || root.state-key == "remote_changed")
-                ? (root.dark ? #35181b : #fee2e2)
-                : root.state-key == "paused"
-                    ? (root.dark ? #302510 : #fef3c7)
-                    : (root.dark ? #1c2934 : #edf2f1);
-
-    txt := Text {
-        text: root.label;
-        font-size: 10px;
-        font-weight: 600;
-        color: root.state-key == "completed"
-            ? (root.dark ? #5de4c7 : #0f766e)
-            : root.state-key == "downloading" || root.state-key == "probing"
-                ? (root.dark ? #7cebd3 : #0d9488)
-                : (root.state-key == "failed" || root.state-key == "remote_changed")
-                    ? (root.dark ? #f87171 : #b91c1c)
-                    : root.state-key == "paused"
-                        ? (root.dark ? #fbbf24 : #b45309)
-                        : (root.dark ? #8ca0b2 : #546a66);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
 export component MainWindow inherits Window {
     title: "Afflux Download Manager";
     icon: @image-url("../../../assets/icons/afflux-128.png");
@@ -322,13 +56,17 @@ export component MainWindow inherits Window {
 
     // Theme, density & layout state
     in-out property <string> theme-mode: "dark"; // "dark" | "amoled" | "light"
+    changed theme-mode => { Theme.mode = root.theme-mode; }
     in-out property <bool> dark-mode: root.theme-mode != "light";
     in-out property <bool> compact-mode: false;
     in-out property <bool> show-details: true;
+    in-out property <string> active-workspace: "downloads"; // "downloads" | "linkgrabber" | "packages" | "scheduler"
     in property <bool> connected: false;
     in property <bool> version-mismatch: false;
     in property <string> status-banner: "";
     in property <string> keyring-warning: "";
+    in property <string> event-lagged-banner: "";
+    in property <string> extracting-banner: "";
     in property <string> connection-label: "Connecting...";
     in property <string> aggregate-speed-text: "0 B/s";
     in property <string> counts-text: "0 downloads";
@@ -342,6 +80,41 @@ export component MainWindow inherits Window {
     in property <string> count-paused: "0";
     in property <string> count-completed: "0";
     in property <string> count-failed: "0";
+    in property <string> count-grabber: "0";
+    in property <string> count-packages: "0";
+    in property <string> count-schedules: "0";
+
+    // LinkGrabber workspace state
+    in property <bool> grabber-busy: false;
+    in property <bool> grabber-has-items: false;
+    in-out property <string> grabber-input-urls: "";
+    in property <string> grabber-summary-text: "0 links · 0 packages";
+    in property <string> grabber-note: "";
+    in property <[LinkGrabberGroupRow]> grabber-groups: [];
+
+    // Packages & Archive Extractor workspace state
+    in property <bool> packages-busy: false;
+    in-out property <bool> keep-original-archive: true;
+    in property <string> packages-note: "";
+    in property <string> archive-password-status-text: "OS keyring: 0 passwords";
+    in property <[PackageRow]> packages: [];
+    in property <[ArchiveRow]> archives: [];
+
+    // Scheduler workspace state
+    in property <string> scheduler-note: "";
+    in property <[ScheduleRow]> schedules: [];
+    in property <[TimelineSegment]> today-timeline-segments: [];
+
+    // Archives & Rules settings tab state
+    in-out property <string> archive-passwords-input: "";
+    in-out property <string> external-archive-tool-path: "";
+    in property <string> archive-settings-note: "";
+    in property <[PackagizerRuleRow]> packagizer-rules: [];
+    in-out property <string> rule-name-input: "";
+    in-out property <string> rule-host-input: "";
+    in-out property <string> rule-ext-input: "";
+    in-out property <string> rule-category-input: "";
+    in-out property <bool> rule-auto-extract-input: false;
 
     // Filter, search & sort state
     in-out property <string> active-filter: "all";
@@ -511,6 +284,31 @@ export component MainWindow inherits Window {
     callback toggle-playlist-item(int);
     callback set-all-playlist-items(bool);
     callback queue-selected-playlist();
+    callback send-playlist-to-linkgrabber();
+    callback workspace-changed(string);
+    callback grab-links(string);
+    callback probe-grabber();
+    callback toggle-grabber-item(string, bool);
+    callback toggle-grabber-group(string, bool);
+    callback toggle-grabber-group-expanded(string);
+    callback start-grabber-selected();
+    callback remove-grabber-offline();
+    callback clear-grabber();
+    callback refresh-packages();
+    callback toggle-package-expanded(string);
+    callback extract-archive(string, bool);
+    callback open-archive-output(string);
+    callback toggle-keep-original-archive(bool);
+    callback refresh-scheduler();
+    callback add-schedule(string, string, string, string, string, int, bool);
+    callback toggle-schedule(string, bool);
+    callback delete-schedule(string);
+    callback save-archive-passwords(string);
+    callback clear-archive-passwords();
+    callback save-external-archive-tool(string);
+    callback add-packagizer-rule(string, string, string, string, bool);
+    callback delete-packagizer-rule(string);
+    callback dismiss-event-lagged();
     callback open-settings-dialog();
     callback save-settings(string, string, string, string, string, string, bool);
     callback save-proxy-secret(string);
@@ -560,6 +358,9 @@ export component MainWindow inherits Window {
             }
             if (!root.any-modal-open) {
                 if (event.modifiers.control && (event.text == "n" || event.text == "N")) {
+                    if (root.active-workspace != "downloads") {
+                        root.workspace-changed("downloads");
+                    }
                     url-input.focus();
                     return accept;
                 }
@@ -620,12 +421,14 @@ export component MainWindow inherits Window {
                         padding-top: 6px;
                         padding-bottom: 12px;
                         spacing: 8px;
+
                         Image {
                             source: @image-url("../../../assets/icons/afflux-48.png");
                             width: 24px;
                             height: 24px;
                             y: (parent.height - 24px) / 2;
                         }
+
                         Text {
                             text: "AFFLUX";
                             font-size: 14px;
@@ -635,6 +438,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             vertical-alignment: center;
                         }
+
                         Rectangle {
                             width: 8px;
                             height: 8px;
@@ -646,12 +450,13 @@ export component MainWindow inherits Window {
 
                     ScrollView {
                         vertical-stretch: 1;
+
                         VerticalLayout {
                             alignment: start;
                             spacing: 4px;
 
                             Text {
-                                text: "STATUS";
+                                text: "TRANSFERS";
                                 font-size: 10px;
                                 font-weight: 600;
                                 letter-spacing: 0.8px;
@@ -659,15 +464,101 @@ export component MainWindow inherits Window {
                                 horizontal-alignment: left;
                             }
 
-                            SidebarItem { label: "All Downloads"; count: root.count-all; dark: root.dark-mode; active: root.active-filter == "all" && root.active-category == "" && root.active-queue-id == ""; clicked => { root.filter-changed("all"); root.category-changed(""); root.queue-filter-changed(""); } }
-                            SidebarItem { label: "Downloading"; count: root.count-downloading; dark: root.dark-mode; active: root.active-filter == "downloading"; clicked => { root.filter-changed("downloading"); } }
-                            SidebarItem { label: "Queued"; count: root.count-queued; dark: root.dark-mode; active: root.active-filter == "queued"; clicked => { root.filter-changed("queued"); } }
-                            SidebarItem { label: "Paused"; count: root.count-paused; dark: root.dark-mode; active: root.active-filter == "paused"; clicked => { root.filter-changed("paused"); } }
-                            SidebarItem { label: "Completed"; count: root.count-completed; dark: root.dark-mode; active: root.active-filter == "completed"; clicked => { root.filter-changed("completed"); } }
-                            SidebarItem { label: "Failed / Changed"; count: root.count-failed; dark: root.dark-mode; active: root.active-filter == "failed"; clicked => { root.filter-changed("failed"); } }
+                            SidebarItem {
+                                label: "All Downloads";
+                                count: root.count-all;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "all" && root.active-category == "" && root.active-queue-id == "";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("all"); root.category-changed(""); root.queue-filter-changed(""); }
+                            }
 
-                            if root.category-filters.length > 0 : Rectangle { height: 6px; }
-                            if root.category-filters.length > 0 : Text {
+                            SidebarItem {
+                                label: "Downloading";
+                                count: root.count-downloading;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "downloading";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("downloading"); }
+                            }
+
+                            SidebarItem {
+                                label: "Queued";
+                                count: root.count-queued;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "queued";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("queued"); }
+                            }
+
+                            SidebarItem {
+                                label: "Paused";
+                                count: root.count-paused;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "paused";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("paused"); }
+                            }
+
+                            SidebarItem {
+                                label: "Completed";
+                                count: root.count-completed;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "completed";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("completed"); }
+                            }
+
+                            SidebarItem {
+                                label: "Failed / Changed";
+                                count: root.count-failed;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "downloads" && root.active-filter == "failed";
+                                clicked => { root.workspace-changed("downloads"); root.filter-changed("failed"); }
+                            }
+
+                            Rectangle {
+                                height: 6px;
+                            }
+
+                            Text {
+                                text: "WORKSPACES";
+                                font-size: 10px;
+                                font-weight: 600;
+                                letter-spacing: 0.8px;
+                                color: root.fg-muted;
+                                horizontal-alignment: left;
+                            }
+
+                            SidebarItem {
+                                label: "LinkGrabber";
+                                count: root.count-grabber;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "linkgrabber";
+                                clicked => { root.workspace-changed("linkgrabber"); }
+                            }
+
+                            SidebarItem {
+                                label: "Packages";
+                                count: root.count-packages;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "packages";
+                                clicked => { root.workspace-changed("packages"); }
+                            }
+
+                            SidebarItem {
+                                label: "Media Extractor";
+                                dark: root.dark-mode;
+                                clicked => { root.open-media-dialog(root.add-url); }
+                            }
+
+                            SidebarItem {
+                                label: "Scheduler";
+                                count: root.count-schedules;
+                                dark: root.dark-mode;
+                                active: root.active-workspace == "scheduler";
+                                clicked => { root.workspace-changed("scheduler"); }
+                            }
+
+                            if root.category-filters.length > 0: Rectangle {
+                                height: 6px;
+                            }
+                            if root.category-filters.length > 0: Text {
                                 text: "CATEGORIES";
                                 font-size: 10px;
                                 font-weight: 600;
@@ -675,7 +566,7 @@ export component MainWindow inherits Window {
                                 color: root.fg-muted;
                                 horizontal-alignment: left;
                             }
-                            for cat in root.category-filters : SidebarItem {
+                            for cat in root.category-filters: SidebarItem {
                                 label: cat.label;
                                 count: cat.count;
                                 dark: root.dark-mode;
@@ -683,8 +574,10 @@ export component MainWindow inherits Window {
                                 clicked => { root.category-changed(root.active-category == cat.key ? "" : cat.key); }
                             }
 
-                            if root.queue-filters.length > 0 : Rectangle { height: 6px; }
-                            if root.queue-filters.length > 0 : Text {
+                            if root.queue-filters.length > 0: Rectangle {
+                                height: 6px;
+                            }
+                            if root.queue-filters.length > 0: Text {
                                 text: "QUEUES";
                                 font-size: 10px;
                                 font-weight: 600;
@@ -692,7 +585,7 @@ export component MainWindow inherits Window {
                                 color: root.fg-muted;
                                 horizontal-alignment: left;
                             }
-                            for qf in root.queue-filters : SidebarItem {
+                            for qf in root.queue-filters: SidebarItem {
                                 label: qf.label;
                                 count: qf.count;
                                 dark: root.dark-mode;
@@ -702,12 +595,35 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Rectangle { height: 1px; background: root.border; }
+                    Rectangle {
+                        height: 1px;
+                        background: root.border;
+                    }
 
-                    SidebarItem { label: "Batch Import"; dark: root.dark-mode; clicked => { root.show-batch-dialog = true; } }
-                    SidebarItem { label: "Media Extractor"; dark: root.dark-mode; clicked => { root.open-media-dialog(root.add-url); } }
-                    SidebarItem { label: "Settings"; dark: root.dark-mode; clicked => { root.open-settings-dialog(); } }
-                    SidebarItem { label: "About Afflux"; dark: root.dark-mode; clicked => { root.show-about-dialog = true; } }
+                    SidebarItem {
+                        label: "Batch Import";
+                        dark: root.dark-mode;
+                        clicked => { root.show-batch-dialog = true; }
+                    }
+
+                    SidebarItem {
+                        label: "Settings";
+                        dark: root.dark-mode;
+                        clicked => { root.open-settings-dialog(); }
+                    }
+
+                    SidebarItem {
+                        label: "Diagnostics";
+                        dark: root.dark-mode;
+                        clicked => { root.settings-tab = "diagnostics"; root.open-settings-dialog(); }
+                    }
+
+                    SidebarItem {
+                        label: "About Afflux";
+                        dark: root.dark-mode;
+                        clicked => { root.show-about-dialog = true; }
+                    }
+
                     SidebarItem {
                         label: root.theme-mode == "dark" ? "Theme: Dark" : (root.theme-mode == "amoled" ? "Theme: AMOLED" : "Theme: Light");
                         dark: root.dark-mode;
@@ -715,7 +631,11 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            Rectangle { width: 1px; background: root.border; }
+
+            Rectangle {
+                width: 1px;
+                background: root.border;
+            }
 
             // Main Workspace Column
             VerticalLayout {
@@ -725,6 +645,7 @@ export component MainWindow inherits Window {
                 Rectangle {
                     height: 48px;
                     background: root.surface;
+
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -737,18 +658,21 @@ export component MainWindow inherits Window {
                             enabled: root.connected && root.has-selection;
                             clicked => { root.resume-selected(); }
                         }
+
                         ActionButton {
                             label: "Pause";
                             dark: root.dark-mode;
                             enabled: root.connected && root.has-selection;
                             clicked => { root.pause-selected(); }
                         }
+
                         ActionButton {
                             label: "Refresh Link";
                             dark: root.dark-mode;
                             enabled: root.connected && root.has-selection;
                             clicked => { root.open-refresh-dialog(); }
                         }
+
                         ActionButton {
                             label: "Cancel";
                             dark: root.dark-mode;
@@ -756,6 +680,7 @@ export component MainWindow inherits Window {
                             enabled: root.connected && root.has-selection;
                             clicked => { root.open-cancel-dialog(); }
                         }
+
                         ActionButton {
                             label: "Remove";
                             dark: root.dark-mode;
@@ -764,7 +689,11 @@ export component MainWindow inherits Window {
                             clicked => { root.open-remove-dialog(); }
                         }
 
-                        Rectangle { width: 1px; height: 22px; background: root.border; }
+                        Rectangle {
+                            width: 1px;
+                            height: 22px;
+                            background: root.border;
+                        }
 
                         ActionButton {
                             label: "Pause All";
@@ -773,6 +702,7 @@ export component MainWindow inherits Window {
                             enabled: root.connected;
                             clicked => { root.pause-all(); }
                         }
+
                         ActionButton {
                             label: "Resume All";
                             ghost: true;
@@ -781,7 +711,9 @@ export component MainWindow inherits Window {
                             clicked => { root.resume-all(); }
                         }
 
-                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
 
                         search-input := LineEdit {
                             width: 190px;
@@ -796,6 +728,7 @@ export component MainWindow inherits Window {
                             dark: root.dark-mode;
                             clicked => { root.toggle-compact(); }
                         }
+
                         ActionButton {
                             label: root.show-details ? "Hide Details" : "Details";
                             ghost: true;
@@ -804,16 +737,22 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 1px; background: root.border; }
+
+                Rectangle {
+                    height: 1px;
+                    background: root.border;
+                }
 
                 // Error / VersionMismatch / Disconnected Banner
-                if root.status-banner != "" : Rectangle {
+                if root.status-banner != "": Rectangle {
                     height: 36px;
                     background: root.version-mismatch ? #4c1d24 : (root.dark-mode ? #341d20 : #fef2f2);
+
                     HorizontalLayout {
                         padding-left: 14px;
                         padding-right: 12px;
                         spacing: 10px;
+
                         Text {
                             text: root.status-banner;
                             color: root.dark-mode ? #fca5a5 : #991b1b;
@@ -822,7 +761,13 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        if !root.connected : ActionButton {
+
+                        if root.version-mismatch: ActionButton {
+                            label: "Open Diagnostics";
+                            dark: root.dark-mode;
+                            clicked => { root.settings-tab = "diagnostics"; root.open-settings-dialog(); }
+                        }
+                        if !root.connected: ActionButton {
                             label: "Retry";
                             dark: root.dark-mode;
                             clicked => { root.retry-connect(); }
@@ -830,13 +775,63 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Keyring / Session-only Warning Banner
-                if root.keyring-warning != "" : Rectangle {
+                // Event stream lagged resync banner (Edge State 05)
+                if root.event-lagged-banner != "": Rectangle {
                     height: 30px;
-                    background: root.dark-mode ? #2f2511 : #fef9c3;
+                    background: root.dark-mode ? #132c36 : #d9f2f0;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "↻ " + root.event-lagged-banner;
+                            color: root.dark-mode ? #7cebd3 : #0f766e;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+
+                        ActionButton {
+                            label: "Dismiss";
+                            ghost: true;
+                            dark: root.dark-mode;
+                            height: 22px;
+                            clicked => { root.dismiss-event-lagged(); }
+                        }
+                    }
+                }
+
+                // Media extraction pending banner (Edge State 06)
+                if root.extracting-banner != "": Rectangle {
+                    height: 28px;
+                    background: root.surface-subtle;
+
                     HorizontalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
+
+                        Text {
+                            text: "⋯ " + root.extracting-banner;
+                            color: root.accent;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Keyring / Session-only Warning Banner (Edge State 04)
+                if root.keyring-warning != "": Rectangle {
+                    height: 30px;
+                    background: root.dark-mode ? #2f2511 : #fef9c3;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+
                         Text {
                             text: "⚠ " + root.keyring-warning;
                             color: root.dark-mode ? #fcd34d : #854d0e;
@@ -847,10 +842,68 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Quick Add-URL Bar
+                if root.active-workspace == "linkgrabber": LinkGrabberWorkspace {
+                    vertical-stretch: 1;
+                    connected: root.connected;
+                    busy: root.grabber-busy;
+                    has-items: root.grabber-has-items;
+                    input-urls <=> root.grabber-input-urls;
+                    summary-text: root.grabber-summary-text;
+                    status-note: root.grabber-note;
+                    groups: root.grabber-groups;
+                    grab-urls(urls) => { root.grab-links(urls); }
+                    probe-all => { root.probe-grabber(); }
+                    toggle-item-selected(id, sel) => { root.toggle-grabber-item(id, sel); }
+                    toggle-group-selected(name, sel) => { root.toggle-grabber-group(name, sel); }
+                    toggle-group-expanded(name) => { root.toggle-grabber-group-expanded(name); }
+                    start-selected => { root.start-grabber-selected(); }
+                    remove-offline => { root.remove-grabber-offline(); }
+                    clear-all => { root.clear-grabber(); }
+                    open-batch-dialog => { root.show-batch-dialog = true; }
+                }
+
+                if root.active-workspace == "packages": PackagesWorkspace {
+                    vertical-stretch: 1;
+                    connected: root.connected;
+                    busy: root.packages-busy;
+                    keep-original-archive <=> root.keep-original-archive;
+                    status-note: root.packages-note;
+                    password-status-text: root.archive-password-status-text;
+                    packages: root.packages;
+                    archives: root.archives;
+                    refresh => { root.refresh-packages(); }
+                    toggle-package-expanded(id) => { root.toggle-package-expanded(id); }
+                    extract-archive(id, del) => { root.extract-archive(id, del); }
+                    open-archive-output(dir) => { root.open-archive-output(dir); }
+                    open-archive-settings => { root.settings-tab = "archives"; root.open-settings-dialog(); }
+                    toggle-keep-original(val) => { root.toggle-keep-original-archive(val); }
+                }
+
+                if root.active-workspace == "scheduler": SchedulerWorkspace {
+                    vertical-stretch: 1;
+                    connected: root.connected;
+                    status-note: root.scheduler-note;
+                    queues: root.queue-manage-rows;
+                    schedules: root.schedules;
+                    timeline-segments: root.today-timeline-segments;
+                    new-queue-name <=> root.new-queue-name;
+                    refresh => { root.refresh-scheduler(); }
+                    create-queue(n) => { root.create-queue(n); }
+                    pause-queue(id) => { root.pause-queue(id); }
+                    resume-queue(id) => { root.resume-queue(id); }
+                    delete-queue(id) => { root.delete-queue(id); }
+                    add-schedule(name, qid, st, en, sp, dm, pe) => { root.add-schedule(name, qid, st, en, sp, dm, pe); }
+                    toggle-schedule(id, en) => { root.toggle-schedule(id, en); }
+                    delete-schedule(id) => { root.delete-schedule(id); }
+                }
+
+                // Quick Add-URL Bar (Downloads workspace; kept mounted so Ctrl+N can focus it)
                 Rectangle {
-                    height: 50px;
+                    height: root.active-workspace == "downloads" ? 50px : 0px;
+                    visible: root.active-workspace == "downloads";
+                    clip: true;
                     background: root.surface-subtle;
+
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -896,16 +949,22 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 1px; background: root.border; }
+
+                if root.active-workspace == "downloads": Rectangle {
+                    height: 1px;
+                    background: root.border;
+                }
 
                 // Compact Summary KPI Strip (keeps immediate download-list focus)
-                Rectangle {
+                if root.active-workspace == "downloads": Rectangle {
                     height: 28px;
                     background: root.surface-subtle;
+
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         spacing: 12px;
+
                         Text {
                             text: root.kpi-summary-text;
                             font-size: 11px;
@@ -914,7 +973,8 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        if root.active-category != "" || root.active-queue-id != "" || root.search-query != "" : ActionButton {
+
+                        if root.active-category != "" || root.active-queue-id != "" || root.search-query != "": ActionButton {
                             label: "Clear Filters";
                             ghost: true;
                             dark: root.dark-mode;
@@ -929,8 +989,11 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 1px; background: root.border; }
-                HorizontalLayout {
+                if root.active-workspace == "downloads": Rectangle {
+                    height: 1px;
+                    background: root.border;
+                }
+                if root.active-workspace == "downloads": HorizontalLayout {
                     vertical-stretch: 1;
 
                     // Table column
@@ -941,19 +1004,80 @@ export component MainWindow inherits Window {
                         Rectangle {
                             height: 28px;
                             background: root.surface-subtle;
+
                             HorizontalLayout {
                                 padding-left: 8px;
                                 padding-right: 12px;
-                                SortHeader { width: 46px; label: "ID"; dark: root.dark-mode; active: root.sort-column == "id"; ascending: root.sort-ascending; clicked => { root.sort-changed("id"); } }
-                                SortHeader { horizontal-stretch: 2; label: "File Name"; dark: root.dark-mode; active: root.sort-column == "filename"; ascending: root.sort-ascending; clicked => { root.sort-changed("filename"); } }
-                                SortHeader { horizontal-stretch: 1; label: "Host"; dark: root.dark-mode; active: root.sort-column == "host"; ascending: root.sort-ascending; clicked => { root.sort-changed("host"); } }
-                                SortHeader { width: 104px; label: "Status"; dark: root.dark-mode; active: root.sort-column == "state"; ascending: root.sort-ascending; clicked => { root.sort-changed("state"); } }
-                                SortHeader { width: 128px; label: "Progress"; dark: root.dark-mode; active: root.sort-column == "progress"; ascending: root.sort-ascending; clicked => { root.sort-changed("progress"); } }
-                                SortHeader { width: 84px; label: "Size"; dark: root.dark-mode; active: root.sort-column == "size"; ascending: root.sort-ascending; clicked => { root.sort-changed("size"); } }
-                                SortHeader { width: 84px; label: "Speed"; dark: root.dark-mode; active: root.sort-column == "speed"; ascending: root.sort-ascending; clicked => { root.sort-changed("speed"); } }
+
+                                SortHeader {
+                                    width: 46px;
+                                    label: "ID";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "id";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("id"); }
+                                }
+
+                                SortHeader {
+                                    horizontal-stretch: 2;
+                                    label: "File Name";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "filename";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("filename"); }
+                                }
+
+                                SortHeader {
+                                    horizontal-stretch: 1;
+                                    label: "Host";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "host";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("host"); }
+                                }
+
+                                SortHeader {
+                                    width: 104px;
+                                    label: "Status";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "state";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("state"); }
+                                }
+
+                                SortHeader {
+                                    width: 128px;
+                                    label: "Progress";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "progress";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("progress"); }
+                                }
+
+                                SortHeader {
+                                    width: 84px;
+                                    label: "Size";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "size";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("size"); }
+                                }
+
+                                SortHeader {
+                                    width: 84px;
+                                    label: "Speed";
+                                    dark: root.dark-mode;
+                                    active: root.sort-column == "speed";
+                                    ascending: root.sort-ascending;
+                                    clicked => { root.sort-changed("speed"); }
+                                }
                             }
                         }
-                        Rectangle { height: 1px; background: root.border; }
+
+                        Rectangle {
+                            height: 1px;
+                            background: root.border;
+                        }
 
                         // Queue Table Body
                         Rectangle {
@@ -961,39 +1085,60 @@ export component MainWindow inherits Window {
                             background: root.theme-mode == "amoled" ? #000000 : (root.dark-mode ? #10161d : #ffffff);
                             changed height => { root.table-visible-h = self.height; }
 
-                            if root.rows.length == 0 : VerticalLayout {
+                            if root.rows.length == 0: VerticalLayout {
                                 alignment: center;
-                                spacing: 6px;
+                                spacing: 8px;
+
                                 Text {
-                                    text: root.connected ? "No downloads here yet" : "Waiting for affluxd...";
+                                    text: root.connected ? "No downloads yet" : "Waiting for affluxd...";
                                     color: root.fg;
                                     font-size: 14px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                 }
+
                                 Text {
-                                    text: root.connected ? "Paste a URL above (Ctrl+N) or open Media Extractor (Ctrl+M)." : "Start affluxd or press Retry above.";
+                                    text: root.connected ? "Add a direct download URL, open Media Extractor (Ctrl+M), or use LinkGrabber." : "Start affluxd or press Retry above.";
                                     color: root.fg-muted;
                                     font-size: 12px;
                                     horizontal-alignment: center;
                                 }
+
+                                if root.connected: HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+
+                                    ActionButton {
+                                        label: "Add URL";
+                                        primary: true;
+                                        dark: root.dark-mode;
+                                        clicked => { url-input.focus(); }
+                                    }
+
+                                    ActionButton {
+                                        label: "Open LinkGrabber";
+                                        dark: root.dark-mode;
+                                        clicked => { root.workspace-changed("linkgrabber"); }
+                                    }
+                                }
                             }
 
-                            if root.rows.length > 0 : table-scroll := ScrollView {
+                            if root.rows.length > 0: table-scroll := ScrollView {
                                 content-y <=> root.table-scroll-y;
+
                                 VerticalLayout {
                                     alignment: start;
-                                    for row[idx] in root.rows : Rectangle {
+                                    for row[idx] in root.rows: Rectangle {
                                         height: root.compact-mode ? 28px : 40px;
                                         background: row.selected
                                             ? (root.dark-mode ? #14332c : #dff4ee)
                                             : row-ta.has-hover
-                                                ? (root.dark-mode ? #17232e : #f2f8f6)
-                                                : (Math.mod(idx, 2) == 1
-                                                    ? (root.dark-mode ? #121a22 : #f8fbfa)
-                                                    : transparent);
+                                            ? (root.dark-mode ? #17232e : #f2f8f6)
+                                            : (Math.mod(idx, 2) == 1
+                                            ? (root.dark-mode ? #121a22 : #f8fbfa)
+                                            : transparent);
 
-                                        if row.selected : Rectangle {
+                                        if row.selected: Rectangle {
                                             x: 0px;
                                             y: 4px;
                                             width: 3px;
@@ -1013,6 +1158,7 @@ export component MainWindow inherits Window {
                                                 color: root.fg-muted;
                                                 vertical-alignment: center;
                                             }
+
                                             Text {
                                                 horizontal-stretch: 2;
                                                 text: row.filename;
@@ -1022,6 +1168,7 @@ export component MainWindow inherits Window {
                                                 vertical-alignment: center;
                                                 overflow: elide;
                                             }
+
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: row.host;
@@ -1030,23 +1177,28 @@ export component MainWindow inherits Window {
                                                 vertical-alignment: center;
                                                 overflow: elide;
                                             }
+
                                             VerticalLayout {
                                                 width: 104px;
                                                 alignment: center;
+
                                                 StateBadge {
                                                     label: row.status_label;
                                                     state-key: row.state_key;
                                                     dark: root.dark-mode;
                                                 }
                                             }
+
                                             VerticalLayout {
                                                 width: 128px;
                                                 padding-right: 10px;
                                                 alignment: center;
+
                                                 Rectangle {
                                                     height: root.compact-mode ? 12px : 14px;
                                                     border-radius: 7px;
                                                     background: root.dark-mode ? #1c2934 : #dce6e4;
+
                                                     Rectangle {
                                                         x: 0px;
                                                         y: 0px;
@@ -1056,9 +1208,10 @@ export component MainWindow inherits Window {
                                                         background: row.state_key == "completed"
                                                             ? (root.dark-mode ? #5de4c7 : #0f766e)
                                                             : (row.state_key == "failed" || row.state_key == "remote_changed")
-                                                                ? #ef4444
-                                                                : (root.dark-mode ? #38bdf8 : #0d9488);
+                                                            ? #ef4444
+                                                            : (root.dark-mode ? #38bdf8 : #0d9488);
                                                     }
+
                                                     Text {
                                                         text: row.progress_text;
                                                         font-size: 9px;
@@ -1071,6 +1224,7 @@ export component MainWindow inherits Window {
                                                     }
                                                 }
                                             }
+
                                             Text {
                                                 width: 84px;
                                                 text: row.size_text;
@@ -1078,6 +1232,7 @@ export component MainWindow inherits Window {
                                                 color: root.fg-muted;
                                                 vertical-alignment: center;
                                             }
+
                                             Text {
                                                 width: 84px;
                                                 text: row.speed_text;
@@ -1104,15 +1259,19 @@ export component MainWindow inherits Window {
                     }
 
                     // Collapsible Details Drawer
-                    if root.show-details : Rectangle { width: 1px; background: root.border; }
-                    if root.show-details : Rectangle {
+                    if root.show-details: Rectangle {
+                        width: 1px;
+                        background: root.border;
+                    }
+                    if root.show-details: Rectangle {
                         width: 268px;
                         background: root.surface;
 
-                        if !root.has-selection : VerticalLayout {
+                        if !root.has-selection: VerticalLayout {
                             alignment: center;
                             padding: 16px;
                             spacing: 6px;
+
                             Text {
                                 text: "No Selection";
                                 font-size: 13px;
@@ -1120,6 +1279,7 @@ export component MainWindow inherits Window {
                                 color: root.fg;
                                 horizontal-alignment: center;
                             }
+
                             Text {
                                 text: "Select a download to inspect segments, progress, and errors.";
                                 font-size: 11px;
@@ -1129,7 +1289,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if root.has-selection : ScrollView {
+                        if root.has-selection: ScrollView {
                             VerticalLayout {
                                 padding: 14px;
                                 spacing: 10px;
@@ -1137,6 +1297,7 @@ export component MainWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 6px;
+
                                     Text {
                                         text: "DETAILS #" + root.selected-id;
                                         font-size: 10px;
@@ -1146,6 +1307,7 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
                                     }
+
                                     StateBadge {
                                         label: root.detail-state-label;
                                         state-key: root.detail-state-key;
@@ -1160,6 +1322,7 @@ export component MainWindow inherits Window {
                                     color: root.fg;
                                     wrap: word-wrap;
                                 }
+
                                 Text {
                                     text: root.detail-host;
                                     font-size: 11px;
@@ -1167,53 +1330,172 @@ export component MainWindow inherits Window {
                                     overflow: elide;
                                 }
 
-                                Rectangle { height: 1px; background: root.border; }
+                                Rectangle {
+                                    height: 1px;
+                                    background: root.border;
+                                }
 
                                 HorizontalLayout {
-                                    Text { text: "Progress"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-progress-text; font-size: 11px; font-weight: 600; color: root.fg; }
+                                    Text {
+                                        text: "Progress";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-progress-text;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Size"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-size-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "Size";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-size-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Speed"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-speed-text; font-size: 11px; color: root.accent; font-weight: 600; }
+                                    Text {
+                                        text: "Speed";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-speed-text;
+                                        font-size: 11px;
+                                        color: root.accent;
+                                        font-weight: 600;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "ETA"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-eta-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "ETA";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-eta-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Category"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-category-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "Category";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-category-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Queue"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-queue-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "Queue";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-queue-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Connections"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-connections-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "Connections";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-connections-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
+
                                 HorizontalLayout {
-                                    Text { text: "Range Resume"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-range-text; font-size: 11px; color: root.fg; }
+                                    Text {
+                                        text: "Range Resume";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-range-text;
+                                        font-size: 11px;
+                                        color: root.fg;
+                                    }
                                 }
-                                if root.detail-auth-text != "" : HorizontalLayout {
-                                    Text { text: "Auth"; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; }
-                                    Text { text: root.detail-auth-text; font-size: 11px; color: root.accent; }
+
+                                if root.detail-auth-text != "": HorizontalLayout {
+                                    Text {
+                                        text: "Auth";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Text {
+                                        text: root.detail-auth-text;
+                                        font-size: 11px;
+                                        color: root.accent;
+                                    }
                                 }
-                                if root.detail-path-text != "" : VerticalLayout {
+                                if root.detail-path-text != "": VerticalLayout {
                                     spacing: 2px;
-                                    Text { text: "Output Path"; font-size: 10px; color: root.fg-muted; }
-                                    Text { text: root.detail-path-text; font-size: 10px; color: root.fg; wrap: word-wrap; }
+
+                                    Text {
+                                        text: "Output Path";
+                                        font-size: 10px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    Text {
+                                        text: root.detail-path-text;
+                                        font-size: 10px;
+                                        color: root.fg;
+                                        wrap: word-wrap;
+                                    }
                                 }
 
-                                if root.detail-segments.length > 0 : VerticalLayout {
+                                if root.detail-segments.length > 0: VerticalLayout {
                                     spacing: 5px;
-                                    Rectangle { height: 1px; background: root.border; }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.border;
+                                    }
+
                                     Text {
                                         text: "SEGMENTS (" + root.detail-segments.length + ")";
                                         font-size: 10px;
@@ -1221,10 +1503,12 @@ export component MainWindow inherits Window {
                                         letter-spacing: 0.8px;
                                         color: root.fg-muted;
                                     }
-                                    for seg in root.detail-segments : Rectangle {
+
+                                    for seg in root.detail-segments: Rectangle {
                                         height: 6px;
                                         border-radius: 3px;
                                         background: root.dark-mode ? #1c2934 : #dce6e4;
+
                                         Rectangle {
                                             x: 0px;
                                             y: 0px;
@@ -1236,20 +1520,23 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                if root.detail-error-text != "" : Rectangle {
+                                if root.detail-error-text != "": Rectangle {
                                     border-radius: 6px;
                                     background: root.dark-mode ? #341d20 : #fef2f2;
                                     border-width: 1px;
                                     border-color: root.dark-mode ? #6e2b2e : #fecaca;
+
                                     VerticalLayout {
                                         padding: 8px;
                                         spacing: 6px;
+
                                         Text {
                                             text: root.detail-error-text;
                                             font-size: 11px;
                                             color: root.dark-mode ? #fca5a5 : #991b1b;
                                             wrap: word-wrap;
                                         }
+
                                         ActionButton {
                                             label: "Refresh Expired Link";
                                             dark: root.dark-mode;
@@ -1259,10 +1546,14 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                Rectangle { height: 1px; background: root.border; }
+                                Rectangle {
+                                    height: 1px;
+                                    background: root.border;
+                                }
 
                                 HorizontalLayout {
                                     spacing: 6px;
+
                                     ActionButton {
                                         label: "Resume";
                                         primary: true;
@@ -1271,6 +1562,7 @@ export component MainWindow inherits Window {
                                         enabled: root.connected;
                                         clicked => { root.resume-selected(); }
                                     }
+
                                     ActionButton {
                                         label: "Pause";
                                         dark: root.dark-mode;
@@ -1279,8 +1571,10 @@ export component MainWindow inherits Window {
                                         clicked => { root.pause-selected(); }
                                     }
                                 }
+
                                 HorizontalLayout {
                                     spacing: 6px;
+
                                     ActionButton {
                                         label: "Open File";
                                         dark: root.dark-mode;
@@ -1288,6 +1582,7 @@ export component MainWindow inherits Window {
                                         enabled: root.detail-state-key == "completed" && root.detail-path-text != "";
                                         clicked => { root.open-selected-file(); }
                                     }
+
                                     ActionButton {
                                         label: "Open Folder";
                                         dark: root.dark-mode;
@@ -1301,12 +1596,16 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle { height: 1px; background: root.border; }
+                Rectangle {
+                    height: 1px;
+                    background: root.border;
+                }
 
                 // Bottom Status Bar + Live Speed Sparkline
                 Rectangle {
                     height: 36px;
                     background: root.surface;
+
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -1318,6 +1617,7 @@ export component MainWindow inherits Window {
                             color: root.fg-muted;
                             vertical-alignment: center;
                         }
+
                         Text {
                             text: root.counts-text;
                             font-size: 11px;
@@ -1325,7 +1625,16 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                         }
 
-                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: root.protocol-version-label + " · v" + root.app-version + " · UI built with Slint · GPL-3.0-only";
+                            font-size: 10px;
+                            color: root.fg-muted;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
 
                         Rectangle {
                             width: 160px;
@@ -1335,11 +1644,12 @@ export component MainWindow inherits Window {
                             border-width: 1px;
                             border-color: root.border;
                             background: root.dark-mode ? #10161d : #eef4f2;
+
                             HorizontalLayout {
                                 padding: 2px;
                                 spacing: 1px;
                                 alignment: end;
-                                for val in root.speed-bars : Rectangle {
+                                for val in root.speed-bars: Rectangle {
                                     width: 3px;
                                     height: Math.max(1px, (parent.height - 4px) * Math.clamp(val, 0.0, 1.0));
                                     y: parent.height - 2px - self.height;
@@ -1364,9 +1674,11 @@ export component MainWindow inherits Window {
         }
 
         // Refresh Expired Link Modal
-        if root.show-refresh-dialog : Rectangle {
+        if root.show-refresh-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 490px;
                 height: 300px;
@@ -1380,18 +1692,61 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 10px;
-                    Text { text: "Refresh Expired Link (#" + root.refresh-target-id + ")"; font-size: 15px; font-weight: 600; color: root.fg; }
-                    Text { text: "Checks total size and 64 KiB overlap bytes before saving new validators and resuming."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
-                    LineEdit { placeholder-text: "New HTTP/HTTPS URL"; text <=> root.refresh-url; }
-                    LineEdit { placeholder-text: "Cookie header (optional)"; text <=> root.refresh-cookie; }
-                    LineEdit { placeholder-text: "Referer (optional)"; text <=> root.refresh-referer; }
-                    LineEdit { placeholder-text: "User-Agent (optional)"; text <=> root.refresh-user-agent; }
-                    if root.refresh-error != "" : Text { text: root.refresh-error; font-size: 11px; color: #f87171; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: "Refresh Expired Link (#" + root.refresh-target-id + ")";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+
+                    Text {
+                        text: "Checks total size and 64 KiB overlap bytes before saving new validators and resuming.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+
+                    LineEdit {
+                        placeholder-text: "New HTTP/HTTPS URL";
+                        text <=> root.refresh-url;
+                    }
+
+                    LineEdit {
+                        placeholder-text: "Cookie header (optional)";
+                        text <=> root.refresh-cookie;
+                    }
+
+                    LineEdit {
+                        placeholder-text: "Referer (optional)";
+                        text <=> root.refresh-referer;
+                    }
+
+                    LineEdit {
+                        placeholder-text: "User-Agent (optional)";
+                        text <=> root.refresh-user-agent;
+                    }
+
+                    if root.refresh-error != "": Text {
+                        text: root.refresh-error;
+                        font-size: 11px;
+                        color: #f87171;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        ActionButton { label: "Cancel"; dark: root.dark-mode; clicked => { root.show-refresh-dialog = false; } }
+
+                        ActionButton {
+                            label: "Cancel";
+                            dark: root.dark-mode;
+                            clicked => { root.show-refresh-dialog = false; }
+                        }
+
                         ActionButton {
                             label: "Verify & Resume";
                             primary: true;
@@ -1412,9 +1767,11 @@ export component MainWindow inherits Window {
         }
 
         // Remove / Delete History Confirmation Modal
-        if root.show-remove-dialog : Rectangle {
+        if root.show-remove-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 440px;
                 height: 210px;
@@ -1428,18 +1785,47 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 10px;
-                    Text { text: "Remove download from list?"; font-size: 15px; font-weight: 600; color: root.fg; }
-                    Text { text: root.remove-target-label; font-size: 12px; color: root.fg; wrap: word-wrap; }
+
+                    Text {
+                        text: "Remove download from list?";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+
+                    Text {
+                        text: root.remove-target-label;
+                        font-size: 12px;
+                        color: root.fg;
+                        wrap: word-wrap;
+                    }
+
                     CheckBox {
                         text: "Also delete downloaded file from disk";
                         checked <=> root.remove-delete-file;
                     }
-                    Text { text: "Active or queued downloads must be paused or canceled first."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
-                    if root.remove-error != "" : Text { text: root.remove-error; font-size: 11px; color: #f87171; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: "Active or queued downloads must be paused or canceled first.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+
+                    if root.remove-error != "": Text {
+                        text: root.remove-error;
+                        font-size: 11px;
+                        color: #f87171;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
+
                         ActionButton {
                             label: "Keep";
                             dark: root.dark-mode;
@@ -1449,6 +1835,7 @@ export component MainWindow inherits Window {
                                 root.show-remove-dialog = false;
                             }
                         }
+
                         ActionButton {
                             label: root.remove-delete-file ? "Remove & Delete File" : "Remove";
                             danger: true;
@@ -1461,9 +1848,11 @@ export component MainWindow inherits Window {
         }
 
         // Batch Import Modal (Ctrl+B)
-        if root.show-batch-dialog : Rectangle {
+        if root.show-batch-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 580px;
                 height: 360px;
@@ -1477,8 +1866,21 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 10px;
-                    Text { text: "Batch URL Import"; font-size: 15px; font-weight: 600; color: root.fg; }
-                    Text { text: "Paste URLs separated by spaces or commas, or use wildcards like https://example.com/part[01-10].zip (cap: 500 URLs)."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+
+                    Text {
+                        text: "Batch URL Import";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+
+                    Text {
+                        text: "Paste URLs separated by spaces or commas, or use wildcards like https://example.com/part[01-10].zip (cap: 500 URLs).";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+
                     LineEdit {
                         placeholder-text: "https://example.com/file[01-05].zip";
                         text <=> root.batch-input;
@@ -1489,12 +1891,28 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Text { text: root.batch-preview-text; font-size: 11px; color: root.accent; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: root.batch-preview-text;
+                        font-size: 11px;
+                        color: root.accent;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        ActionButton { label: "Cancel"; dark: root.dark-mode; clicked => { root.show-batch-dialog = false; } }
+
+                        ActionButton {
+                            label: "Cancel";
+                            dark: root.dark-mode;
+                            clicked => { root.show-batch-dialog = false; }
+                        }
+
                         ActionButton {
                             label: "Add All";
                             primary: true;
@@ -1508,9 +1926,11 @@ export component MainWindow inherits Window {
         }
 
         // Cancel Confirmation Modal
-        if root.show-cancel-dialog : Rectangle {
+        if root.show-cancel-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 420px;
                 height: 176px;
@@ -1524,24 +1944,59 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 18px;
                     spacing: 10px;
-                    Text { text: "Cancel download?"; font-size: 15px; font-weight: 600; color: root.fg; }
-                    Text { text: root.cancel-target-label; font-size: 12px; color: root.fg; wrap: word-wrap; }
-                    Text { text: "The partial file will be removed. Press Enter to confirm, Esc to keep."; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: "Cancel download?";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+
+                    Text {
+                        text: root.cancel-target-label;
+                        font-size: 12px;
+                        color: root.fg;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "The partial file will be removed. Press Enter to confirm, Esc to keep.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        ActionButton { label: "Keep download"; dark: root.dark-mode; clicked => { root.show-cancel-dialog = false; } }
-                        ActionButton { label: "Cancel download"; danger: true; dark: root.dark-mode; clicked => { root.confirm-cancel(); } }
+
+                        ActionButton {
+                            label: "Keep download";
+                            dark: root.dark-mode;
+                            clicked => { root.show-cancel-dialog = false; }
+                        }
+
+                        ActionButton {
+                            label: "Cancel download";
+                            danger: true;
+                            dark: root.dark-mode;
+                            clicked => { root.confirm-cancel(); }
+                        }
                     }
                 }
             }
         }
 
         // Media Quality / Subtitle Picker Modal
-        if root.show-media-dialog : Rectangle {
+        if root.show-media-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 680px;
                 height: 560px;
@@ -1556,11 +2011,22 @@ export component MainWindow inherits Window {
                     padding: 18px;
                     spacing: 10px;
 
-                    Text { text: "Media Extractor & Quality Picker"; font-size: 15px; font-weight: 600; color: root.fg; }
-                    Text { text: "Uses SHA-256-verified yt-dlp + yt-dlp-ejs + QuickJS sidecars. DRM-protected streams are refused."; font-size: 11px; color: root.fg-muted; }
+                    Text {
+                        text: "Media Extractor & Quality Picker";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.fg;
+                    }
+
+                    Text {
+                        text: "Uses SHA-256-verified yt-dlp + yt-dlp-ejs + QuickJS sidecars. DRM-protected streams are refused.";
+                        font-size: 11px;
+                        color: root.fg-muted;
+                    }
 
                     HorizontalLayout {
                         spacing: 8px;
+
                         LineEdit {
                             horizontal-stretch: 1;
                             placeholder-text: "https://www.youtube.com/watch?v=...";
@@ -1571,6 +2037,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+
                         ActionButton {
                             label: root.media-loading ? "Extracting..." : "Fetch Formats";
                             primary: true;
@@ -1578,6 +2045,7 @@ export component MainWindow inherits Window {
                             enabled: root.connected && root.media-url != "" && !root.media-loading;
                             clicked => { root.extract-media(root.media-url); }
                         }
+
                         ActionButton {
                             label: "Playlist";
                             dark: root.dark-mode;
@@ -1589,34 +2057,62 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         alignment: start;
+
                         CheckBox {
                             text: "Save as .mkv (mux subtitles inside)";
                             checked <=> root.media-save-mkv;
                         }
+
                         CheckBox {
                             text: "Embed thumbnail";
                             enabled: root.media-has-thumbnail || root.media-url != "";
                             checked <=> root.media-embed-thumbnail;
                         }
+
                         CheckBox {
                             text: "Live recording";
                             checked <=> root.media-show-live-controls;
                         }
                     }
 
-                    if root.media-is-live || root.media-show-live-controls : Rectangle {
+                    if root.media-is-live || root.media-show-live-controls: Rectangle {
                         border-radius: 6px;
                         background: root.surface-subtle;
                         border-width: 1px;
                         border-color: root.border;
+
                         HorizontalLayout {
                             padding: 8px;
                             spacing: 8px;
-                            Text { text: "Max min:"; font-size: 11px; color: root.fg-muted; vertical-alignment: center; }
-                            LineEdit { width: 64px; text <=> root.media-live-max-mins; }
-                            Text { text: "Max GiB:"; font-size: 11px; color: root.fg-muted; vertical-alignment: center; }
-                            LineEdit { width: 56px; text <=> root.media-live-max-gib; }
-                            Rectangle { horizontal-stretch: 1; }
+
+                            Text {
+                                text: "Max min:";
+                                font-size: 11px;
+                                color: root.fg-muted;
+                                vertical-alignment: center;
+                            }
+
+                            LineEdit {
+                                width: 64px;
+                                text <=> root.media-live-max-mins;
+                            }
+
+                            Text {
+                                text: "Max GiB:";
+                                font-size: 11px;
+                                color: root.fg-muted;
+                                vertical-alignment: center;
+                            }
+
+                            LineEdit {
+                                width: 56px;
+                                text <=> root.media-live-max-gib;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
                             ActionButton {
                                 label: "Record Live (.mkv)";
                                 primary: true;
@@ -1629,25 +2125,46 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.media-error != "" : Rectangle {
+                    if root.media-error != "": Rectangle {
                         border-radius: 6px;
                         background: root.dark-mode ? #341d20 : #fef2f2;
                         border-width: 1px;
                         border-color: root.dark-mode ? #6e2b2e : #fecaca;
+
                         VerticalLayout {
                             padding: 8px;
-                            Text { text: root.media-error; font-size: 11px; color: root.dark-mode ? #fca5a5 : #991b1b; wrap: word-wrap; }
+
+                            Text {
+                                text: root.media-error;
+                                font-size: 11px;
+                                color: root.dark-mode ? #fca5a5 : #991b1b;
+                                wrap: word-wrap;
+                            }
                         }
                     }
 
-                    if root.media-title != "" : VerticalLayout {
+                    if root.media-title != "": VerticalLayout {
                         spacing: 2px;
-                        Text { text: root.media-title; font-size: 13px; font-weight: 600; color: root.fg; overflow: elide; }
-                        Text { text: root.media-meta; font-size: 11px; color: root.fg-muted; overflow: elide; }
+
+                        Text {
+                            text: root.media-title;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: root.fg;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.media-meta;
+                            font-size: 11px;
+                            color: root.fg-muted;
+                            overflow: elide;
+                        }
                     }
 
-                    if root.media-subtitle-options.length > 0 : VerticalLayout {
+                    if root.media-subtitle-options.length > 0: VerticalLayout {
                         spacing: 4px;
+
                         Text {
                             text: root.media-save-mkv
                                 ? "Subtitles (muxed into .mkv):"
@@ -1655,18 +2172,20 @@ export component MainWindow inherits Window {
                             font-size: 11px;
                             color: root.fg-muted;
                         }
+
                         Rectangle {
                             height: 62px;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: root.border;
                             background: root.surface-subtle;
+
                             ScrollView {
                                 VerticalLayout {
                                     alignment: start;
                                     padding: 6px;
                                     spacing: 2px;
-                                    for sub[idx] in root.media-subtitle-options : CheckBox {
+                                    for sub[idx] in root.media-subtitle-options: CheckBox {
                                         text: sub.label;
                                         checked: sub.selected;
                                         toggled => { root.toggle-media-subtitle(idx); }
@@ -1683,7 +2202,7 @@ export component MainWindow inherits Window {
                         border-color: root.border;
                         background: root.surface-subtle;
 
-                        if root.media-tracks.length == 0 : Text {
+                        if root.media-tracks.length == 0: Text {
                             text: root.media-loading ? "Querying extractor..." : "Enter a media URL and click Fetch Formats.";
                             font-size: 12px;
                             color: root.fg-muted;
@@ -1691,21 +2210,23 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                         }
 
-                        if root.media-tracks.length > 0 : ScrollView {
+                        if root.media-tracks.length > 0: ScrollView {
                             VerticalLayout {
                                 alignment: start;
                                 padding: 6px;
                                 spacing: 4px;
-                                for tr in root.media-tracks : Rectangle {
+                                for tr in root.media-tracks: Rectangle {
                                     height: 36px;
                                     border-radius: 5px;
                                     background: root.surface-elevated;
                                     border-width: 1px;
                                     border-color: root.border;
+
                                     HorizontalLayout {
                                         padding-left: 10px;
                                         padding-right: 8px;
                                         spacing: 8px;
+
                                         Text {
                                             width: 58px;
                                             text: tr.kind;
@@ -1714,6 +2235,7 @@ export component MainWindow inherits Window {
                                             color: tr.kind == "MUXED" ? #22c55e : (tr.kind == "VIDEO" ? root.accent : #fbbf24);
                                             vertical-alignment: center;
                                         }
+
                                         Text {
                                             width: 90px;
                                             text: tr.label;
@@ -1723,6 +2245,7 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
+
                                         Text {
                                             horizontal-stretch: 1;
                                             text: tr.meta;
@@ -1731,6 +2254,7 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
+
                                         ActionButton {
                                             label: tr.queueable ? "Queue" : "Adaptive";
                                             dark: root.dark-mode;
@@ -1746,6 +2270,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
+
                         ActionButton {
                             label: "Open Settings";
                             ghost: true;
@@ -1755,15 +2280,22 @@ export component MainWindow inherits Window {
                                 root.open-settings-dialog();
                             }
                         }
-                        ActionButton { label: "Close"; dark: root.dark-mode; clicked => { root.show-media-dialog = false; } }
+
+                        ActionButton {
+                            label: "Close";
+                            dark: root.dark-mode;
+                            clicked => { root.show-media-dialog = false; }
+                        }
                     }
                 }
             }
         }
 
-        if root.show-playlist-dialog : Rectangle {
+        if root.show-playlist-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 620px;
                 height: 460px;
@@ -1785,32 +2317,42 @@ export component MainWindow inherits Window {
                         color: root.fg;
                         overflow: elide;
                     }
+
                     Text {
-                        text: "Select entries to queue via Afflux (Phase B will add Send to LinkGrabber).";
+                        text: "Select entries to queue directly or send them to LinkGrabber for grouping and availability checks.";
                         font-size: 11px;
                         color: root.fg-muted;
                     }
 
-                    if root.playlist-error != "" : Rectangle {
+                    if root.playlist-error != "": Rectangle {
                         border-radius: 6px;
                         background: root.dark-mode ? #341d20 : #fef2f2;
                         border-width: 1px;
                         border-color: root.dark-mode ? #6e2b2e : #fecaca;
+
                         VerticalLayout {
                             padding: 8px;
-                            Text { text: root.playlist-error; font-size: 11px; color: root.dark-mode ? #fca5a5 : #991b1b; wrap: word-wrap; }
+
+                            Text {
+                                text: root.playlist-error;
+                                font-size: 11px;
+                                color: root.dark-mode ? #fca5a5 : #991b1b;
+                                wrap: word-wrap;
+                            }
                         }
                     }
 
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: start;
+
                         ActionButton {
                             label: "Select All";
                             dark: root.dark-mode;
                             enabled: !root.playlist-loading && root.playlist-items.length > 0;
                             clicked => { root.set-all-playlist-items(true); }
                         }
+
                         ActionButton {
                             label: "Clear";
                             ghost: true;
@@ -1827,7 +2369,7 @@ export component MainWindow inherits Window {
                         border-color: root.border;
                         background: root.surface-subtle;
 
-                        if root.playlist-items.length == 0 : Text {
+                        if root.playlist-items.length == 0: Text {
                             text: root.playlist-loading ? "Loading playlist entries..." : "No playlist entries found.";
                             font-size: 12px;
                             color: root.fg-muted;
@@ -1835,25 +2377,28 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                         }
 
-                        if root.playlist-items.length > 0 : ScrollView {
+                        if root.playlist-items.length > 0: ScrollView {
                             VerticalLayout {
                                 alignment: start;
                                 padding: 6px;
                                 spacing: 4px;
-                                for item[idx] in root.playlist-items : Rectangle {
+                                for item[idx] in root.playlist-items: Rectangle {
                                     height: 32px;
                                     border-radius: 4px;
                                     background: root.surface-elevated;
+
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;
                                         spacing: 8px;
+
                                         CheckBox {
                                             text: item.title;
                                             checked: item.selected;
                                             horizontal-stretch: 1;
                                             toggled => { root.toggle-playlist-item(idx); }
                                         }
+
                                         Text {
                                             text: item.duration;
                                             font-size: 11px;
@@ -1869,11 +2414,20 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
+
                         ActionButton {
                             label: "Close";
                             dark: root.dark-mode;
                             clicked => { root.show-playlist-dialog = false; }
                         }
+
+                        ActionButton {
+                            label: "Send to LinkGrabber";
+                            dark: root.dark-mode;
+                            enabled: root.connected && !root.playlist-loading && root.playlist-items.length > 0;
+                            clicked => { root.send-playlist-to-linkgrabber(); }
+                        }
+
                         ActionButton {
                             label: "Queue Selected";
                             primary: true;
@@ -1887,9 +2441,11 @@ export component MainWindow inherits Window {
         }
 
         // Tabbed Settings Modal
-        if root.show-settings-dialog : Rectangle {
+        if root.show-settings-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 760px;
                 height: 520px;
@@ -1907,20 +2463,78 @@ export component MainWindow inherits Window {
                         background: root.surface-subtle;
                         border-top-left-radius: 10px;
                         border-bottom-left-radius: 10px;
+
                         VerticalLayout {
                             padding: 12px;
                             spacing: 4px;
-                            Text { text: "SETTINGS"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: root.fg-muted; }
-                            SidebarItem { label: "General"; dark: root.dark-mode; active: root.settings-tab == "general"; clicked => { root.settings-tab = "general"; } }
-                            SidebarItem { label: "Connection & Proxy"; dark: root.dark-mode; active: root.settings-tab == "network"; clicked => { root.settings-tab = "network"; } }
-                            SidebarItem { label: "Queues"; dark: root.dark-mode; active: root.settings-tab == "queues"; clicked => { root.settings-tab = "queues"; } }
-                            SidebarItem { label: "Media Sidecars"; dark: root.dark-mode; active: root.settings-tab == "sidecars"; clicked => { root.settings-tab = "sidecars"; } }
-                            SidebarItem { label: "Diagnostics"; dark: root.dark-mode; active: root.settings-tab == "diagnostics"; clicked => { root.settings-tab = "diagnostics"; } }
-                            SidebarItem { label: "Appearance"; dark: root.dark-mode; active: root.settings-tab == "appearance"; clicked => { root.settings-tab = "appearance"; } }
-                            Rectangle { vertical-stretch: 1; }
+
+                            Text {
+                                text: "SETTINGS";
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                color: root.fg-muted;
+                            }
+
+                            SidebarItem {
+                                label: "General";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "general";
+                                clicked => { root.settings-tab = "general"; }
+                            }
+
+                            SidebarItem {
+                                label: "Connection & Proxy";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "network";
+                                clicked => { root.settings-tab = "network"; }
+                            }
+
+                            SidebarItem {
+                                label: "Queues";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "queues";
+                                clicked => { root.settings-tab = "queues"; }
+                            }
+
+                            SidebarItem {
+                                label: "Media Sidecars";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "sidecars";
+                                clicked => { root.settings-tab = "sidecars"; }
+                            }
+
+                            SidebarItem {
+                                label: "Archives & Rules";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "archives";
+                                clicked => { root.settings-tab = "archives"; }
+                            }
+
+                            SidebarItem {
+                                label: "Diagnostics";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "diagnostics";
+                                clicked => { root.settings-tab = "diagnostics"; }
+                            }
+
+                            SidebarItem {
+                                label: "Appearance";
+                                dark: root.dark-mode;
+                                active: root.settings-tab == "appearance";
+                                clicked => { root.settings-tab = "appearance"; }
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                            }
                         }
                     }
-                    Rectangle { width: 1px; background: root.border; }
+
+                    Rectangle {
+                        width: 1px;
+                        background: root.border;
+                    }
 
                     // Right Settings Content
                     VerticalLayout {
@@ -1930,24 +2544,50 @@ export component MainWindow inherits Window {
 
                         ScrollView {
                             vertical-stretch: 1;
+
                             VerticalLayout {
                                 alignment: start;
                                 spacing: 10px;
 
-                                if root.settings-tab == "general" : VerticalLayout {
+                                if root.settings-tab == "general": VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "General"; font-size: 16px; font-weight: 600; color: root.fg; }
-                                    Text { text: "Default download directory"; font-size: 11px; color: root.fg-muted; }
-                                    LineEdit { text <=> root.settings-download-dir; }
-                                    Text { text: "Global speed limit (KB/s, 0 = unlimited)"; font-size: 11px; color: root.fg-muted; }
-                                    LineEdit { text <=> root.settings-speed-kbps; }
+
+                                    Text {
+                                        text: "General";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: "Default download directory";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    LineEdit {
+                                        text <=> root.settings-download-dir;
+                                    }
+
+                                    Text {
+                                        text: "Global speed limit (KB/s, 0 = unlimited)";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    LineEdit {
+                                        text <=> root.settings-speed-kbps;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 8px;
+
                                         CheckBox {
                                             text: "Check GitHub Releases for updates (no telemetry)";
                                             checked <=> root.settings-check-updates;
                                             horizontal-stretch: 1;
                                         }
+
                                         ActionButton {
                                             label: "Check Now";
                                             dark: root.dark-mode;
@@ -1955,7 +2595,8 @@ export component MainWindow inherits Window {
                                             clicked => { root.check-for-updates(); }
                                         }
                                     }
-                                    if root.settings-update-status != "" : Text {
+
+                                    if root.settings-update-status != "": Text {
                                         text: root.settings-update-status;
                                         font-size: 11px;
                                         color: root.accent;
@@ -1963,50 +2604,111 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                if root.settings-tab == "network" : VerticalLayout {
+                                if root.settings-tab == "network": VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "Connection & Proxy"; font-size: 16px; font-weight: 600; color: root.fg; }
+
+                                    Text {
+                                        text: "Connection & Proxy";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 10px;
+
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Max concurrent downloads"; font-size: 11px; color: root.fg-muted; }
-                                            LineEdit { text <=> root.settings-max-concurrent; }
+
+                                            Text {
+                                                text: "Max concurrent downloads";
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                            }
+
+                                            LineEdit {
+                                                text <=> root.settings-max-concurrent;
+                                            }
                                         }
+
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Max per host"; font-size: 11px; color: root.fg-muted; }
-                                            LineEdit { text <=> root.settings-max-per-host; }
+
+                                            Text {
+                                                text: "Max per host";
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                            }
+
+                                            LineEdit {
+                                                text <=> root.settings-max-per-host;
+                                            }
                                         }
+
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Connections / file"; font-size: 11px; color: root.fg-muted; }
-                                            LineEdit { text <=> root.settings-connections; }
+
+                                            Text {
+                                                text: "Connections / file";
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                            }
+
+                                            LineEdit {
+                                                text <=> root.settings-connections;
+                                            }
                                         }
                                     }
-                                    Text { text: "Plain proxy URL (no credentials — saved to settings.json)"; font-size: 11px; color: root.fg-muted; }
-                                    LineEdit { placeholder-text: "socks5://127.0.0.1:1080"; text <=> root.settings-proxy; }
 
-                                    Rectangle { height: 1px; background: root.border; }
-                                    Text { text: "Authenticated Proxy (stored in OS Keyring, never plaintext)"; font-size: 12px; font-weight: 600; color: root.fg; }
-                                    Text { text: "Status: " + root.settings-proxy-status; font-size: 11px; color: root.fg-muted; }
+                                    Text {
+                                        text: "Plain proxy URL (no credentials — saved to settings.json)";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    LineEdit {
+                                        placeholder-text: "socks5://127.0.0.1:1080";
+                                        text <=> root.settings-proxy;
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.border;
+                                    }
+
+                                    Text {
+                                        text: "Authenticated Proxy (stored in OS Keyring, never plaintext)";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: "Status: " + root.settings-proxy-status;
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 8px;
+
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "http://user:pass@proxy.example:8080";
                                             input-type: password;
                                             text <=> root.settings-proxy-secret;
                                         }
+
                                         ActionButton {
                                             label: "Save Keyring";
                                             dark: root.dark-mode;
                                             enabled: root.connected && root.settings-proxy-secret != "";
                                             clicked => { root.save-proxy-secret(root.settings-proxy-secret); }
                                         }
+
                                         ActionButton {
                                             label: "Clear";
                                             danger: true;
@@ -2017,16 +2719,25 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                if root.settings-tab == "queues" : VerticalLayout {
+                                if root.settings-tab == "queues": VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "Named Queues"; font-size: 16px; font-weight: 600; color: root.fg; }
+
+                                    Text {
+                                        text: "Named Queues";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 8px;
+
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "New queue name (e.g. Night Batch)...";
                                             text <=> root.new-queue-name;
                                         }
+
                                         ActionButton {
                                             label: "Create Queue";
                                             primary: true;
@@ -2035,33 +2746,80 @@ export component MainWindow inherits Window {
                                             clicked => { root.create-queue(root.new-queue-name); }
                                         }
                                     }
-                                    for qr in root.queue-manage-rows : Rectangle {
+
+                                    for qr in root.queue-manage-rows: Rectangle {
                                         height: 38px;
                                         border-radius: 6px;
                                         background: root.surface-subtle;
+
                                         HorizontalLayout {
                                             padding-left: 10px;
                                             padding-right: 8px;
                                             spacing: 6px;
+
                                             VerticalLayout {
                                                 horizontal-stretch: 1;
                                                 alignment: center;
-                                                Text { text: qr.name; font-size: 12px; font-weight: 600; color: root.fg; overflow: elide; }
-                                                Text { text: qr.meta; font-size: 10px; color: root.fg-muted; overflow: elide; }
+
+                                                Text {
+                                                    text: qr.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: root.fg;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: qr.meta;
+                                                    font-size: 10px;
+                                                    color: root.fg-muted;
+                                                    overflow: elide;
+                                                }
                                             }
-                                            if qr.enabled : ActionButton { label: "Pause Queue"; ghost: true; dark: root.dark-mode; clicked => { root.pause-queue(qr.id); } }
-                                            if !qr.enabled : ActionButton { label: "Resume Queue"; ghost: true; dark: root.dark-mode; clicked => { root.resume-queue(qr.id); } }
-                                            if qr.id != "1" : ActionButton { label: "Delete"; danger: true; ghost: true; dark: root.dark-mode; clicked => { root.delete-queue(qr.id); } }
+
+                                            if qr.enabled: ActionButton {
+                                                label: "Pause Queue";
+                                                ghost: true;
+                                                dark: root.dark-mode;
+                                                clicked => { root.pause-queue(qr.id); }
+                                            }
+                                            if !qr.enabled: ActionButton {
+                                                label: "Resume Queue";
+                                                ghost: true;
+                                                dark: root.dark-mode;
+                                                clicked => { root.resume-queue(qr.id); }
+                                            }
+                                            if qr.id != "1": ActionButton {
+                                                label: "Delete";
+                                                danger: true;
+                                                ghost: true;
+                                                dark: root.dark-mode;
+                                                clicked => { root.delete-queue(qr.id); }
+                                            }
                                         }
                                     }
                                 }
 
-                                if root.settings-tab == "sidecars" : VerticalLayout {
+                                if root.settings-tab == "sidecars": VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "Media Sidecars"; font-size: 16px; font-weight: 600; color: root.fg; }
-                                    Text { text: root.settings-sidecar-summary; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+
+                                    Text {
+                                        text: "Media Sidecars";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: root.settings-sidecar-summary;
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                        wrap: word-wrap;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 8px;
+
                                         ActionButton {
                                             label: root.settings-sidecars-busy ? "Working..." : "Install / Update";
                                             primary: true;
@@ -2069,6 +2827,7 @@ export component MainWindow inherits Window {
                                             enabled: root.connected && !root.settings-sidecars-busy;
                                             clicked => { root.install-sidecars(); }
                                         }
+
                                         ActionButton {
                                             label: "Remove Managed";
                                             danger: true;
@@ -2077,64 +2836,368 @@ export component MainWindow inherits Window {
                                             clicked => { root.remove-sidecars(); }
                                         }
                                     }
-                                    for sc in root.settings-sidecars : Rectangle {
+
+                                    for sc in root.settings-sidecars: Rectangle {
                                         height: 28px;
                                         border-radius: 5px;
                                         background: root.surface-subtle;
+
                                         HorizontalLayout {
                                             padding-left: 10px;
                                             padding-right: 10px;
-                                            Text { text: sc.name; font-size: 11px; font-weight: 600; color: root.fg; width: 110px; vertical-alignment: center; }
-                                            Text { text: sc.version; font-size: 11px; color: root.fg-muted; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+
+                                            Text {
+                                                text: sc.name;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: root.fg;
+                                                width: 110px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: sc.version;
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
                                             Text {
                                                 text: sc.status;
                                                 font-size: 11px;
                                                 font-weight: 600;
-                                                color: sc.verified ? (root.dark-mode ? #5de4c7 : #0f766e) : #fbbf24;
+                                                color: sc.verified ? (root.dark-mode ? #5de4c7 : #0f766e) : (sc.external ? #fbbf24 : #94a3b8);
                                                 vertical-alignment: center;
                                             }
                                         }
                                     }
                                 }
 
-                                if root.settings-tab == "diagnostics" : VerticalLayout {
+                                if root.settings-tab == "archives": VerticalLayout {
                                     spacing: 8px;
-                                    Text { text: "Diagnostics"; font-size: 16px; font-weight: 600; color: root.fg; }
+
+                                    Text {
+                                        text: "Archives & Rules";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: "Archive passwords (write-only — stored in OS keyring, never echoed back)";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: root.archive-password-status-text;
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            input-type: password;
+                                            placeholder-text: "Enter password(s), comma-separated, to Save/Replace...";
+                                            text <=> root.archive-passwords-input;
+                                        }
+
+                                        ActionButton {
+                                            label: "Save / Replace";
+                                            primary: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && root.archive-passwords-input != "";
+                                            clicked => { root.save-archive-passwords(root.archive-passwords-input); }
+                                        }
+
+                                        ActionButton {
+                                            label: "Clear All";
+                                            danger: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected;
+                                            clicked => { root.clear-archive-passwords(); }
+                                        }
+                                    }
+
                                     Rectangle {
+                                        height: 1px;
+                                        background: root.border;
+                                    }
+
+                                    Text {
+                                        text: "Optional external RAR tool (absolute path to unrar or 7z — never searched on PATH)";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "C:\\Tools\\7-Zip\\7z.exe or /usr/bin/7z";
+                                            text <=> root.external-archive-tool-path;
+                                        }
+
+                                        ActionButton {
+                                            label: "Save Path";
+                                            dark: root.dark-mode;
+                                            clicked => { root.save-external-archive-tool(root.external-archive-tool-path); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.border;
+                                    }
+
+                                    Text {
+                                        text: "Packagizer-lite Rules (" + root.packagizer-rules.length + ")";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "Rule name";
+                                            text <=> root.rule-name-input;
+                                        }
+
+                                        LineEdit {
+                                            width: 130px;
+                                            placeholder-text: "Host (e.g. *.org)";
+                                            text <=> root.rule-host-input;
+                                        }
+
+                                        LineEdit {
+                                            width: 72px;
+                                            placeholder-text: "Ext";
+                                            text <=> root.rule-ext-input;
+                                        }
+
+                                        LineEdit {
+                                            width: 100px;
+                                            placeholder-text: "Category";
+                                            text <=> root.rule-category-input;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        CheckBox {
+                                            text: "Auto-extract matching archives";
+                                            checked <=> root.rule-auto-extract-input;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        ActionButton {
+                                            label: "+ Add Rule";
+                                            primary: true;
+                                            dark: root.dark-mode;
+                                            enabled: root.connected && root.rule-name-input != "";
+                                            clicked => {
+                                                root.add-packagizer-rule(
+                                                    root.rule-name-input,
+                                                    root.rule-host-input,
+                                                    root.rule-ext-input,
+                                                    root.rule-category-input,
+                                                    root.rule-auto-extract-input,
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    if root.archive-settings-note != "": Text {
+                                        text: root.archive-settings-note;
+                                        font-size: 11px;
+                                        color: root.accent;
+                                        wrap: word-wrap;
+                                    }
+                                    for pr in root.packagizer-rules: Rectangle {
+                                        height: 40px;
                                         border-radius: 6px;
                                         background: root.surface-subtle;
-                                        VerticalLayout {
-                                            padding: 12px;
-                                            spacing: 6px;
-                                            Text { text: "Keyring: " + root.settings-keyring-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
-                                            Text { text: "Proxy: " + root.settings-proxy-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
-                                            Text { text: "Protocol: " + root.protocol-version-label + " · App v" + root.app-version; font-size: 11px; color: root.fg-muted; }
-                                            Text { text: root.diagnostics-text; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: pr.name + "  [" + pr.priority_text + "]";
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: root.fg;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: pr.match_summary + "  →  " + pr.action_summary;
+                                                    font-size: 10px;
+                                                    color: root.fg-muted;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            if pr.auto_extract: VerticalLayout {
+                                                alignment: center;
+
+                                                StateBadge {
+                                                    label: "Auto-extract";
+                                                    state-key: "completed";
+                                                    dark: root.dark-mode;
+                                                }
+                                            }
+                                            ActionButton {
+                                                label: "Delete";
+                                                ghost: true;
+                                                danger: true;
+                                                dark: root.dark-mode;
+                                                height: 24px;
+                                                clicked => { root.delete-packagizer-rule(pr.id); }
+                                            }
                                         }
                                     }
                                 }
 
-                                if root.settings-tab == "appearance" : VerticalLayout {
-                                    spacing: 10px;
-                                    Text { text: "Appearance"; font-size: 16px; font-weight: 600; color: root.fg; }
-                                    Text { text: "Theme"; font-size: 11px; color: root.fg-muted; }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        ActionButton { label: "Dark"; primary: root.theme-mode == "dark"; dark: root.dark-mode; clicked => { root.set-theme-mode("dark"); } }
-                                        ActionButton { label: "AMOLED"; primary: root.theme-mode == "amoled"; dark: root.dark-mode; clicked => { root.set-theme-mode("amoled"); } }
-                                        ActionButton { label: "Light"; primary: root.theme-mode == "light"; dark: root.dark-mode; clicked => { root.set-theme-mode("light"); } }
+                                if root.settings-tab == "diagnostics": VerticalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Diagnostics";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
                                     }
-                                    Text { text: "Row Density"; font-size: 11px; color: root.fg-muted; }
+
+                                    Rectangle {
+                                        border-radius: 6px;
+                                        background: root.surface-subtle;
+
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: "Keyring: " + root.settings-keyring-status;
+                                                font-size: 11px;
+                                                color: root.fg;
+                                                wrap: word-wrap;
+                                            }
+
+                                            Text {
+                                                text: "Proxy: " + root.settings-proxy-status;
+                                                font-size: 11px;
+                                                color: root.fg;
+                                                wrap: word-wrap;
+                                            }
+
+                                            Text {
+                                                text: "Protocol: " + root.protocol-version-label + " · App v" + root.app-version;
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                            }
+
+                                            Text {
+                                                text: root.diagnostics-text;
+                                                font-size: 11px;
+                                                color: root.fg-muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    InfoCard {
+                                        title: "BitTorrent / FTP / FTPS / SFTP";
+                                        badge: "Planned (v0.6)";
+                                        body: "Not available in this release. Upcoming protocol engines will support magnet links, FTP/FTPS, and SFTP with explicit host-key verification.";
+                                    }
+                                }
+
+                                if root.settings-tab == "appearance": VerticalLayout {
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "Appearance";
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: root.fg;
+                                    }
+
+                                    Text {
+                                        text: "Theme";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        ActionButton { label: "Comfortable (40px)"; primary: !root.compact-mode; dark: root.dark-mode; clicked => { if (root.compact-mode) { root.toggle-compact(); } } }
-                                        ActionButton { label: "Compact (28px)"; primary: root.compact-mode; dark: root.dark-mode; clicked => { if (!root.compact-mode) { root.toggle-compact(); } } }
+
+                                        ActionButton {
+                                            label: "Dark";
+                                            primary: root.theme-mode == "dark";
+                                            dark: root.dark-mode;
+                                            clicked => { root.set-theme-mode("dark"); }
+                                        }
+
+                                        ActionButton {
+                                            label: "AMOLED";
+                                            primary: root.theme-mode == "amoled";
+                                            dark: root.dark-mode;
+                                            clicked => { root.set-theme-mode("amoled"); }
+                                        }
+
+                                        ActionButton {
+                                            label: "Light";
+                                            primary: root.theme-mode == "light";
+                                            dark: root.dark-mode;
+                                            clicked => { root.set-theme-mode("light"); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Row Density";
+                                        font-size: 11px;
+                                        color: root.fg-muted;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        ActionButton {
+                                            label: "Comfortable (40px)";
+                                            primary: !root.compact-mode;
+                                            dark: root.dark-mode;
+                                            clicked => { if (root.compact-mode) { root.toggle-compact(); } }
+                                        }
+
+                                        ActionButton {
+                                            label: "Compact (28px)";
+                                            primary: root.compact-mode;
+                                            dark: root.dark-mode;
+                                            clicked => { if (!root.compact-mode) { root.toggle-compact(); } }
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        if root.settings-note != "" : Text {
+                        if root.settings-note != "": Text {
                             text: root.settings-note;
                             font-size: 11px;
                             color: #fbbf24;
@@ -2144,7 +3207,13 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             alignment: end;
                             spacing: 8px;
-                            ActionButton { label: "Close"; dark: root.dark-mode; clicked => { root.show-settings-dialog = false; } }
+
+                            ActionButton {
+                                label: "Close";
+                                dark: root.dark-mode;
+                                clicked => { root.show-settings-dialog = false; }
+                            }
+
                             ActionButton {
                                 label: "Save Settings";
                                 primary: true;
@@ -2169,9 +3238,11 @@ export component MainWindow inherits Window {
         }
 
         // About Modal (explicit Slint GPL-3.0-only credit)
-        if root.show-about-dialog : Rectangle {
+        if root.show-about-dialog: Rectangle {
             background: #00000099;
-            TouchArea {}
+
+            TouchArea { }
+
             Rectangle {
                 width: 460px;
                 height: 290px;
@@ -2185,33 +3256,54 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 20px;
                     spacing: 10px;
+
                     HorizontalLayout {
                         spacing: 12px;
+
                         Image {
                             source: @image-url("../../../assets/icons/afflux-48.png");
                             width: 40px;
                             height: 40px;
                         }
+
                         VerticalLayout {
                             alignment: center;
                             spacing: 2px;
-                            Text { text: "Afflux Download Manager"; font-size: 17px; font-weight: 700; color: root.fg; }
-                            Text { text: "Version " + root.app-version + " · " + root.protocol-version-label + " · GPL-3.0-only"; font-size: 12px; color: root.accent; }
+
+                            Text {
+                                text: "Afflux Download Manager";
+                                font-size: 17px;
+                                font-weight: 700;
+                                color: root.fg;
+                            }
+
+                            Text {
+                                text: "Version " + root.app-version + " · " + root.protocol-version-label + " · GPL-3.0-only";
+                                font-size: 12px;
+                                color: root.accent;
+                            }
                         }
                     }
-                    Rectangle { height: 1px; background: root.border; }
+
+                    Rectangle {
+                        height: 1px;
+                        background: root.border;
+                    }
+
                     Text {
                         text: "UI built with Slint · GPL-3.0-only (https://slint.dev).";
                         font-size: 12px;
                         color: root.fg;
                         wrap: word-wrap;
                     }
+
                     Text {
                         text: "Optional media extraction uses SHA-256-verified upstream binaries: yt-dlp & yt-dlp-ejs (Unlicense), QuickJS (MIT), and ffmpeg (LGPL/GPL-3.0+, never --enable-nonfree).";
                         font-size: 11px;
                         color: root.fg-muted;
                         wrap: word-wrap;
                     }
+
                     Text {
                         text: "Afflux does not decrypt or circumvent DRM-protected streams.";
                         font-size: 11px;
@@ -2219,15 +3311,26 @@ export component MainWindow inherits Window {
                         color: root.fg-muted;
                         wrap: word-wrap;
                     }
+
                     Text {
                         text: "Source: https://github.com/rockerrishabh/afflux";
                         font-size: 11px;
                         color: root.fg-muted;
                     }
-                    Rectangle { vertical-stretch: 1; }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
                     HorizontalLayout {
                         alignment: end;
-                        ActionButton { label: "Close"; primary: true; dark: root.dark-mode; clicked => { root.show-about-dialog = false; } }
+
+                        ActionButton {
+                            label: "Close";
+                            primary: true;
+                            dark: root.dark-mode;
+                            clicked => { root.show-about-dialog = false; }
+                        }
                     }
                 }
             }

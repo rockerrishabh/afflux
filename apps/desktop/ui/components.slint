@@ -1,0 +1,467 @@
+export global Theme {
+    in-out property <string> mode: "dark"; // "dark" | "amoled" | "light"
+    out property <bool> dark: root.mode != "light";
+
+    out property <color> bg: root.mode == "amoled" ? #000000 : (root.dark ? #10161d : #f2f7f6);
+    out property <color> surface: root.mode == "amoled" ? #070b0e : (root.dark ? #141d25 : #ffffff);
+    out property <color> surface-elevated: root.mode == "amoled" ? #0e151b : (root.dark ? #1c2934 : #ffffff);
+    out property <color> surface-subtle: root.mode == "amoled" ? #040709 : (root.dark ? #121920 : #f4f9f8);
+    out property <color> border: root.mode == "amoled" ? #1b2834 : (root.dark ? #253544 : #d8e4e1);
+    out property <color> fg: root.mode == "amoled" ? #f2f7f9 : (root.dark ? #eef5f8 : #10201d);
+    out property <color> fg-muted: root.mode == "amoled" ? #7f96a8 : (root.dark ? #8ca0b2 : #546a66);
+    out property <color> accent: root.dark ? #5de4c7 : #0f766e;
+    out property <color> accent-hover: root.dark ? #7cebd3 : #0d9488;
+    out property <color> accent-pressed: root.dark ? #3ecfb0 : #115e59;
+    out property <color> danger: root.dark ? #f87171 : #b91c1c;
+    out property <color> danger-border: root.dark ? #6e2b2e : #f5b8ba;
+    out property <color> danger-bg: root.dark ? #341d20 : #fef2f2;
+    out property <color> warning: root.dark ? #fbbf24 : #b45309;
+    out property <color> warning-bg: root.dark ? #2f2511 : #fef9c3;
+    out property <color> row-hover: root.mode == "amoled" ? #0d161d : (root.dark ? #17232e : #f2f8f6);
+    out property <color> row-selected: root.mode == "amoled" ? #0d2621 : (root.dark ? #14332c : #dff4ee);
+    out property <color> row-stripe: root.mode == "amoled" ? #040709 : (root.dark ? #121a22 : #f8fbfa);
+    out property <color> row-divider: root.mode == "amoled" ? #121b23 : (root.dark ? #1a2530 : #e8f0ee);
+    out property <color> track-bg: root.mode == "amoled" ? #111b23 : (root.dark ? #1c2934 : #dce6e4);
+}
+
+export struct DownloadRow {
+    // Download IDs are u64; carrying them as string avoids Slint `int` (i32)
+    // truncation for very large IDs.
+    id: string,
+    filename: string,
+    host: string,
+    status_label: string,
+    state_key: string,
+    progress_percent: float,
+    progress_text: string,
+    size_text: string,
+    speed_text: string,
+    error_text: string,
+    selected: bool,
+}
+
+export struct SegmentBar {
+    percent: float,
+    completed: bool,
+}
+
+export struct MediaTrackRow {
+    id: string,
+    kind: string,
+    label: string,
+    meta: string,
+    url: string,
+    queueable: bool,
+}
+
+export struct SidecarRow {
+    name: string,
+    version: string,
+    status: string,
+    verified: bool,
+    external: bool,
+}
+
+export struct FilterChipRow {
+    key: string,
+    label: string,
+    count: string,
+}
+
+export struct QueueManageRow {
+    id: string,
+    name: string,
+    meta: string,
+    enabled: bool,
+}
+
+export struct SubtitleOptionRow {
+    language: string,
+    label: string,
+    url: string,
+    ext: string,
+    selected: bool,
+}
+
+export struct PlaylistItemRow {
+    id: string,
+    title: string,
+    url: string,
+    duration: string,
+    selected: bool,
+}
+
+export struct LinkGrabberItemRow {
+    id: string,
+    package_name: string,
+    filename: string,
+    host: string,
+    availability: string, // "online" | "offline" | "checking" | "unknown"
+    size_text: string,
+    mime_text: string,
+    rule_badge: string,
+    is_duplicate: bool,
+    auto_extract: bool,
+    selected: bool,
+    error_text: string,
+}
+
+export struct LinkGrabberGroupRow {
+    name: string,
+    summary: string,
+    rule_badge: string,
+    item_count: int,
+    online_count: int,
+    offline_count: int,
+    all_selected: bool,
+    expanded: bool,
+    items: [LinkGrabberItemRow],
+}
+
+export struct PackageFileRow {
+    id: string,
+    package_id: string,
+    filename: string,
+    host: string,
+    state_label: string,
+    state_key: string,
+    progress_percent: float,
+    size_text: string,
+    is_archive: bool,
+}
+
+export struct PackageRow {
+    id: string,
+    name: string,
+    meta: string,
+    progress_percent: float,
+    status_label: string,
+    state_key: string,
+    auto_extract: bool,
+    archive_extracted: bool,
+    expanded: bool,
+    files: [PackageFileRow],
+}
+
+export struct ArchiveRow {
+    download_id: string,
+    filename: string,
+    format_label: string,
+    status_label: string,
+    state_key: string,
+    output_dir: string,
+    size_text: string,
+    can_extract: bool,
+    can_open: bool,
+    is_rar: bool,
+}
+
+export struct ScheduleRow {
+    id: string,
+    name: string,
+    queue_label: string,
+    window_label: string,
+    days_label: string,
+    actions_label: string,
+    enabled: bool,
+}
+
+export struct TimelineSegment {
+    start_frac: float, // 0.0..1.0 across today's 24h local time
+    end_frac: float,   // 0.0..1.0 across today's 24h local time
+}
+
+export struct PackagizerRuleRow {
+    id: string,
+    name: string,
+    match_summary: string,
+    action_summary: string,
+    priority_text: string,
+    enabled: bool,
+    auto_extract: bool,
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> ghost: false;
+    in property <bool> enabled: true;
+    in property <bool> dark: true;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    height: 30px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 2px : (root.ghost && !ta.has-hover ? 0px : 1px);
+    border-color: fs.has-focus
+        ? (root.dark ? #5de4c7 : #0f766e)
+        : !root.enabled
+            ? (root.dark ? #202d38 : #dce5e3)
+            : root.primary
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : root.danger
+                    ? (root.dark ? #6e2b2e : #f5b8ba)
+                    : (root.dark ? #2b3c4b : #cbd7d4);
+    background: !root.enabled
+        ? (root.ghost ? transparent : (root.dark ? #141d25 : #edf3f2))
+        : root.primary
+            ? (ta.pressed
+                ? (root.dark ? #3ecfb0 : #115e59)
+                : ta.has-hover
+                    ? (root.dark ? #7cebd3 : #0d9488)
+                    : (root.dark ? #5de4c7 : #0f766e))
+            : root.danger
+                ? (ta.pressed ? #b91c1c : ta.has-hover ? #dc2626 : (root.dark ? #2c1a1d : #fef2f2))
+                : root.ghost
+                    ? (ta.pressed
+                        ? (root.dark ? #21303d : #dfe9e6)
+                        : ta.has-hover
+                            ? (root.dark ? #19242e : #e9f1ef)
+                            : transparent)
+                    : (ta.pressed
+                        ? (root.dark ? #263645 : #dfe9e6)
+                        : ta.has-hover
+                            ? (root.dark ? #1f2e3b : #eef4f2)
+                            : (root.dark ? #1c2934 : #ffffff));
+
+    Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.primary ? 600 : 500;
+        color: !root.enabled
+            ? (root.dark ? #536677 : #8fa19d)
+            : root.primary
+                ? (root.dark ? #0b1b18 : #ffffff)
+                : root.danger
+                    ? (ta.has-hover ? #ffffff : (root.dark ? #f87171 : #b91c1c))
+                    : (root.dark ? #eef5f8 : #10201d);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    min-width: label-measure.preferred-width + 20px;
+    label-measure := Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.primary ? 600 : 500;
+        visible: false;
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component SidebarItem inherits Rectangle {
+    in property <string> label;
+    in property <string> count: "";
+    in property <bool> active: false;
+    in property <bool> dark: true;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: root.dark ? #5de4c7 : #0f766e;
+    background: root.active
+        ? (root.dark ? #14332c : #dff4ee)
+        : ta.has-hover
+            ? (root.dark ? #19242e : #ecf3f1)
+            : transparent;
+
+    if root.active : Rectangle {
+        x: 2px;
+        y: 6px;
+        width: 3px;
+        height: parent.height - 12px;
+        border-radius: 2px;
+        background: root.dark ? #5de4c7 : #0f766e;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active
+                ? (root.dark ? #eef5f8 : #0b3d35)
+                : (root.dark ? #97adbe : #49605c);
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.count != "" : Text {
+            text: root.count;
+            font-size: 11px;
+            font-weight: 500;
+            color: root.active
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : (root.dark ? #6a8093 : #69807b);
+            vertical-alignment: center;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component SortHeader inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> ascending: true;
+    in property <bool> dark: true;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+
+    height: 28px;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: root.dark ? #5de4c7 : #0f766e;
+    background: ta.has-hover ? (root.dark ? #19242e : #e9f1ef) : transparent;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 4px;
+        alignment: start;
+        Text {
+            text: root.active ? (root.ascending ? root.label + " ▲" : root.label + " ▼") : root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.active
+                ? (root.dark ? #5de4c7 : #0f766e)
+                : (root.dark ? #8ca0b2 : #546a66);
+            vertical-alignment: center;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            clicked => {
+                fs.focus();
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component StateBadge inherits Rectangle {
+    in property <string> label;
+    in property <string> state-key;
+    in property <bool> dark: true;
+
+    height: 20px;
+    width: Math.min(116px, txt.preferred-width + 14px);
+    border-radius: 10px;
+    background: root.state-key == "completed" || root.state-key == "online"
+        ? (root.dark ? #14332c : #dcf5ee)
+        : root.state-key == "downloading" || root.state-key == "probing" || root.state-key == "checking"
+            ? (root.dark ? #132c36 : #d9f2f0)
+            : (root.state-key == "failed" || root.state-key == "remote_changed" || root.state-key == "offline")
+                ? (root.dark ? #35181b : #fee2e2)
+                : root.state-key == "paused" || root.state-key == "duplicate" || root.state-key == "warning"
+                    ? (root.dark ? #302510 : #fef3c7)
+                    : (root.dark ? #1c2934 : #edf2f1);
+
+    txt := Text {
+        text: root.label;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.state-key == "completed" || root.state-key == "online"
+            ? (root.dark ? #5de4c7 : #0f766e)
+            : root.state-key == "downloading" || root.state-key == "probing" || root.state-key == "checking"
+                ? (root.dark ? #7cebd3 : #0d9488)
+                : (root.state-key == "failed" || root.state-key == "remote_changed" || root.state-key == "offline")
+                    ? (root.dark ? #f87171 : #b91c1c)
+                    : root.state-key == "paused" || root.state-key == "duplicate" || root.state-key == "warning"
+                        ? (root.dark ? #fbbf24 : #b45309)
+                        : (root.dark ? #8ca0b2 : #546a66);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component InfoCard inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    in property <string> badge: "";
+    in property <string> badge-key: "queued";
+
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.surface;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.title;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.fg;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.badge != "" : StateBadge {
+                label: root.badge;
+                state-key: root.badge-key;
+                dark: Theme.dark;
+            }
+        }
+        if root.body != "" : Text {
+            text: root.body;
+            font-size: 11px;
+            color: Theme.fg-muted;
+            wrap: word-wrap;
+        }
+    }
+}
