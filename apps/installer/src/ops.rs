@@ -713,8 +713,15 @@ fn purge_user_data_dirs(dry_run: bool, actions: &mut Vec<String>, failures: &mut
     }
     // Prune `…\afflux\afflux` and `…\afflux` skeletons (only succeed when empty,
     // so preserved user data on a non-purge uninstall is never touched).
+    // NOTE: `proj.project_path()` is relative (`afflux\afflux`) on Windows —
+    // derive the prune roots from the absolute config/data dirs instead.
     if !dry_run {
-        prune_empty_chain(proj.project_path(), 2);
+        if let Some(parent) = proj.config_dir().parent() {
+            prune_empty_chain(parent, 2);
+        }
+        if let Some(parent) = proj.data_local_dir().parent() {
+            prune_empty_chain(parent, 2);
+        }
     }
 }
 
@@ -1907,15 +1914,23 @@ fn remove_win_nmh_keys_if_owned(paths: &InstallPaths, owned_manifests: &[String]
         let Some(current) = query_reg_value(&key, "/ve") else {
             continue;
         };
-        let cur_norm = fs::canonicalize(&current)
-            .unwrap_or_else(|_| PathBuf::from(&current))
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let matches = owned_lower.iter().any(|o| {
-            let o_norm = fs::canonicalize(o)
-                .unwrap_or_else(|_| PathBuf::from(o))
+        // Install canonicalizes the manifest path, so the registry value
+        // carries a `\\?\` verbatim prefix the manifest paths lack — strip it
+        // on both sides or ownership never matches and the key survives.
+        let strip_verbatim = |s: &str| s.strip_prefix(r"\\?\").unwrap_or(s).to_string();
+        let cur_norm = strip_verbatim(
+            &fs::canonicalize(&current)
+                .unwrap_or_else(|_| PathBuf::from(&current))
                 .to_string_lossy()
-                .to_ascii_lowercase();
+                .to_ascii_lowercase(),
+        );
+        let matches = owned_lower.iter().any(|o| {
+            let o_norm = strip_verbatim(
+                &fs::canonicalize(o)
+                    .unwrap_or_else(|_| PathBuf::from(o))
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            );
             cur_norm == o_norm || cur_norm == *o
         });
         if matches && let Err(e) = run_reg(&["delete", &key, "/f"]) {
@@ -1962,17 +1977,26 @@ fn remove_win_registry_entries_if_owned(paths: &InstallPaths, m: &InstallManifes
 #[cfg(windows)]
 fn schedule_win_self_delete(self_exe: &Path, install_dir: &Path) {
     use std::os::windows::process::CommandExt;
-    let exe = self_exe.to_string_lossy().replace('"', "");
-    let dir = install_dir.to_string_lossy().replace('"', "");
     // The uninstaller exe is still locked while this process (and, in GUI mode,
-    // the wizard window showing the done screen) is alive, so a single del
-    // attempt loses the race. Retry for ~60s: exit unlocks the image, then a
-    // later attempt deletes the exe and finally the (then empty) install dir.
-    let cmd = format!(
-        "ping -n 2 127.0.0.1 >nul & for /L %i in (1,1,60) do (del /f /q \"{exe}\" >nul 2>&1 & rmdir \"{dir}\" >nul 2>&1 & ping -n 2 127.0.0.1 >nul)"
-    );
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", &cmd])
+    // the wizard window showing the done screen) is alive, so deletion must
+    // retry until exit unlocks the image. Paths go through env vars, never
+    // command-line literals: Rust's arg quoting escapes embedded quotes as
+    // `\"`, which cmd then treats as part of the filename (the old scheduled
+    // `del \"...\"` therefore never matched a real file).
+    let script = r"
+for ($i = 0; $i -lt 60; $i++) {
+    Remove-Item -LiteralPath $env:AFFLUX_SELF_EXE -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $env:AFFLUX_INSTALL_DIR -Force -ErrorAction SilentlyContinue
+    if (!(Test-Path -LiteralPath $env:AFFLUX_INSTALL_DIR)) { break }
+    Start-Sleep -Seconds 1
+}
+";
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("AFFLUX_SELF_EXE", self_exe)
+        .env("AFFLUX_INSTALL_DIR", install_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
