@@ -385,6 +385,16 @@ enum DbCmd {
         error_message: Option<String>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    UpdateLinkGrabberRules {
+        id: u64,
+        package_name: String,
+        target_category: Option<String>,
+        target_dir: Option<String>,
+        target_queue_id: Option<u64>,
+        target_priority: Option<i32>,
+        auto_extract: bool,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     SetLinkGrabberSelected {
         ids: Vec<u64>,
         selected: bool,
@@ -961,6 +971,34 @@ impl Database {
                 is_duplicate,
                 duplicate_download_id,
                 error_message,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_link_grabber_rules(
+        &self,
+        id: u64,
+        package_name: String,
+        target_category: Option<String>,
+        target_dir: Option<String>,
+        target_queue_id: Option<u64>,
+        target_priority: Option<i32>,
+        auto_extract: bool,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpdateLinkGrabberRules {
+                id,
+                package_name,
+                target_category,
+                target_dir,
+                target_queue_id,
+                target_priority,
+                auto_extract,
                 reply,
             })
             .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
@@ -1866,6 +1904,38 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
                     error_message.as_deref(),
                 ));
             }
+            DbCmd::UpdateLinkGrabberRules {
+                id,
+                package_name,
+                target_category,
+                target_dir,
+                target_queue_id,
+                target_priority,
+                auto_extract,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE link_grabber_items
+                         SET package_name = ?1, target_category = ?2, target_dir = ?3,
+                             target_queue_id = ?4, target_priority = ?5, auto_extract = ?6,
+                             updated_at_ms = ?7
+                         WHERE id = ?8",
+                        params![
+                            package_name,
+                            target_category,
+                            target_dir,
+                            target_queue_id.map(|v| v as i64),
+                            target_priority,
+                            i64::from(auto_extract),
+                            now_ms(),
+                            id as i64
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
             DbCmd::SetLinkGrabberSelected {
                 ids,
                 selected,
@@ -2082,29 +2152,51 @@ fn exec_update_grabber_probe(
     error_message: Option<&str>,
 ) -> Result<(), CoreError> {
     let ts = now_ms();
-    conn.execute(
-        "UPDATE link_grabber_items
-         SET availability = ?1,
-             total_bytes = COALESCE(?2, total_bytes),
-             mime_type = COALESCE(?3, mime_type),
-             filename = COALESCE(?4, filename),
-             is_duplicate = ?5,
-             duplicate_download_id = ?6,
-             error_message = ?7,
-             updated_at_ms = ?8
-         WHERE id = ?9",
-        params![
-            availability.as_str(),
-            total_bytes.map(|v| v as i64),
-            mime_type,
-            filename,
-            i64::from(is_duplicate),
-            duplicate_download_id.map(|v| v as i64),
-            error_message,
-            ts,
-            id as i64
-        ],
-    )?;
+    if availability == crate::linkgrabber::LinkAvailability::Offline {
+        conn.execute(
+            "UPDATE link_grabber_items
+             SET availability = ?1,
+                 total_bytes = NULL,
+                 mime_type = NULL,
+                 is_duplicate = ?2,
+                 duplicate_download_id = ?3,
+                 error_message = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                availability.as_str(),
+                i64::from(is_duplicate),
+                duplicate_download_id.map(|v| v as i64),
+                error_message,
+                ts,
+                id as i64
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE link_grabber_items
+             SET availability = ?1,
+                 total_bytes = ?2,
+                 mime_type = ?3,
+                 filename = COALESCE(?4, filename),
+                 is_duplicate = ?5,
+                 duplicate_download_id = ?6,
+                 error_message = ?7,
+                 updated_at_ms = ?8
+             WHERE id = ?9",
+            params![
+                availability.as_str(),
+                total_bytes.map(|v| v as i64),
+                mime_type,
+                filename,
+                i64::from(is_duplicate),
+                duplicate_download_id.map(|v| v as i64),
+                error_message,
+                ts,
+                id as i64
+            ],
+        )?;
+    }
     Ok(())
 }
 

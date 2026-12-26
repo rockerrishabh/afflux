@@ -630,6 +630,56 @@ async fn main() {
                                     }
                                 }
                             }
+                            // Auto-extract completed archives belonging to packages with `auto_extract = true`.
+                            if let Some(pkg_id) = rec.package_id
+                                && afflux_core::detect_archive_format(&path).is_some()
+                                && let Ok(pkgs) = eng_post.db().list_packages().await
+                                && let Some(pkg) = pkgs.into_iter().find(|p| p.id == pkg_id)
+                                && pkg.auto_extract
+                                && !pkg.archive_extracted
+                                && let Some(extract_guard) = try_acquire_extraction(id)
+                            {
+                                let eng_ex = eng_post.clone();
+                                let dev_ex = dev_tx.clone();
+                                let archive_path = path.clone();
+                                tokio::spawn(async move {
+                                    let _guard = extract_guard;
+                                    let passwords = load_os_archive_passwords().unwrap_or_default();
+                                    let opts = ExtractArchiveOptions {
+                                        delete_after: false,
+                                        passwords,
+                                        ..ExtractArchiveOptions::default()
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        extract_archive_safe(&archive_path, &opts)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(ex)) => {
+                                            let _ =
+                                                eng_ex.db().mark_package_extracted(pkg_id).await;
+                                            let _ = dev_ex.send(DownloadEvent::Warning {
+                                                id,
+                                                message: format!(
+                                                    "Extracted {} file(s) to {}",
+                                                    ex.extracted_files,
+                                                    ex.output_dir.display()
+                                                ),
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(id, error = %err, "auto-extract failed");
+                                            let _ = dev_ex.send(DownloadEvent::Warning {
+                                                id,
+                                                message: format!("Auto-extract failed: {err}"),
+                                            });
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(id, "auto-extract worker panicked");
+                                        }
+                                    }
+                                });
+                            }
                             // Only fire a queue's post-action once per nonempty -> empty transition.
                             if let Ok(remaining) = eng_post
                                 .db()
@@ -2233,11 +2283,25 @@ async fn process_envelope(
                 }
                 Err(err) => return Some(map_core_err(id, err)),
             };
+            if rec.state != CoreState::Completed {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "download has not completed yet",
+                ));
+            }
             let Some(final_path) = rec.final_path else {
                 return Some(Envelope::response_err(
                     id,
                     ErrorCode::InvalidRequest,
                     "download has not completed yet",
+                ));
+            };
+            let Some(extract_guard) = try_acquire_extraction(download_id) else {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "extraction already in progress for this download",
                 ));
             };
             let passwords = load_os_archive_passwords().unwrap_or_default();
@@ -2253,6 +2317,7 @@ async fn process_envelope(
             let pkg_id = rec.package_id;
             let tx = reply_tx.clone();
             tokio::spawn(async move {
+                let _guard = extract_guard;
                 let archive_pb = PathBuf::from(final_path);
                 let res =
                     tokio::task::spawn_blocking(move || extract_archive_safe(&archive_pb, &opts))
@@ -2269,6 +2334,7 @@ async fn process_envelope(
                                 extracted_files: extracted.extracted_files,
                                 extracted_bytes: extracted.extracted_bytes,
                                 format: format!("{:?}", extracted.format).to_ascii_lowercase(),
+                                delete_warning: extracted.delete_warning,
                             }),
                         )
                     }
@@ -2383,9 +2449,17 @@ async fn process_envelope(
             let tx = reply_tx.clone();
             let eng = engine.clone();
             let mut shut_rx = shutdown_tx.subscribe();
+            let item_meta: std::collections::HashMap<u64, LinkGrabberItemRecord> = eng
+                .db()
+                .list_link_grabber_items()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|it| (it.id, it))
+                .collect();
             tokio::spawn(async move {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
-                tokio::spawn(async move {
+                let shut_watcher = tokio::spawn(async move {
                     while !*shut_rx.borrow() {
                         if shut_rx.changed().await.is_err() {
                             return;
@@ -2394,21 +2468,64 @@ async fn process_envelope(
                     let _ = cancel_tx.send(true);
                 });
                 let outcomes = probe_links_batch(&client, targets, 4, cancel_rx).await;
+                shut_watcher.abort();
+                let rules = eng.db().list_packagizer_rules().await.unwrap_or_default();
                 let count = outcomes.len() as u64;
                 for o in outcomes {
+                    let prev = item_meta.get(&o.id);
+                    // Preserve duplicate status from GrabLinks (or recompute if absent).
+                    let (is_dup, dup_id) = match prev {
+                        Some(p) => (p.is_duplicate, p.duplicate_download_id),
+                        None => (false, None),
+                    };
+                    let eff_filename = o
+                        .filename
+                        .clone()
+                        .or_else(|| prev.map(|p| p.filename.clone()));
                     let _ = eng
                         .db()
                         .update_link_grabber_probe(
                             o.id,
                             o.availability,
                             o.total_bytes,
-                            o.mime_type,
+                            o.mime_type.clone(),
                             o.filename,
-                            false,
-                            None,
+                            is_dup,
+                            dup_id,
                             o.error_message,
                         )
                         .await;
+                    // Re-evaluate Packagizer-lite rules now that MIME type & size are known.
+                    if o.availability == LinkAvailability::Online
+                        && let Some(p) = prev
+                        && let Some(ref fname) = eff_filename
+                    {
+                        let r_out = apply_rules(
+                            &rules,
+                            &PackagizerCandidate {
+                                host: &p.host,
+                                filename: fname,
+                                mime_type: o.mime_type.as_deref(),
+                                size_bytes: o.total_bytes,
+                            },
+                        );
+                        if r_out.matched_rule_name.is_some() {
+                            let pkg_name =
+                                r_out.package_name.unwrap_or_else(|| p.package_name.clone());
+                            let _ = eng
+                                .db()
+                                .update_link_grabber_rules(
+                                    o.id,
+                                    pkg_name,
+                                    r_out.category.or_else(|| p.target_category.clone()),
+                                    r_out.output_dir.or_else(|| p.target_dir.clone()),
+                                    r_out.queue_id.or(p.target_queue_id),
+                                    r_out.priority.or(p.target_priority),
+                                    p.auto_extract || r_out.auto_extract,
+                                )
+                                .await;
+                        }
+                    }
                 }
                 let _ = tx
                     .send(Envelope::response_ok(id, ResponsePayload::Count(count)))
@@ -2423,15 +2540,30 @@ async fn process_envelope(
             }
         }
         Command::RemoveLinkGrabber { ids, offline_only } => {
-            for gid in &ids {
-                engine.evict_grabber_url(*gid);
-            }
+            let evict_ids: Vec<u64> = if offline_only {
+                engine
+                    .db()
+                    .list_link_grabber_items()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|it| it.availability == LinkAvailability::Offline)
+                    .map(|it| it.id)
+                    .collect()
+            } else {
+                ids.clone()
+            };
             match engine
                 .db()
                 .delete_link_grabber_items(ids, offline_only)
                 .await
             {
-                Ok(n) => Some(Envelope::response_ok(id, ResponsePayload::Count(n))),
+                Ok(n) => {
+                    for gid in evict_ids {
+                        engine.evict_grabber_url(gid);
+                    }
+                    Some(Envelope::response_ok(id, ResponsePayload::Count(n)))
+                }
                 Err(err) => Some(map_core_err(id, err)),
             }
         }
@@ -2506,10 +2638,25 @@ async fn process_envelope(
                 ResponsePayload::Count(started_ids.len() as u64),
             ))
         }
-        Command::ClearLinkGrabber => match engine.db().clear_link_grabber().await {
-            Ok(n) => Some(Envelope::response_ok(id, ResponsePayload::Count(n))),
-            Err(err) => Some(map_core_err(id, err)),
-        },
+        Command::ClearLinkGrabber => {
+            let evict_ids: Vec<u64> = engine
+                .db()
+                .list_link_grabber_items()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|it| it.id)
+                .collect();
+            match engine.db().clear_link_grabber().await {
+                Ok(n) => {
+                    for gid in evict_ids {
+                        engine.evict_grabber_url(gid);
+                    }
+                    Some(Envelope::response_ok(id, ResponsePayload::Count(n)))
+                }
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
         Command::ListPackagizerRules => match engine.db().list_packagizer_rules().await {
             Ok(list) => Some(Envelope::response_ok(
                 id,
@@ -3170,6 +3317,29 @@ async fn spawn_tracked_adaptive(
     });
 
     rec_envelope
+}
+
+/// Guards archive extractions per `download_id` so concurrent requests cannot collide.
+struct ExtractionGuard(u64);
+
+fn active_extractions() -> &'static Mutex<std::collections::HashSet<u64>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn try_acquire_extraction(download_id: u64) -> Option<ExtractionGuard> {
+    let mut set = active_extractions().lock().ok()?;
+    set.insert(download_id)
+        .then_some(ExtractionGuard(download_id))
+}
+
+impl Drop for ExtractionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = active_extractions().lock() {
+            set.remove(&self.0);
+        }
+    }
 }
 
 fn map_package(p: PackageRecord) -> PackageInfo {

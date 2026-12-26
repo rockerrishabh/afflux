@@ -70,6 +70,8 @@ pub struct ExtractResult {
     pub extracted_files: usize,
     pub extracted_bytes: u64,
     pub format: ArchiveFormat,
+    #[serde(default)]
+    pub delete_warning: Option<String>,
 }
 
 /// Detects archive format from filename (compound extensions checked first).
@@ -191,10 +193,12 @@ pub fn extract_archive_safe(
                     return Err(e);
                 }
             };
-            extract_external_rar(&validated, archive_path, &stage_canon, &opts.passwords).map(
-                |files| {
-                    budget.extracted_files = files;
-                },
+            extract_external_rar(
+                &validated,
+                archive_path,
+                &stage_canon,
+                &opts.passwords,
+                &mut budget,
             )
         }
     };
@@ -205,15 +209,23 @@ pub fn extract_archive_safe(
     }
 
     let final_dir = publish_staging_dir(parent_dir, &stage_dir, &stem)?;
-    if opts.delete_after {
-        let _ = fs::remove_file(archive_path);
-    }
+    let delete_warning = if opts.delete_after {
+        match fs::remove_file(archive_path) {
+            Ok(()) => None,
+            Err(e) => Some(format!(
+                "extracted successfully, but failed to delete original archive: {e}"
+            )),
+        }
+    } else {
+        None
+    };
 
     Ok(ExtractResult {
         output_dir: final_dir,
         extracted_files: budget.extracted_files,
         extracted_bytes: budget.extracted_bytes,
         format,
+        delete_warning,
     })
 }
 
@@ -360,6 +372,7 @@ fn extract_zip(
             if raw_name == "/" || raw_name == "./" || raw_name.is_empty() {
                 continue;
             }
+            budget.next_entry()?;
             let rel = sanitize_entry_rel_path(&raw_name)?;
             let dest = root_canon.join(rel);
             fs::create_dir_all(&dest)?;
@@ -439,6 +452,7 @@ fn extract_tar<R: Read>(
             if raw_path == "." || raw_path == "./" || raw_path.is_empty() {
                 continue;
             }
+            budget.next_entry()?;
             let rel = sanitize_entry_rel_path(&raw_path)?;
             let dest = root_canon.join(rel);
             fs::create_dir_all(&dest)?;
@@ -474,6 +488,18 @@ fn extract_single_stream<R: Read>(
     copy_with_budget(&mut reader, &dest, budget)
 }
 
+fn clear_dir_contents(dir: &Path) -> Result<(), CoreError> {
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_dir() {
+            fs::remove_dir_all(p)?;
+        } else {
+            fs::remove_file(p)?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_7z(
     archive_path: &Path,
     root_canon: &Path,
@@ -486,6 +512,16 @@ fn extract_7z(
     }
     let mut last_err = None;
     for pw in candidates {
+        clear_dir_contents(root_canon)?;
+        let mut attempt_budget = ExtractBudget {
+            compressed_size: budget.compressed_size,
+            max_bytes: budget.max_bytes.saturating_sub(budget.extracted_bytes),
+            max_ratio: budget.max_ratio,
+            max_entries: budget.max_entries.saturating_sub(budget.extracted_files),
+            extracted_bytes: 0,
+            extracted_files: 0,
+        };
+
         let file = File::open(archive_path)?;
         let mut reader = match sevenz_rust2::ArchiveReader::new(file, pw) {
             Ok(r) => r,
@@ -494,17 +530,34 @@ fn extract_7z(
                 continue;
             }
         };
-        let mut failed_err: Option<CoreError> = None;
+        let mut fatal_err: Option<CoreError> = None;
+        let mut decrypt_err: Option<String> = None;
         let res = reader.for_each_entries(|entry, data| {
             if entry.is_directory() {
                 if !entry.name().is_empty() {
+                    if let Err(e) = attempt_budget.next_entry() {
+                        fatal_err = Some(e);
+                        return Ok(false);
+                    }
                     match sanitize_entry_rel_path(entry.name()) {
                         Ok(rel) => {
                             let dest = root_canon.join(rel);
-                            let _ = fs::create_dir_all(dest);
+                            if let Err(e) = fs::create_dir_all(&dest) {
+                                fatal_err = Some(CoreError::from_io(e));
+                                return Ok(false);
+                            }
+                            match dest.canonicalize() {
+                                Ok(c) if c.starts_with(root_canon) => {}
+                                _ => {
+                                    fatal_err = Some(CoreError::InvalidRequest(
+                                        "7z directory escapes destination root".into(),
+                                    ));
+                                    return Ok(false);
+                                }
+                            }
                         }
                         Err(e) => {
-                            failed_err = Some(e);
+                            fatal_err = Some(e);
                             return Ok(false);
                         }
                     }
@@ -514,30 +567,69 @@ fn extract_7z(
             let rel = match sanitize_entry_rel_path(entry.name()) {
                 Ok(r) => r,
                 Err(e) => {
-                    failed_err = Some(e);
+                    fatal_err = Some(e);
                     return Ok(false);
                 }
             };
-            if let Err(e) = budget.next_entry() {
-                failed_err = Some(e);
+            if let Err(e) = attempt_budget.next_entry() {
+                fatal_err = Some(e);
                 return Ok(false);
             }
             let dest = root_canon.join(rel);
             if let Err(e) = ensure_within_root(root_canon, &dest) {
-                failed_err = Some(e);
+                fatal_err = Some(e);
                 return Ok(false);
             }
-            if let Err(e) = copy_with_budget(data, &dest, budget) {
-                failed_err = Some(e);
+            let mut out = match File::create(&dest) {
+                Ok(f) => f,
+                Err(e) => {
+                    fatal_err = Some(CoreError::from_io(e));
+                    return Ok(false);
+                }
+            };
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                match data.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = attempt_budget.charge(n as u64) {
+                            fatal_err = Some(e);
+                            return Ok(false);
+                        }
+                        if let Err(e) = out.write_all(&buf[..n]) {
+                            fatal_err = Some(CoreError::from_io(e));
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => {
+                        decrypt_err = Some(e.to_string());
+                        return Ok(false);
+                    }
+                }
+            }
+            if let Err(e) = out.flush() {
+                fatal_err = Some(CoreError::from_io(e));
                 return Ok(false);
             }
             Ok(true)
         });
-        if let Some(e) = failed_err {
+        if let Some(e) = fatal_err {
             return Err(e);
         }
+        if let Some(d) = decrypt_err {
+            last_err = Some(d);
+            continue;
+        }
         match res {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                budget.extracted_bytes = budget
+                    .extracted_bytes
+                    .saturating_add(attempt_budget.extracted_bytes);
+                budget.extracted_files = budget
+                    .extracted_files
+                    .saturating_add(attempt_budget.extracted_files);
+                return Ok(());
+            }
             Err(e) => {
                 last_err = Some(e.to_string());
             }
@@ -554,7 +646,8 @@ fn extract_external_rar(
     archive_path: &Path,
     stage_canon: &Path,
     passwords: &[String],
-) -> Result<usize, CoreError> {
+    budget: &mut ExtractBudget,
+) -> Result<(), CoreError> {
     let tool_name = tool
         .file_name()
         .and_then(|s| s.to_str())
@@ -570,34 +663,39 @@ fn extract_external_rar(
     };
     let mut last_status = String::new();
     for pw in pw_candidates {
+        clear_dir_contents(stage_canon)?;
         let mut cmd = Command::new(tool);
-        cmd.stdin(Stdio::null())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if is_unrar {
             cmd.arg("x").arg("-o-").arg("-y");
-            if let Some(p) = pw {
-                cmd.arg(format!("-p{p}"));
-            } else {
+            if pw.is_none() {
                 cmd.arg("-p-");
             }
             cmd.arg(archive_path)
                 .arg(format!("{}/", stage_canon.to_string_lossy()));
         } else {
             cmd.arg("x").arg("-y").arg("-aos");
-            if let Some(p) = pw {
-                cmd.arg(format!("-p{p}"));
-            } else {
-                cmd.arg("-p");
-            }
+            cmd.arg("-p");
             cmd.arg(format!("-o{}", stage_canon.to_string_lossy()))
                 .arg(archive_path);
         }
-        let out = cmd.output().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             CoreError::Internal(format!("failed to invoke external extractor: {e}"))
         })?;
+        if let Some(mut si) = child.stdin.take() {
+            if let Some(p) = pw {
+                let _ = si.write_all(p.as_bytes());
+                let _ = si.write_all(b"\n");
+            }
+            let _ = si.flush();
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| CoreError::Internal(format!("external extractor wait failed: {e}")))?;
         if out.status.success() {
-            return Ok(count_files_recursive(stage_canon));
+            return validate_staged_tree(stage_canon, stage_canon, budget);
         }
         last_status = format!(
             "exit {}: {}",
@@ -610,20 +708,37 @@ fn extract_external_rar(
     )))
 }
 
-fn count_files_recursive(dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            count += count_files_recursive(&p);
+fn validate_staged_tree(
+    root_canon: &Path,
+    dir: &Path,
+    budget: &mut ExtractBudget,
+) -> Result<(), CoreError> {
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidRequest(
+                "external extractor produced symlink (refused)".into(),
+            ));
+        }
+        let rel = path
+            .strip_prefix(root_canon)
+            .map_err(|_| CoreError::InvalidRequest("entry escaped staging directory".into()))?;
+        let _ = sanitize_entry_rel_path(&rel.to_string_lossy())?;
+        if meta.is_dir() {
+            budget.next_entry()?;
+            validate_staged_tree(root_canon, &path, budget)?;
+        } else if meta.is_file() {
+            budget.next_entry()?;
+            budget.charge(meta.len())?;
         } else {
-            count += 1;
+            return Err(CoreError::InvalidRequest(
+                "external extractor produced unsupported special file (refused)".into(),
+            ));
         }
     }
-    count
+    Ok(())
 }
 
 fn publish_staging_dir(
@@ -786,6 +901,27 @@ mod tests {
             tw.finish().unwrap();
         }
         assert!(extract_archive_safe(&tar_path, &ExtractArchiveOptions::default()).is_err());
+    }
+
+    #[test]
+    fn directory_heavy_zip_hits_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("dirs.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..5 {
+                zw.add_directory(format!("d{i}/"), opts).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let tight = ExtractArchiveOptions {
+            max_entries: 3,
+            ..ExtractArchiveOptions::default()
+        };
+        let err = extract_archive_safe(&zip_path, &tight).unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::InvalidRequest);
     }
 
     #[test]

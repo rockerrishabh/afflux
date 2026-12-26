@@ -620,6 +620,8 @@ pub struct ArchiveExtractResultInfo {
     pub extracted_files: usize,
     pub extracted_bytes: u64,
     pub format: String,
+    #[serde(default)]
+    pub delete_warning: Option<String>,
 }
 
 /// Runtime status reported by `affluxd` to trusted desktop/CLI clients.

@@ -239,7 +239,8 @@ enum RuleAction {
 #[derive(Debug, Subcommand)]
 enum ArchivePasswordAction {
     Status,
-    Set { passwords: Vec<String> },
+    /// Read archive passwords line-by-line from stdin (never passed via argv/command history).
+    Set,
     Clear,
 }
 
@@ -888,7 +889,22 @@ async fn main() {
         },
         Cmd::ArchivePasswords { action } => match action {
             ArchivePasswordAction::Status => Command::GetArchivePasswordStatus,
-            ArchivePasswordAction::Set { passwords } => Command::SetArchivePasswords { passwords },
+            ArchivePasswordAction::Set => {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let passwords: Vec<String> = stdin
+                    .lock()
+                    .lines()
+                    .map_while(Result::ok)
+                    .map(|l| l.trim_end_matches(['\r', '\n']).to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if passwords.is_empty() {
+                    eprintln!("no passwords provided on stdin (pipe one password per line)");
+                    std::process::exit(2);
+                }
+                Command::SetArchivePasswords { passwords }
+            }
             ArchivePasswordAction::Clear => Command::ClearArchivePasswords,
         },
         Cmd::Shutdown => Command::Shutdown,
