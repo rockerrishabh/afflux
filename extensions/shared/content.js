@@ -1,10 +1,12 @@
-// Afflux content script (Ch. 10):
-//   1. Floating IDM-style "Download with Afflux" overlay on HTML5 <video> elements.
+// Afflux content script (Ch. 10 / Signal Mint):
+//   1. Floating Signal Mint "Download with Afflux" overlay on HTML5 <video> elements
+//      (including compact "Afflux · iframe" badge inside embedded players).
 //      Rendered inside a closed Shadow DOM so page styles/scripts cannot interfere.
-//   2. On-demand link collector for the popup's "Grab all links" batch handoff.
+//   2. Alt+Click direct link capture (respects toggle & subdomain bypass rules).
+//   3. On-demand link collector for the popup's "Grab all links" batch handoff.
 //
 // Zero innerHTML, zero cookies/secrets touched, respects extension enabled toggle
-// and per-site bypassHosts.
+// and per-site bypassRules.
 "use strict";
 
 (() => {
@@ -17,8 +19,16 @@
   const MIN_VIDEO_WIDTH = 200;
   const MIN_VIDEO_HEIGHT = 120;
   const MAX_COLLECTED_LINKS = 500;
+  const IS_IFRAME = (() => {
+    try {
+      return window.top !== window.self;
+    } catch {
+      return true;
+    }
+  })();
 
   let overlayEnabled = true;
+  let altClickEnabled = true;
   let dismissedForPage = false;
   let activeVideo = null;
   let hostEl = null;
@@ -145,14 +155,14 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        background: rgba(17, 19, 24, 0.92);
-        color: #f3f4f6;
-        border: 1px solid rgba(59, 130, 246, 0.65);
-        border-radius: 6px;
-        padding: 5px 8px;
+        background: rgba(16, 22, 29, 0.94);
+        color: #eef5f8;
+        border: 1px solid rgba(93, 228, 199, 0.65);
+        border-radius: 999px;
+        padding: 4px 10px;
         font: 600 12px/1.2 system-ui, -apple-system, sans-serif;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-        backdrop-filter: blur(6px);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+        backdrop-filter: blur(8px);
       }
       button {
         background: transparent;
@@ -162,15 +172,27 @@
         cursor: pointer;
         padding: 0;
       }
-      .dl:hover { color: #60a5fa; }
+      .dl {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #5de4c7;
+        display: inline-block;
+      }
+      .dl:hover { color: #5de4c7; }
       .dl:disabled { opacity: 0.6; cursor: default; }
       .close {
-        font-size: 14px;
+        font-size: 13px;
         opacity: 0.7;
-        padding-left: 4px;
-        border-left: 1px solid rgba(255, 255, 255, 0.18);
+        padding-left: 6px;
+        border-left: 1px solid rgba(255, 255, 255, 0.16);
       }
-      .close:hover { opacity: 1; }
+      .close:hover { opacity: 1; color: #f87171; }
     `;
 
     const pill = document.createElement("div");
@@ -179,7 +201,18 @@
     actionBtn = document.createElement("button");
     actionBtn.type = "button";
     actionBtn.className = "dl";
-    actionBtn.textContent = "↓ Download with Afflux";
+    const defaultLabel = IS_IFRAME ? "Afflux · iframe" : "Download with Afflux";
+    const resetLabel = () => {
+      if (!actionBtn) return;
+      actionBtn.replaceChildren();
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const txt = document.createTextNode(defaultLabel);
+      actionBtn.append(dot, txt);
+      actionBtn.disabled = false;
+    };
+    resetLabel();
+
     actionBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
       ev.preventDefault();
@@ -194,19 +227,14 @@
           pageUrl: location.href,
         });
         if (res && res.ok) {
-          actionBtn.textContent = res.mode === "media" ? "Sent page to Afflux" : "Queued in Afflux";
+          actionBtn.textContent = res.mode === "media" ? "Sent to Afflux" : "Queued in Afflux";
         } else {
           actionBtn.textContent = (res && res.message) || "Afflux unavailable";
         }
       } catch {
         actionBtn.textContent = "Afflux unavailable";
       }
-      setTimeout(() => {
-        if (actionBtn) {
-          actionBtn.disabled = false;
-          actionBtn.textContent = "↓ Download with Afflux";
-        }
-      }, 2200);
+      setTimeout(resetLabel, 2200);
     });
 
     const closeBtn = document.createElement("button");
@@ -299,13 +327,38 @@
       if (p && typeof p.then === "function") {
         p.then((cfg) => {
           overlayEnabled = !(cfg && cfg.enabled === false);
+          altClickEnabled = !(cfg && cfg.altClickEnabled === false);
           if (!overlayEnabled) hideOverlay();
         }).catch(() => {});
       }
     } catch {
       overlayEnabled = false;
+      altClickEnabled = false;
     }
   }
+
+  // Alt+Click direct link capture (only on trusted user clicks to http/https links).
+  document.addEventListener(
+    "click",
+    (ev) => {
+      if (!altClickEnabled || !ev.isTrusted || !ev.altKey || ev.button !== 0) return;
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      const anchor = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+      if (!anchor) return;
+      const parsed = sanitizeHttpUrl(anchor.getAttribute("href"));
+      if (!parsed) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      void api.runtime
+        .sendMessage({
+          type: "afflux:altClickLink",
+          url: parsed.href,
+          referer: location.href,
+        })
+        .catch(() => {});
+    },
+    true,
+  );
 
   window.addEventListener(
     "scroll",
@@ -325,7 +378,13 @@
   if (api.storage && api.storage.onChanged) {
     api.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
-      if ("afflux_enabled" in changes || "afflux_bypass_hosts" in changes) {
+      if (
+        "afflux_enabled" in changes ||
+        "afflux_bypass_hosts" in changes ||
+        "afflux_bypass_rules" in changes ||
+        "afflux_overlay_enabled" in changes ||
+        "afflux_alt_click_enabled" in changes
+      ) {
         refreshConfig();
       }
     });

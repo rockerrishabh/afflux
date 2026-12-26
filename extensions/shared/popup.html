@@ -7,42 +7,71 @@
     <title>Afflux</title>
   </head>
   <body>
-    <header>
-      <h1>Afflux</h1>
-      <span id="status" class="status disconnected">connecting…</span>
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="" width="20" height="20" />
+        <h1>Afflux</h1>
+      </div>
+      <div class="topbar-right">
+        <span id="status" class="status-pill disconnected">Connecting…</span>
+        <button id="open-options-top" type="button" class="icon-btn" title="Open Options &amp; Diagnostics">↗</button>
+      </div>
     </header>
 
-    <label class="toggle">
-      <input type="checkbox" id="enabled" checked />
-      Intercept downloads
-    </label>
-
-    <section class="bypass">
-      <div class="bypass-current">
-        <span id="current-host"></span>
-        <button id="add-bypass" type="button">Bypass this site</button>
+    <section id="disconnected-card" class="alert-card" hidden>
+      <div class="alert-title">Desktop connection unavailable</div>
+      <p id="disconnected-msg" class="alert-body">affluxd is not responding. Make sure Afflux is running and Native Messaging is registered.</p>
+      <div class="alert-actions">
+        <button id="reconnect-btn" type="button" class="btn-primary">Reconnect Native Messaging</button>
+        <button id="open-diagnostics-btn" type="button" class="btn-ghost">Open diagnostics</button>
       </div>
-      <ul id="bypass-list"></ul>
     </section>
 
-    <section id="media-handoff" class="media-handoff" hidden>
-      <button id="send-media" type="button" title="Sends this page to Afflux (requires yt-dlp sidecar)">Send YouTube page to Afflux</button>
-      <p id="media-status" class="media-status" hidden></p>
+    <section class="panel controls-panel">
+      <div class="row-between">
+        <label class="toggle">
+          <input type="checkbox" id="enabled" checked />
+          <span>Intercept downloads</span>
+        </label>
+        <span class="hint-pill" title="Hold Alt and click any link to send it straight to Afflux">Alt+Click</span>
+      </div>
+
+      <div class="bypass-block">
+        <div class="row-between bypass-current">
+          <div class="host-meta">
+            <span id="current-host" class="host-name"></span>
+            <span id="bypass-scope-label" class="muted-small">Includes subdomains</span>
+          </div>
+          <button id="add-bypass" type="button" class="btn-secondary">Bypass this site</button>
+        </div>
+        <ul id="bypass-list"></ul>
+      </div>
+    </section>
+
+    <section id="media-handoff" class="panel media-handoff" hidden>
+      <div class="row-between">
+        <div>
+          <div class="section-title">YouTube / Media Handoff</div>
+          <div id="media-handoff-sub" class="muted-small">Requires yt-dlp sidecar in Afflux desktop</div>
+        </div>
+        <button id="send-media" type="button" class="btn-primary">Send page</button>
+      </div>
+      <p id="media-status" class="status-note" hidden></p>
     </section>
 
     <section id="sniffer-section" class="panel" hidden>
       <div class="panel-header">
-        <h2>Detected media <span id="media-count" class="badge">0</span></h2>
+        <h2>Detected Media <span id="media-count" class="badge">0</span></h2>
         <button id="clear-media" type="button" class="link-btn">Clear</button>
       </div>
       <ul id="media-list"></ul>
-      <p id="sniffer-status" class="media-status" hidden></p>
+      <p id="sniffer-status" class="status-note" hidden></p>
     </section>
 
     <section class="panel">
       <div class="panel-header">
-        <h2>Page links</h2>
-        <button id="grab-links" type="button">Grab all links</button>
+        <h2>Page Links</h2>
+        <button id="grab-links" type="button" class="btn-secondary btn-sm">Grab all links</button>
       </div>
       <div id="batch-panel" hidden>
         <div class="filter-row" id="link-filters">
@@ -53,25 +82,36 @@
           <button type="button" data-cat="image" class="chip">Images</button>
         </div>
         <div class="batch-actions">
-          <button id="select-all-links" type="button" class="link-btn">Select page</button>
-          <button id="clear-links" type="button" class="link-btn">Clear</button>
-          <button id="send-selected-links" type="button" disabled>Send selected (0)</button>
+          <div class="batch-left">
+            <button id="select-all-links" type="button" class="link-btn">Select page</button>
+            <button id="clear-links" type="button" class="link-btn">Clear</button>
+          </div>
+          <button id="send-selected-links" type="button" class="btn-primary btn-sm" disabled>Send selected (0)</button>
         </div>
-        <div id="links-pager" class="batch-actions" hidden>
+        <div id="links-pager" class="batch-actions pager" hidden>
           <button id="links-prev" type="button" class="link-btn">← Prev</button>
-          <span id="links-page-info" class="download-meta"></span>
+          <span id="links-page-info" class="muted-small"></span>
           <button id="links-next" type="button" class="link-btn">Next →</button>
         </div>
         <ul id="links-list"></ul>
-        <p id="batch-status" class="media-status" hidden></p>
+        <p id="batch-status" class="status-note" hidden></p>
       </div>
     </section>
 
-    <section>
-      <h2>Downloads</h2>
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Recent Downloads</h2>
+        <span id="dl-count" class="muted-small">0</span>
+      </div>
       <p id="empty" class="empty">No downloads yet.</p>
       <ul id="downloads"></ul>
+      <p id="dl-action-status" class="status-note" hidden></p>
     </section>
+
+    <footer class="footer">
+      <span id="footer-meta" class="muted-small">Native messaging · v0.3.0</span>
+      <button id="open-options-footer" type="button" class="link-btn">Options ↗</button>
+    </footer>
 
     <script src="popup.js"></script>
   </body>

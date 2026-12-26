@@ -4,8 +4,15 @@ const api = globalThis.browser || globalThis.chrome;
 
 const els = {
   status: document.getElementById("status"),
+  openOptionsTop: document.getElementById("open-options-top"),
+  openOptionsFooter: document.getElementById("open-options-footer"),
+  disconnectedCard: document.getElementById("disconnected-card"),
+  disconnectedMsg: document.getElementById("disconnected-msg"),
+  reconnectBtn: document.getElementById("reconnect-btn"),
+  openDiagnosticsBtn: document.getElementById("open-diagnostics-btn"),
   enabled: document.getElementById("enabled"),
   currentHost: document.getElementById("current-host"),
+  bypassScopeLabel: document.getElementById("bypass-scope-label"),
   addBypass: document.getElementById("add-bypass"),
   bypassList: document.getElementById("bypass-list"),
   mediaHandoff: document.getElementById("media-handoff"),
@@ -28,19 +35,31 @@ const els = {
   linksPageInfo: document.getElementById("links-page-info"),
   linksList: document.getElementById("links-list"),
   batchStatus: document.getElementById("batch-status"),
+  dlCount: document.getElementById("dl-count"),
   empty: document.getElementById("empty"),
   downloads: document.getElementById("downloads"),
+  dlActionStatus: document.getElementById("dl-action-status"),
+  footerMeta: document.getElementById("footer-meta"),
 };
 
 let currentHostname = null;
 let currentTabUrl = null;
 let currentTabId = null;
+let isConnected = false;
 const LINKS_PAGE_SIZE = 100;
 const MAX_BATCH_SUBMIT = 100;
 let grabbedLinks = [];
 let activeCategory = "all";
 let currentLinksPage = 0;
 const selectedUrls = new Set();
+
+function openOptions(hash = "") {
+  if (api.tabs && api.tabs.create && api.runtime && api.runtime.getURL) {
+    void api.tabs.create({ url: api.runtime.getURL(`options.html${hash}`) });
+  } else if (api.runtime && api.runtime.openOptionsPage) {
+    void api.runtime.openOptionsPage();
+  }
+}
 
 function isYouTubePageUrl(raw) {
   try {
@@ -97,7 +116,8 @@ function renderMedia(items) {
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = "Send";
+    btn.className = "btn-primary btn-sm";
+    btn.textContent = "Download";
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       els.snifferStatus.hidden = false;
@@ -141,7 +161,7 @@ function updateSelectedCount() {
   const n = selectedUrls.size;
   els.sendSelectedLinks.textContent =
     n > MAX_BATCH_SUBMIT
-      ? `Send next ${MAX_BATCH_SUBMIT} (${n} selected)`
+      ? `Send next ${MAX_BATCH_SUBMIT} (${n})`
       : `Send selected (${n})`;
   els.sendSelectedLinks.disabled = n === 0;
 }
@@ -184,17 +204,40 @@ function renderLinks() {
   updateSelectedCount();
 }
 
+async function runDownloadAction(op, id, label) {
+  els.dlActionStatus.hidden = false;
+  els.dlActionStatus.textContent = `${label} #${id}…`;
+  try {
+    const res = await api.runtime.sendMessage({ type: op, id });
+    if (res && res.ok) {
+      els.dlActionStatus.textContent = `${label} requested for #${id}.`;
+      void refresh();
+    } else {
+      els.dlActionStatus.textContent = (res && res.message) || `${label} failed.`;
+    }
+  } catch {
+    els.dlActionStatus.textContent = "Could not reach Afflux daemon.";
+  }
+}
+
 function renderDownloads(rows) {
   els.downloads.replaceChildren();
+  els.dlCount.textContent = String(rows.length);
   els.empty.style.display = rows.length ? "none" : "";
-  for (const row of rows) {
+  for (const row of rows.slice(0, 12)) {
     const li = document.createElement("li");
     li.className = "download";
 
+    const top = document.createElement("div");
+    top.className = "download-top";
     const title = document.createElement("div");
     title.className = "download-title";
     title.textContent = row.filename || "download";
-    li.appendChild(title);
+    const idTag = document.createElement("span");
+    idTag.className = "download-id";
+    idTag.textContent = `#${row.id}`;
+    top.append(title, idTag);
+    li.appendChild(top);
 
     const meta = document.createElement("div");
     meta.className = "download-meta";
@@ -208,7 +251,7 @@ function renderDownloads(rows) {
     if (row.state === "downloading" && row.speed_bps > 0) {
       metaText += ` · ${formatBytes(row.speed_bps)}/s`;
     }
-    if (row.error_code) metaText += ` · error: ${row.error_code}`;
+    if (row.error_code) metaText += ` · ${row.error_code}`;
     meta.textContent = metaText;
     li.appendChild(meta);
 
@@ -216,37 +259,89 @@ function renderDownloads(rows) {
       const bar = document.createElement("div");
       bar.className = "progress";
       const fill = document.createElement("div");
-      fill.className = "progress-fill";
+      fill.className = row.state === "failed" || row.state === "remote_changed"
+        ? "progress-fill failed"
+        : "progress-fill";
       fill.style.width = `${Math.min(100, (100 * row.downloaded_bytes) / row.total_bytes)}%`;
       bar.appendChild(fill);
       li.appendChild(bar);
+    }
+
+    const canPause = row.state === "downloading" || row.state === "queued" || row.state === "probing";
+    const canResume = row.state === "paused" || row.state === "failed";
+    const canCancel = row.state !== "completed" && row.state !== "canceled";
+    if (canPause || canResume || canCancel) {
+      const actions = document.createElement("div");
+      actions.className = "download-actions";
+      if (canPause) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-secondary btn-sm";
+        b.textContent = "Pause";
+        b.disabled = !isConnected;
+        b.addEventListener("click", () => void runDownloadAction("afflux:pauseDownload", row.id, "Pause"));
+        actions.appendChild(b);
+      }
+      if (canResume) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-secondary btn-sm";
+        b.textContent = "Resume";
+        b.disabled = !isConnected;
+        b.addEventListener("click", () => void runDownloadAction("afflux:resumeDownload", row.id, "Resume"));
+        actions.appendChild(b);
+      }
+      if (canCancel) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-danger-ghost";
+        b.textContent = "Cancel";
+        b.disabled = !isConnected;
+        b.addEventListener("click", () => void runDownloadAction("afflux:cancelDownload", row.id, "Cancel"));
+        actions.appendChild(b);
+      }
+      li.appendChild(actions);
     }
 
     els.downloads.appendChild(li);
   }
 }
 
-function renderBypass(hosts) {
+function renderBypass(bypassRules, fallbackHosts) {
   els.bypassList.replaceChildren();
-  for (const host of [...hosts].sort()) {
+  const rules = Array.isArray(bypassRules) && bypassRules.length > 0
+    ? bypassRules
+    : (fallbackHosts || []).map((host) => ({ host, includeSubdomains: true }));
+  const sorted = [...rules].sort((a, b) => a.host.localeCompare(b.host));
+  for (const rule of sorted) {
     const li = document.createElement("li");
+    const label = document.createElement("div");
+    label.className = "bypass-label";
     const name = document.createElement("span");
-    name.textContent = host;
+    name.textContent = rule.host;
+    const scope = document.createElement("span");
+    scope.className = "muted-small";
+    scope.textContent = rule.includeSubdomains !== false ? "Subdomains included" : "Host only";
+    label.append(name, scope);
+
     const remove = document.createElement("button");
     remove.type = "button";
+    remove.className = "btn-danger-ghost";
     remove.textContent = "Remove";
     remove.addEventListener("click", async () => {
       const res = await api.runtime.sendMessage({
         type: "afflux:removeBypass",
-        host,
+        host: rule.host,
       });
-      if (res) renderBypass(res.bypassHosts || []);
+      if (res) renderBypass(res.bypassRules, res.bypassHosts);
       void refresh();
     });
-    li.append(name, remove);
+    li.append(label, remove);
     els.bypassList.appendChild(li);
   }
-  els.addBypass.disabled = !currentHostname || hosts.includes(currentHostname);
+  const already = sorted.some((r) => r.host === currentHostname);
+  els.addBypass.disabled = !currentHostname || already;
+  els.bypassScopeLabel.textContent = already ? "Bypassed (subdomains rule active)" : "Includes subdomains";
 }
 
 async function refreshMedia() {
@@ -262,6 +357,26 @@ async function refreshMedia() {
   }
 }
 
+async function loadPreGrabbed() {
+  if (currentTabId === null) return;
+  try {
+    const res = await api.runtime.sendMessage({
+      type: "afflux:getGrabbedLinks",
+      tabId: currentTabId,
+    });
+    if (res && Array.isArray(res.links) && res.links.length > 0) {
+      grabbedLinks = res.links;
+      els.batchPanel.hidden = false;
+      els.batchStatus.hidden = false;
+      els.batchStatus.textContent = `Loaded ${grabbedLinks.length} links from context menu.`;
+      renderLinks();
+      await api.runtime.sendMessage({ type: "afflux:clearGrabbedLinks" });
+    }
+  } catch {
+    // Ignore session error.
+  }
+}
+
 async function refresh() {
   let state;
   try {
@@ -270,16 +385,46 @@ async function refresh() {
     state = null;
   }
   if (!state) {
-    els.status.textContent = "unavailable";
-    els.status.className = "status disconnected";
+    isConnected = false;
+    els.status.textContent = "Disconnected";
+    els.status.className = "status-pill disconnected";
+    els.disconnectedCard.hidden = false;
     return;
   }
-  els.status.textContent = state.connected ? "connected" : "daemon unreachable";
-  els.status.className = `status ${state.connected ? "connected-state" : "disconnected"}`;
+  isConnected = !!state.connected;
+  els.status.textContent = isConnected ? "Connected" : "Disconnected";
+  els.status.className = `status-pill ${isConnected ? "connected-state" : "disconnected"}`;
+  els.disconnectedCard.hidden = isConnected;
   els.enabled.checked = state.enabled !== false;
-  renderBypass(state.bypassHosts || []);
+  if (state.extensionVersion && state.protocolVersion) {
+    els.footerMeta.textContent = `Native messaging · IPC v${state.protocolVersion} · v${state.extensionVersion}`;
+  }
+  renderBypass(state.bypassRules, state.bypassHosts);
   renderDownloads(state.downloads || []);
 }
+
+els.openOptionsTop.addEventListener("click", () => openOptions("#connection"));
+els.openOptionsFooter.addEventListener("click", () => openOptions(""));
+els.openDiagnosticsBtn.addEventListener("click", () => openOptions("#connection"));
+
+els.reconnectBtn.addEventListener("click", async () => {
+  els.reconnectBtn.disabled = true;
+  els.disconnectedMsg.textContent = "Reconnecting to Native Messaging Host…";
+  try {
+    const res = await api.runtime.sendMessage({ type: "afflux:reconnect" });
+    if (res && res.connected) {
+      els.disconnectedMsg.textContent = "Connected.";
+    } else {
+      els.disconnectedMsg.textContent =
+        (res && res.message) || "affluxd is not responding. Check Options → Connection.";
+    }
+  } catch {
+    els.disconnectedMsg.textContent = "Failed to reach extension background worker.";
+  } finally {
+    els.reconnectBtn.disabled = false;
+    void refresh();
+  }
+});
 
 els.enabled.addEventListener("change", async () => {
   await api.runtime.sendMessage({
@@ -293,8 +438,9 @@ els.addBypass.addEventListener("click", async () => {
   const res = await api.runtime.sendMessage({
     type: "afflux:addBypass",
     host: currentHostname,
+    includeSubdomains: true,
   });
-  if (res) renderBypass(res.bypassHosts || []);
+  if (res) renderBypass(res.bypassRules, res.bypassHosts);
 });
 
 els.clearMedia.addEventListener("click", async () => {
@@ -418,7 +564,8 @@ els.sendMedia.addEventListener("click", async () => {
       url: currentTabUrl,
     });
     if (res && res.ok) {
-      els.mediaStatus.textContent = "Sent to Afflux.";
+      els.mediaStatus.textContent = "Sent page to Afflux — extracting metadata…";
+      void refresh();
     } else {
       els.mediaStatus.textContent =
         (res && res.message) || "Media extractor is not available yet.";
@@ -453,8 +600,8 @@ api.runtime.onMessage.addListener((msg) => {
     currentTabUrl = null;
     currentHostname = null;
   }
-  els.currentHost.textContent = currentHostname || "";
+  els.currentHost.textContent = currentHostname || "No active web page";
   els.addBypass.disabled = !currentHostname;
   els.mediaHandoff.hidden = !currentTabUrl || !isYouTubePageUrl(currentTabUrl);
-  await Promise.all([refresh(), refreshMedia()]);
+  await Promise.all([refresh(), refreshMedia(), loadPreGrabbed()]);
 })();

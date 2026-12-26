@@ -744,8 +744,10 @@ pub struct MediaInfoView {
 }
 
 /// Strict allowlist of commands that `afflux-nmh` (browser extension host) may relay.
-/// Privileged commands (`Shutdown`, `RefreshDownloadUrl`, future settings/post-download
-/// actions) are rejected at the NMH boundary.
+/// Privileged commands (`Shutdown`, `RefreshDownloadUrl`, settings, post-download
+/// actions, bulk controls) are rejected at the NMH boundary. Single-item ID-only
+/// `PauseDownload`, `ResumeDownload`, and `CancelDownload` are permitted so the
+/// browser popup can control individual transfers without exposing paths or secrets.
 pub fn is_allowed_for_nmh(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -755,6 +757,9 @@ pub fn is_allowed_for_nmh(cmd: &Command) -> bool {
             | Command::EnqueueMedia(_)
             | Command::GetDownload { .. }
             | Command::ListDownloads(_)
+            | Command::PauseDownload { .. }
+            | Command::ResumeDownload { .. }
+            | Command::CancelDownload { .. }
             | Command::SubscribeEvents
     )
 }
@@ -1344,8 +1349,9 @@ mod tests {
         assert!(!is_allowed_for_nmh(&Command::ClearArchivePasswords));
         assert!(!is_allowed_for_nmh(&Command::PauseAll));
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
-        assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
-        assert!(!is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
+        assert!(is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));
+        assert!(is_allowed_for_nmh(&Command::ResumeDownload { id: 1 }));
+        assert!(is_allowed_for_nmh(&Command::CancelDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::ListQueues));
         assert!(!is_allowed_for_nmh(&Command::DeleteQueue { id: 2 }));
         assert!(!is_allowed_for_nmh(&Command::MoveToQueue {
@@ -1369,7 +1375,6 @@ mod tests {
             id: 1,
             delete_file: true
         }));
-        assert!(!is_allowed_for_nmh(&Command::CancelDownload { id: 1 }));
         assert!(!is_allowed_for_nmh(&Command::RefreshDownloadUrl(
             RefreshDownloadUrlRequest {
                 id: 1,

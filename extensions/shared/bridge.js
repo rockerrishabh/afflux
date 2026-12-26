@@ -190,6 +190,38 @@ class AffluxNativeBridge {
     return this.request({ op: "get_download", id }, timeoutMs);
   }
 
+  #assertDownloadId(id) {
+    const n = Number(id);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new Error("Invalid download id");
+    }
+    return n;
+  }
+
+  pauseDownload(id) {
+    return this.request({ op: "pause_download", id: this.#assertDownloadId(id) }, 10000);
+  }
+
+  resumeDownload(id) {
+    return this.request({ op: "resume_download", id: this.#assertDownloadId(id) }, 10000);
+  }
+
+  cancelDownload(id) {
+    return this.request({ op: "cancel_download", id: this.#assertDownloadId(id) }, 10000);
+  }
+
+  disconnect() {
+    const port = this.port;
+    if (!port) return;
+    this.port = null;
+    this.ready = null;
+    try {
+      port.disconnect();
+    } catch {
+      // Already gone.
+    }
+  }
+
   async listAllDownloads(pageLimit = 50, maxItems = 500) {
     const all = [];
     let cursor = null;
@@ -210,3 +242,4 @@ class AffluxNativeBridge {
 
 globalThis.AffluxNativeBridge = AffluxNativeBridge;
 globalThis.AFFLUX_PROTOCOL_VERSION = AFFLUX_PROTOCOL_VERSION;
+globalThis.AFFLUX_EXTENSION_VERSION = AFFLUX_EXTENSION_VERSION;

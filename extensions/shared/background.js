@@ -11,6 +11,17 @@
 
 const AFFLUX_STORAGE_ENABLED = "afflux_enabled";
 const AFFLUX_STORAGE_BYPASS = "afflux_bypass_hosts";
+const AFFLUX_STORAGE_BYPASS_RULES = "afflux_bypass_rules";
+const AFFLUX_STORAGE_OVERLAY = "afflux_overlay_enabled";
+const AFFLUX_STORAGE_ALT_CLICK = "afflux_alt_click_enabled";
+const AFFLUX_STORAGE_INTERCEPT_RULES = "afflux_intercept_rules";
+const SESSION_GRABBED_KEY = "afflux_grabbed_links";
+const DEFAULT_INTERCEPT_RULES = {
+  mimeEnabled: true,
+  mimeTypes: ["application/zip", "application/x-7z-compressed", "application/octet-stream"],
+  extEnabled: true,
+  extensions: ["iso", "7z", "mkv", "zip", "tar", "gz", "xz", "exe", "msi", "deb", "appimage"],
+};
 const MAX_MEDIA_PER_TAB = 50;
 const MIN_DIRECT_MEDIA_BYTES = 32 * 1024;
 const MAX_BATCH_LINKS = 100;
@@ -178,17 +189,75 @@ function classifyMediaResponse(details) {
   };
 }
 
+function normalizeBypassHost(raw) {
+  let s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.includes("://")) {
+    try {
+      s = new URL(s).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  s = s.replace(/^\*\./, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
+  if (!s || /\s/.test(s)) return "";
+  return s;
+}
+
+function isHostMatchedByRule(host, rule) {
+  if (!host || !rule || !rule.host) return false;
+  const h = host.toLowerCase();
+  const target = rule.host.toLowerCase();
+  if (h === target) return true;
+  return rule.includeSubdomains !== false && h.endsWith(`.${target}`);
+}
+
+function isHostBypassedByRules(host, rulesMap) {
+  if (!host) return false;
+  for (const rule of rulesMap.values()) {
+    if (isHostMatchedByRule(host, rule)) return true;
+  }
+  return false;
+}
+
+function cloneDefaultInterceptRules() {
+  return {
+    mimeEnabled: DEFAULT_INTERCEPT_RULES.mimeEnabled,
+    mimeTypes: [...DEFAULT_INTERCEPT_RULES.mimeTypes],
+    extEnabled: DEFAULT_INTERCEPT_RULES.extEnabled,
+    extensions: [...DEFAULT_INTERCEPT_RULES.extensions],
+  };
+}
+
+function normalizeInterceptRules(raw) {
+  if (!raw || typeof raw !== "object") return cloneDefaultInterceptRules();
+  const normList = (arr, fallback, stripDot) => {
+    if (!Array.isArray(arr)) return [...fallback];
+    return [...new Set(arr.map((v) => String(v || "").trim().toLowerCase().replace(stripDot ? /^\./ : /^$/, "")).filter(Boolean))].slice(0, 64);
+  };
+  return {
+    mimeEnabled: raw.mimeEnabled !== false,
+    mimeTypes: normList(raw.mimeTypes, DEFAULT_INTERCEPT_RULES.mimeTypes, false),
+    extEnabled: raw.extEnabled !== false,
+    extensions: normList(raw.extensions, DEFAULT_INTERCEPT_RULES.extensions, true),
+  };
+}
+
 const SESSION_MEDIA_KEY = "afflux_media_by_tab";
 const CONTENT_SCRIPT_ALLOWED_OPS = new Set([
   "afflux:getContentConfig",
   "afflux:enqueueOverlayVideo",
+  "afflux:altClickLink",
 ]);
 
 class AffluxBackgroundImpl {
   api = null;
   bridge = null;
   enabled = true;
-  bypassHosts = new Set();
+  overlayEnabled = true;
+  altClickEnabled = true;
+  bypassRules = new Map(); // host -> { host, includeSubdomains }
+  interceptRules = cloneDefaultInterceptRules();
   downloads = new Map();
   mediaByTab = new Map();
   tabHosts = new Map();
@@ -210,10 +279,23 @@ class AffluxBackgroundImpl {
       if (AFFLUX_STORAGE_ENABLED in changes) {
         this.enabled = changes[AFFLUX_STORAGE_ENABLED].newValue !== false;
       }
-      if (AFFLUX_STORAGE_BYPASS in changes) {
-        this.bypassHosts = new Set(changes[AFFLUX_STORAGE_BYPASS].newValue || []);
+      if (AFFLUX_STORAGE_OVERLAY in changes) {
+        this.overlayEnabled = changes[AFFLUX_STORAGE_OVERLAY].newValue !== false;
+      }
+      if (AFFLUX_STORAGE_ALT_CLICK in changes) {
+        this.altClickEnabled = changes[AFFLUX_STORAGE_ALT_CLICK].newValue !== false;
+      }
+      if (AFFLUX_STORAGE_INTERCEPT_RULES in changes) {
+        this.interceptRules = normalizeInterceptRules(changes[AFFLUX_STORAGE_INTERCEPT_RULES].newValue);
+      }
+      if (AFFLUX_STORAGE_BYPASS_RULES in changes) {
+        this.#setBypassFromRulesArray(changes[AFFLUX_STORAGE_BYPASS_RULES].newValue);
+      } else if (AFFLUX_STORAGE_BYPASS in changes) {
+        this.#setBypassFromLegacyArray(changes[AFFLUX_STORAGE_BYPASS].newValue);
       }
     });
+
+    this.#registerContextMenus();
 
     this.bridge.onEvent((event) => this.#onBrowserEvent(event));
     this.bridge.onDisconnect(() => {
@@ -301,12 +383,143 @@ class AffluxBackgroundImpl {
     });
   }
 
+  #setBypassFromLegacyArray(arr) {
+    const next = new Map();
+    if (Array.isArray(arr)) {
+      for (const raw of arr) {
+        const host = normalizeBypassHost(raw);
+        if (host) next.set(host, { host, includeSubdomains: true });
+      }
+    }
+    this.bypassRules = next;
+  }
+
+  #setBypassFromRulesArray(arr) {
+    const next = new Map();
+    if (Array.isArray(arr)) {
+      for (const entry of arr) {
+        if (typeof entry === "string") {
+          const host = normalizeBypassHost(entry);
+          if (host) next.set(host, { host, includeSubdomains: true });
+        } else if (entry && typeof entry === "object") {
+          const host = normalizeBypassHost(entry.host);
+          if (host) next.set(host, { host, includeSubdomains: entry.includeSubdomains !== false });
+        }
+      }
+    }
+    this.bypassRules = next;
+  }
+
+  #bypassRulesArray() {
+    return [...this.bypassRules.values()].sort((a, b) => a.host.localeCompare(b.host));
+  }
+
+  #bypassHostsArray() {
+    return [...this.bypassRules.keys()].sort();
+  }
+
+  async #persistBypass() {
+    await this.api.storage.local.set({
+      [AFFLUX_STORAGE_BYPASS]: this.#bypassHostsArray(),
+      [AFFLUX_STORAGE_BYPASS_RULES]: this.#bypassRulesArray(),
+    });
+  }
+
+  #registerContextMenus() {
+    const cm = this.api && this.api.contextMenus;
+    if (!cm || typeof cm.create !== "function") return;
+    const ensureMenus = () => {
+      const items = [
+        { id: "afflux:download-link", title: "Download link with Afflux (Alt+Click)", contexts: ["link"] },
+        { id: "afflux:send-media-page", title: "Send media page to Afflux", contexts: ["page", "video", "audio"] },
+        { id: "afflux:grab-all-links", title: "Grab all links on page", contexts: ["page"] },
+      ];
+      for (const item of items) {
+        try {
+          cm.create(item, () => {
+            // Swallow duplicate-id runtime.lastError on MV3 service-worker restart.
+            void (this.api.runtime && this.api.runtime.lastError);
+          });
+        } catch {
+          // Ignore duplicate creation errors.
+        }
+      }
+    };
+    if (typeof cm.removeAll === "function") {
+      try {
+        cm.removeAll(() => {
+          void (this.api.runtime && this.api.runtime.lastError);
+          ensureMenus();
+        });
+      } catch {
+        ensureMenus();
+      }
+    } else {
+      ensureMenus();
+    }
+    if (cm.onClicked && typeof cm.onClicked.addListener === "function") {
+      cm.onClicked.addListener((info, tab) => {
+        void this.#onContextMenuClick(info, tab);
+      });
+    }
+  }
+
+  async #onContextMenuClick(info, tab) {
+    await this.settingsReady;
+    if (!info || !info.menuItemId) return;
+    const pageUrl = (tab && typeof tab.url === "string" ? tab.url : info.pageUrl) || null;
+    try {
+      switch (info.menuItemId) {
+        case "afflux:download-link": {
+          const linkUrl = typeof info.linkUrl === "string" ? info.linkUrl : "";
+          if (!linkUrl) return;
+          await this.#sendDirectDownload(linkUrl, null, pageUrl);
+          try {
+            await this.#ensureSubscribed();
+          } catch {
+            this.subscribed = false;
+          }
+          break;
+        }
+        case "afflux:send-media-page": {
+          const src =
+            (typeof info.srcUrl === "string" && info.srcUrl) || pageUrl || "";
+          if (!src) return;
+          await this.bridge.enqueueMedia({
+            url: src,
+            referer: pageUrl,
+            userAgent: globalThis.navigator ? globalThis.navigator.userAgent : null,
+          });
+          break;
+        }
+        case "afflux:grab-all-links": {
+          if (tab && typeof tab.id === "number" && this.api.tabs && this.api.tabs.sendMessage) {
+            const res = await this.api.tabs.sendMessage(tab.id, { type: "afflux:collectLinks" });
+            const links = (res && Array.isArray(res.links) && res.links) || [];
+            const session = this.api.storage && this.api.storage.session;
+            if (session && session.set) {
+              await session.set({ [SESSION_GRABBED_KEY]: { tabId: tab.id, links } }).catch(() => {});
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    } catch {
+      // Errors surface in the popup when opened.
+    }
+  }
+
   #onHeadersReceived(details) {
     if (!this.enabled) return;
     const item = classifyMediaResponse(details);
     if (!item) return;
     const pageHost = item.pageHost || this.tabHosts.get(item.tabId) || "";
-    if (this.bypassHosts.has(item.host) || (pageHost && this.bypassHosts.has(pageHost))) {
+    if (
+      isHostBypassedByRules(item.host, this.bypassRules) ||
+      (pageHost && isHostBypassedByRules(pageHost, this.bypassRules))
+    ) {
       return;
     }
     let tabMap = this.mediaByTab.get(item.tabId);
@@ -350,13 +563,20 @@ class AffluxBackgroundImpl {
       const stored = await this.api.storage.local.get([
         AFFLUX_STORAGE_ENABLED,
         AFFLUX_STORAGE_BYPASS,
+        AFFLUX_STORAGE_BYPASS_RULES,
+        AFFLUX_STORAGE_OVERLAY,
+        AFFLUX_STORAGE_ALT_CLICK,
+        AFFLUX_STORAGE_INTERCEPT_RULES,
       ]);
       this.enabled = stored[AFFLUX_STORAGE_ENABLED] !== false;
-      this.bypassHosts = new Set(
-        Array.isArray(stored[AFFLUX_STORAGE_BYPASS])
-          ? stored[AFFLUX_STORAGE_BYPASS].map((h) => String(h).toLowerCase())
-          : [],
-      );
+      this.overlayEnabled = stored[AFFLUX_STORAGE_OVERLAY] !== false;
+      this.altClickEnabled = stored[AFFLUX_STORAGE_ALT_CLICK] !== false;
+      this.interceptRules = normalizeInterceptRules(stored[AFFLUX_STORAGE_INTERCEPT_RULES]);
+      if (Array.isArray(stored[AFFLUX_STORAGE_BYPASS_RULES])) {
+        this.#setBypassFromRulesArray(stored[AFFLUX_STORAGE_BYPASS_RULES]);
+      } else {
+        this.#setBypassFromLegacyArray(stored[AFFLUX_STORAGE_BYPASS]);
+      }
     } catch {
       // Storage unavailable: keep defaults (enabled, no bypasses).
     }
@@ -397,7 +617,7 @@ class AffluxBackgroundImpl {
       return null;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (this.bypassHosts.has(parsed.hostname)) return null;
+    if (isHostBypassedByRules(parsed.hostname, this.bypassRules)) return null;
     return { url, host: parsed.hostname };
   }
 
@@ -826,9 +1046,129 @@ class AffluxBackgroundImpl {
         return {
           connected,
           enabled: this.enabled,
-          bypassHosts: [...this.bypassHosts],
+          overlayEnabled: this.overlayEnabled,
+          altClickEnabled: this.altClickEnabled,
+          bypassHosts: this.#bypassHostsArray(),
+          bypassRules: this.#bypassRulesArray(),
+          interceptRules: this.interceptRules,
+          protocolVersion: AFFLUX_PROTOCOL_VERSION,
+          extensionVersion: AFFLUX_EXTENSION_VERSION,
           downloads: [...this.downloads.values()].sort((a, b) => b.id - a.id),
         };
+      }
+      case "afflux:reconnect": {
+        this.subscribed = false;
+        this.bridge.disconnect();
+        try {
+          await this.bridge.ping();
+          await this.#ensureSubscribed();
+          return { ok: true, connected: true };
+        } catch (err) {
+          this.subscribed = false;
+          return {
+            ok: false,
+            connected: false,
+            message: (err && err.message) || "Native messaging host unreachable",
+          };
+        }
+      }
+      case "afflux:pauseDownload": {
+        try {
+          await this.bridge.pauseDownload(msg.id);
+          await this.#refreshDownloads();
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, message: (err && err.message) || "Pause failed" };
+        }
+      }
+      case "afflux:resumeDownload": {
+        try {
+          await this.bridge.resumeDownload(msg.id);
+          await this.#refreshDownloads();
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, message: (err && err.message) || "Resume failed" };
+        }
+      }
+      case "afflux:cancelDownload": {
+        try {
+          await this.bridge.cancelDownload(msg.id);
+          await this.#refreshDownloads();
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, message: (err && err.message) || "Cancel failed" };
+        }
+      }
+      case "afflux:getOptions": {
+        return {
+          enabled: this.enabled,
+          overlayEnabled: this.overlayEnabled,
+          altClickEnabled: this.altClickEnabled,
+          bypassHosts: this.#bypassHostsArray(),
+          bypassRules: this.#bypassRulesArray(),
+          interceptRules: this.interceptRules,
+          protocolVersion: AFFLUX_PROTOCOL_VERSION,
+          extensionVersion: AFFLUX_EXTENSION_VERSION,
+        };
+      }
+      case "afflux:saveOptions": {
+        if (typeof msg.enabled === "boolean") this.enabled = msg.enabled;
+        if (typeof msg.overlayEnabled === "boolean") this.overlayEnabled = msg.overlayEnabled;
+        if (typeof msg.altClickEnabled === "boolean") this.altClickEnabled = msg.altClickEnabled;
+        if (msg.interceptRules) this.interceptRules = normalizeInterceptRules(msg.interceptRules);
+        await this.api.storage.local.set({
+          [AFFLUX_STORAGE_ENABLED]: this.enabled,
+          [AFFLUX_STORAGE_OVERLAY]: this.overlayEnabled,
+          [AFFLUX_STORAGE_ALT_CLICK]: this.altClickEnabled,
+          [AFFLUX_STORAGE_INTERCEPT_RULES]: this.interceptRules,
+        });
+        return {
+          ok: true,
+          enabled: this.enabled,
+          overlayEnabled: this.overlayEnabled,
+          altClickEnabled: this.altClickEnabled,
+          interceptRules: this.interceptRules,
+        };
+      }
+      case "afflux:getGrabbedLinks": {
+        const session = this.api.storage && this.api.storage.session;
+        if (!session || !session.get) return { links: [] };
+        try {
+          const data = await session.get([SESSION_GRABBED_KEY]);
+          const entry = data && data[SESSION_GRABBED_KEY];
+          if (entry && (!msg.tabId || entry.tabId === msg.tabId) && Array.isArray(entry.links)) {
+            return { links: entry.links };
+          }
+        } catch {
+          // Ignore session read error.
+        }
+        return { links: [] };
+      }
+      case "afflux:clearGrabbedLinks": {
+        const session = this.api.storage && this.api.storage.session;
+        if (session && session.set) {
+          await session.set({ [SESSION_GRABBED_KEY]: null }).catch(() => {});
+        }
+        return { ok: true };
+      }
+      case "afflux:altClickLink": {
+        if (!this.enabled || !this.altClickEnabled) {
+          return { ok: false, message: "Alt+Click capture disabled" };
+        }
+        const rawUrl = typeof msg.url === "string" ? msg.url.trim() : "";
+        const referer = typeof msg.referer === "string" ? msg.referer : null;
+        if (!rawUrl) return { ok: false, message: "Missing URL" };
+        try {
+          await this.#sendDirectDownload(rawUrl, null, referer);
+          try {
+            await this.#ensureSubscribed();
+          } catch {
+            this.subscribed = false;
+          }
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, message: (err && err.message) || "Afflux unavailable" };
+        }
       }
       case "afflux:setEnabled": {
         this.enabled = msg.enabled !== false;
@@ -838,25 +1178,36 @@ class AffluxBackgroundImpl {
         return { enabled: this.enabled };
       }
       case "afflux:addBypass": {
-        if (msg.host) {
-          this.bypassHosts.add(String(msg.host).toLowerCase());
-          await this.api.storage.local.set({
-            [AFFLUX_STORAGE_BYPASS]: [...this.bypassHosts],
+        const host = normalizeBypassHost(msg.host);
+        if (host) {
+          this.bypassRules.set(host, {
+            host,
+            includeSubdomains: msg.includeSubdomains !== false,
           });
+          await this.#persistBypass();
         }
-        return { bypassHosts: [...this.bypassHosts] };
+        return {
+          bypassHosts: this.#bypassHostsArray(),
+          bypassRules: this.#bypassRulesArray(),
+        };
       }
       case "afflux:removeBypass": {
-        this.bypassHosts.delete(String(msg.host || "").toLowerCase());
-        await this.api.storage.local.set({
-          [AFFLUX_STORAGE_BYPASS]: [...this.bypassHosts],
-        });
-        return { bypassHosts: [...this.bypassHosts] };
+        const host = normalizeBypassHost(msg.host);
+        if (host) {
+          this.bypassRules.delete(host);
+          await this.#persistBypass();
+        }
+        return {
+          bypassHosts: this.#bypassHostsArray(),
+          bypassRules: this.#bypassRulesArray(),
+        };
       }
       case "afflux:getContentConfig": {
         const host = typeof msg.host === "string" ? msg.host.toLowerCase() : "";
+        const bypassed = isHostBypassedByRules(host, this.bypassRules);
         return {
-          enabled: this.enabled && !this.bypassHosts.has(host),
+          enabled: this.enabled && this.overlayEnabled && !bypassed,
+          altClickEnabled: this.enabled && this.altClickEnabled && !bypassed,
         };
       }
       case "afflux:getTabMedia": {
@@ -1018,3 +1369,4 @@ class AffluxBackgroundImpl {
 
 globalThis.AffluxBackground = new AffluxBackgroundImpl();
 globalThis.AffluxClassifyMedia = classifyMediaResponse;
+globalThis.AffluxIsHostMatchedByRule = isHostMatchedByRule;
