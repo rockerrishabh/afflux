@@ -257,6 +257,55 @@ async fn send_daemon_command(endpoint: &str, command: Command) {
     .await;
 }
 
+async fn send_shutdown_command(endpoint: &str) {
+    // Never auto-start affluxd just to shut it down, and bound the initial connect
+    // so a busy named pipe cannot hang Tray exit.
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(IPC_IO_TIMEOUT, IpcStream::connect(endpoint)).await
+    else {
+        return;
+    };
+    let hs = Envelope::Request {
+        v: PROTOCOL_VERSION,
+        id: 1,
+        command: Command::Handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            client: ClientKind::Tray,
+            client_version: env!("CARGO_PKG_VERSION").into(),
+        }),
+    };
+    if !matches!(
+        tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            write_json(&mut stream, &hs, DEFAULT_MAX_FRAME_SIZE),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
+    if !matches!(
+        tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            read_json::<_, Envelope>(&mut stream, DEFAULT_MAX_FRAME_SIZE),
+        )
+        .await,
+        Ok(Ok(Some(_)))
+    ) {
+        return;
+    }
+    let req = Envelope::Request {
+        v: PROTOCOL_VERSION,
+        id: 2,
+        command: Command::Shutdown,
+    };
+    let _ = tokio::time::timeout(
+        IPC_IO_TIMEOUT,
+        write_json(&mut stream, &req, DEFAULT_MAX_FRAME_SIZE),
+    )
+    .await;
+}
+
 #[allow(dead_code)]
 fn add_url_command(url: String) -> Command {
     Command::AddDownload(AddDownloadRequest {
@@ -408,7 +457,7 @@ mod linux_tray {
                     activate: Box::new(move |_, _| {
                         let ep = ep_quit.clone();
                         tokio::spawn(async move {
-                            send_daemon_command(&ep, Command::Shutdown).await;
+                            send_shutdown_command(&ep).await;
                             std::process::exit(0);
                         });
                     }),
@@ -570,7 +619,7 @@ mod win_tray {
                         send_daemon_command(&ep, Command::ResumeAll).await;
                     });
                 } else if ev.id == quit_all_item.id() {
-                    send_daemon_command(&endpoint, Command::Shutdown).await;
+                    send_shutdown_command(&endpoint).await;
                     return;
                 } else if ev.id == quit_item.id() {
                     return;

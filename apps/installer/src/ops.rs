@@ -556,35 +556,59 @@ pub fn build_gui_uninstall_command(installer_exe: &Path, install_dir: &Path) -> 
     )
 }
 
-/// Best-effort graceful shutdown of a running `affluxd` using the sibling `afflux-cli`
-/// so Windows releases `.exe` file locks before update/repair/uninstall.
-fn stop_running_daemon(install_dir: &Path) {
-    let cli = install_dir.join(bin_filename("afflux-cli"));
-    if !cli.is_file() {
-        return;
-    }
-    let Ok(mut child) = std::process::Command::new(cli)
-        .arg("shutdown")
+/// Best-effort bounded invocation of sibling `afflux-cli <arg>` without flashing a console.
+fn run_cli_bounded(
+    cli: &Path,
+    arg: &str,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg(arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return None;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => return Some(status),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                return None;
             }
         }
+    }
+}
+
+/// Best-effort graceful shutdown of a running `affluxd` using the sibling `afflux-cli`,
+/// then polls `afflux-cli ping` until the IPC endpoint is gone so Windows releases `.exe`
+/// file locks before update/repair/uninstall.
+fn stop_running_daemon(install_dir: &Path) {
+    let cli = install_dir.join(bin_filename("afflux-cli"));
+    if !cli.is_file() {
+        return;
+    }
+    let _ = run_cli_bounded(&cli, "shutdown", std::time::Duration::from_secs(5));
+    // Confirm the IPC endpoint has stopped accepting connections (returns immediately if absent).
+    let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let alive = run_cli_bounded(&cli, "ping", std::time::Duration::from_secs(1))
+            .is_some_and(|st| st.success());
+        if !alive || std::time::Instant::now() >= poll_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
     // Brief pause for Windows to release executable image locks after exit.
     #[cfg(windows)]
@@ -1272,10 +1296,6 @@ pub fn uninstall_with_options(
         }
     }
 
-    if purge_data {
-        purge_user_data_dirs(dry_run, &mut actions, &mut failures);
-    }
-
     let manifest_path = paths.install_dir.join(MANIFEST_FILE);
     if !failures.is_empty() {
         if let Some(mut updated) = manifest
@@ -1305,6 +1325,17 @@ pub fn uninstall_with_options(
             return Err(format!("remove {}: {e}", manifest_path.display()));
         }
     }
+    if purge_data {
+        let mut purge_failures = Vec::new();
+        purge_user_data_dirs(dry_run, &mut actions, &mut purge_failures);
+        if !purge_failures.is_empty() {
+            return Err(format!(
+                "Afflux was uninstalled, but purging app data failed ({} error(s)):\n- {}",
+                purge_failures.len(),
+                purge_failures.join("\n- ")
+            ));
+        }
+    }
     if !dry_run {
         if let Some(self_exe) = deferred_self_delete {
             #[cfg(windows)]
@@ -1322,11 +1353,13 @@ pub fn uninstall_with_options(
     } else {
         "Uninstalled Afflux"
     };
+    let data_note = if purge_data {
+        "Your Downloads folder was kept intact; app config, history, logs, and managed sidecars were removed."
+    } else {
+        "Your downloads and history were kept intact."
+    };
     Ok(OpReport {
-        summary: format!(
-            "{verb} ({} actions). Your downloads and history were kept intact.",
-            actions.len()
-        ),
+        summary: format!("{verb} ({} actions). {data_note}", actions.len()),
         actions,
     })
 }
