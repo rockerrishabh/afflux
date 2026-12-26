@@ -3435,6 +3435,7 @@ fn map_record(rec: DownloadRecord) -> DownloadInfo {
         source_kind: rec.source_kind,
         speed_limit_bps: rec.speed_limit_bps,
         has_auth_data: rec.has_auth_data,
+        package_id: rec.package_id,
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
     }

@@ -896,6 +896,8 @@ pub struct DownloadInfo {
     #[serde(default)]
     pub has_auth_data: bool,
     #[serde(default)]
+    pub package_id: Option<u64>,
+    #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
@@ -1439,6 +1441,7 @@ mod tests {
             source_kind: "http".into(),
             speed_limit_bps: 0,
             has_auth_data: true,
+            package_id: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         };

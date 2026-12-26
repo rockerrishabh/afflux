@@ -1,0 +1,328 @@
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ActionButton, LinkGrabberGroupRow, LinkGrabberItemRow, StateBadge, Theme } from "components.slint";
+
+export component LinkGrabberWorkspace inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> busy: false;
+    in-out property <string> input-urls: "";
+    in property <string> summary-text: "0 links · 0 packages";
+    in property <string> status-note: "";
+    in property <[LinkGrabberGroupRow]> groups: [];
+    in property <[LinkGrabberItemRow]> items: [];
+
+    callback grab-urls(string);
+    callback probe-all();
+    callback toggle-item-selected(string, bool);
+    callback toggle-group-selected(string, bool);
+    callback toggle-group-expanded(string);
+    callback start-selected();
+    callback remove-offline();
+    callback clear-all();
+    callback open-batch-dialog();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        // Header Bar
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: "LinkGrabber";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.fg;
+                    }
+                    Text {
+                        text: "Analyze, group, and check availability before queueing transfers.";
+                        font-size: 11px;
+                        color: Theme.fg-muted;
+                    }
+                }
+                ActionButton {
+                    label: "Start Selected";
+                    primary: true;
+                    dark: Theme.dark;
+                    enabled: root.connected && root.items.length > 0;
+                    clicked => { root.start-selected(); }
+                }
+                ActionButton {
+                    label: "Remove Offline";
+                    dark: Theme.dark;
+                    enabled: root.connected && root.items.length > 0;
+                    clicked => { root.remove-offline(); }
+                }
+                ActionButton {
+                    label: "Clear";
+                    ghost: true;
+                    danger: true;
+                    dark: Theme.dark;
+                    enabled: root.connected && root.items.length > 0;
+                    clicked => { root.clear-all(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // Paste & Probe Bar
+        Rectangle {
+            height: 50px;
+            background: Theme.surface-subtle;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Paste one or more HTTP/HTTPS URLs (space or comma separated)...";
+                    text <=> root.input-urls;
+                    accepted => {
+                        if (root.input-urls != "") {
+                            root.grab-urls(root.input-urls);
+                        }
+                    }
+                }
+                ActionButton {
+                    label: "Grab URLs";
+                    dark: Theme.dark;
+                    enabled: root.connected && root.input-urls != "";
+                    clicked => { root.grab-urls(root.input-urls); }
+                }
+                ActionButton {
+                    label: root.busy ? "Probing..." : "Probe Availability";
+                    primary: true;
+                    dark: Theme.dark;
+                    enabled: root.connected && !root.busy && root.items.length > 0;
+                    clicked => { root.probe-all(); }
+                }
+                ActionButton {
+                    label: "Batch Import";
+                    ghost: true;
+                    dark: Theme.dark;
+                    enabled: root.connected;
+                    clicked => { root.open-batch-dialog(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // Summary Strip
+        Rectangle {
+            height: 28px;
+            background: Theme.surface-subtle;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                Text {
+                    text: root.summary-text;
+                    font-size: 11px;
+                    color: Theme.fg-muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.status-note != "" : Text {
+                    text: root.status-note;
+                    font-size: 11px;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // Body
+        Rectangle {
+            vertical-stretch: 1;
+            if root.groups.length == 0 : VerticalLayout {
+                alignment: center;
+                spacing: 6px;
+                Text {
+                    text: "No grabbed links yet";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.fg;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Paste URLs above or send entries from a Playlist Checklist to group and probe them.";
+                    font-size: 12px;
+                    color: Theme.fg-muted;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if root.groups.length > 0 : ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding: 14px;
+                    spacing: 10px;
+                    for grp in root.groups : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+
+                        VerticalLayout {
+                            // Group Header
+                            Rectangle {
+                                height: 38px;
+                                border-top-left-radius: 8px;
+                                border-top-right-radius: 8px;
+                                border-bottom-left-radius: grp.expanded ? 0px : 8px;
+                                border-bottom-right-radius: grp.expanded ? 0px : 8px;
+                                background: Theme.surface-subtle;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 12px;
+                                    spacing: 8px;
+                                    CheckBox {
+                                        checked: grp.all_selected;
+                                        toggled => { root.toggle-group-selected(grp.name, !grp.all_selected); }
+                                    }
+                                    TouchArea {
+                                        horizontal-stretch: 1;
+                                        clicked => { root.toggle-group-expanded(grp.name); }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: grp.expanded ? "▾" : "▸";
+                                                font-size: 12px;
+                                                color: Theme.fg-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: grp.name;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.fg;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if grp.rule_badge != "" : VerticalLayout {
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: grp.rule_badge;
+                                                    state-key: "downloading";
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Text {
+                                                text: grp.summary;
+                                                font-size: 11px;
+                                                color: Theme.fg-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if grp.expanded : VerticalLayout {
+                                for item in root.items : Rectangle {
+                                    height: item.package_name == grp.name ? 36px : 0px;
+                                    visible: item.package_name == grp.name;
+                                    clip: true;
+                                    VerticalLayout {
+                                        Rectangle { height: 1px; background: Theme.row-divider; }
+                                        HorizontalLayout {
+                                            padding-left: 26px;
+                                            padding-right: 12px;
+                                            spacing: 8px;
+                                            CheckBox {
+                                                checked: item.selected;
+                                                toggled => { root.toggle-item-selected(item.id, !item.selected); }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 2;
+                                                alignment: center;
+                                                Text {
+                                                    text: item.filename;
+                                                    font-size: 12px;
+                                                    color: Theme.fg;
+                                                    overflow: elide;
+                                                }
+                                                if item.error_text != "" : Text {
+                                                    text: item.error_text;
+                                                    font-size: 10px;
+                                                    color: Theme.danger;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: item.host;
+                                                font-size: 11px;
+                                                color: Theme.fg-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if item.is_duplicate : VerticalLayout {
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: "Duplicate";
+                                                    state-key: "duplicate";
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                            if item.auto_extract : VerticalLayout {
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: "Auto-extract";
+                                                    state-key: "completed";
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                            if item.rule_badge != "" : VerticalLayout {
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: item.rule_badge;
+                                                    state-key: "queued";
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                            Text {
+                                                width: 72px;
+                                                text: item.size_text;
+                                                font-size: 11px;
+                                                color: Theme.fg-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                width: 82px;
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: item.availability == "online"
+                                                        ? "Online"
+                                                        : item.availability == "offline"
+                                                            ? "Offline"
+                                                            : item.availability == "checking"
+                                                                ? "Checking"
+                                                                : "Unknown";
+                                                    state-key: item.availability;
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

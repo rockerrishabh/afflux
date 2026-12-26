@@ -185,6 +185,7 @@ mod tests {
                 source_kind: "http".into(),
                 speed_limit_bps: 0,
                 has_auth_data: false,
+                package_id: None,
                 created_at_ms: 0,
                 updated_at_ms: 0,
             })),

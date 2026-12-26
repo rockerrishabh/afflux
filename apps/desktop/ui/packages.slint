@@ -1,0 +1,371 @@
+import { CheckBox, ScrollView } from "std-widgets.slint";
+import { ActionButton, ArchiveRow, PackageFileRow, PackageRow, StateBadge, Theme } from "components.slint";
+
+export component PackagesWorkspace inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> busy: false;
+    in-out property <bool> keep-original-archive: true;
+    in property <string> status-note: "";
+    in property <string> password-status-text: "OS keyring: 0 passwords";
+    in property <[PackageRow]> packages: [];
+    in property <[PackageFileRow]> package-files: [];
+    in property <[ArchiveRow]> archives: [];
+
+    callback refresh();
+    callback toggle-package-expanded(string);
+    callback extract-archive(string, bool);
+    callback open-archive-output(string);
+    callback open-archive-settings();
+    callback toggle-keep-original(bool);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        // Header
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: "Packages & Archive Extractor";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.fg;
+                    }
+                    Text {
+                        text: "Group related files and manage safe, capped archive extraction.";
+                        font-size: 11px;
+                        color: Theme.fg-muted;
+                    }
+                }
+                StateBadge {
+                    label: "20 GiB / 100:1 / 50k";
+                    state-key: "completed";
+                    dark: Theme.dark;
+                }
+                ActionButton {
+                    label: "Passwords & Rules";
+                    dark: Theme.dark;
+                    clicked => { root.open-archive-settings(); }
+                }
+                ActionButton {
+                    label: "Refresh";
+                    ghost: true;
+                    dark: Theme.dark;
+                    enabled: root.connected;
+                    clicked => { root.refresh(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+
+        if root.status-note != "" : Rectangle {
+            height: 30px;
+            background: Theme.surface-subtle;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: root.status-note;
+                    font-size: 11px;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+        if root.status-note != "" : Rectangle { height: 1px; background: Theme.border; }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                padding: 14px;
+                spacing: 14px;
+
+                // Packages Section
+                VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "PACKAGES (" + root.packages.length + ")";
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        color: Theme.fg-muted;
+                    }
+                    if root.packages.length == 0 : Rectangle {
+                        height: 64px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        Text {
+                            text: "No packages yet. Links started from LinkGrabber are grouped into packages automatically.";
+                            font-size: 12px;
+                            color: Theme.fg-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    for pkg in root.packages : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        VerticalLayout {
+                            TouchArea {
+                                height: 48px;
+                                clicked => { root.toggle-package-expanded(pkg.id); }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: pkg.expanded ? "▾" : "▸";
+                                        font-size: 12px;
+                                        color: Theme.fg-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: pkg.name;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.fg;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: pkg.meta;
+                                            font-size: 11px;
+                                            color: Theme.fg-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    if pkg.auto_extract : VerticalLayout {
+                                        alignment: center;
+                                        StateBadge {
+                                            label: pkg.archive_extracted ? "Extracted" : "Auto-extract";
+                                            state-key: pkg.archive_extracted ? "completed" : "queued";
+                                            dark: Theme.dark;
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 120px;
+                                        height: 8px;
+                                        y: (parent.height - 8px) / 2;
+                                        border-radius: 4px;
+                                        background: Theme.track-bg;
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            width: parent.width * Math.clamp(pkg.progress_percent, 0.0, 1.0);
+                                            border-radius: 4px;
+                                            background: pkg.state_key == "completed" ? Theme.accent : (pkg.state_key == "failed" ? Theme.danger : Theme.accent-hover);
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        width: 88px;
+                                        alignment: center;
+                                        StateBadge {
+                                            label: pkg.status_label;
+                                            state-key: pkg.state_key;
+                                            dark: Theme.dark;
+                                        }
+                                    }
+                                }
+                            }
+                            if pkg.expanded : VerticalLayout {
+                                for pf in root.package-files : Rectangle {
+                                    height: pf.package_id == pkg.id ? 32px : 0px;
+                                    visible: pf.package_id == pkg.id;
+                                    clip: true;
+                                    VerticalLayout {
+                                        Rectangle { height: 1px; background: Theme.row-divider; }
+                                        HorizontalLayout {
+                                            padding-left: 30px;
+                                            padding-right: 12px;
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 2;
+                                                text: pf.filename;
+                                                font-size: 12px;
+                                                color: Theme.fg;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: pf.host;
+                                                font-size: 11px;
+                                                color: Theme.fg-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                width: 72px;
+                                                text: pf.size_text;
+                                                font-size: 11px;
+                                                color: Theme.fg-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                width: 84px;
+                                                alignment: center;
+                                                StateBadge {
+                                                    label: pf.state_label;
+                                                    state-key: pf.state_key;
+                                                    dark: Theme.dark;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                // Archive Extraction Section
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "ARCHIVE EXTRACTION QUEUE (" + root.archives.length + ")";
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 0.8px;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.password-status-text;
+                            font-size: 11px;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        CheckBox {
+                            text: "Keep original archive";
+                            checked <=> root.keep-original-archive;
+                            toggled => { root.toggle-keep-original(root.keep-original-archive); }
+                        }
+                    }
+
+                    if root.archives.length == 0 : Rectangle {
+                        height: 60px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        Text {
+                            text: "No ZIP, TAR, GZ, XZ, 7z, or RAR downloads found in history.";
+                            font-size: 12px;
+                            color: Theme.fg-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    for ar in root.archives : Rectangle {
+                        height: 44px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: ar.filename;
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                width: 78px;
+                                alignment: center;
+                                StateBadge {
+                                    label: ar.format_label;
+                                    state-key: ar.is_rar ? "warning" : "queued";
+                                    dark: Theme.dark;
+                                }
+                            }
+                            Text {
+                                width: 72px;
+                                text: ar.size_text;
+                                font-size: 11px;
+                                color: Theme.fg-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                width: 92px;
+                                alignment: center;
+                                StateBadge {
+                                    label: ar.status_label;
+                                    state-key: ar.state_key;
+                                    dark: Theme.dark;
+                                }
+                            }
+                            ActionButton {
+                                label: root.busy ? "Working..." : "Extract";
+                                primary: ar.can_extract;
+                                dark: Theme.dark;
+                                enabled: root.connected && !root.busy && ar.can_extract;
+                                clicked => { root.extract-archive(ar.download_id, !root.keep-original-archive); }
+                            }
+                            ActionButton {
+                                label: "Open Output";
+                                ghost: true;
+                                dark: Theme.dark;
+                                enabled: ar.can_open;
+                                clicked => { root.open-archive-output(ar.output_dir); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface-subtle;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 2px;
+                            Text {
+                                text: "Safe extraction is enabled";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.accent;
+                            }
+                            Text {
+                                text: "Zip-Slip paths, symlinks, hardlinks, and expansion bombs (>20 GiB, >100:1, >50,000 entries) are rejected before leaving the staging folder. Optional RAR uses only your explicit absolute-path unrar/7z binary (never PATH).";
+                                font-size: 10px;
+                                color: Theme.fg-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

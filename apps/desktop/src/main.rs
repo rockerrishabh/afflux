@@ -1,16 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use afflux_ipc::{
-    AddDownloadRequest, AddMediaDownloadRequest, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE,
-    DaemonSettings, DownloadEvent, DownloadInfo, DownloadState, EnqueueMediaRequest, Envelope,
-    ErrorCode, HandshakeRequest, IpcStream, ListDownloadsRequest, MediaSubtitleSpec,
-    PROTOCOL_VERSION, QueueInfo, RecordLiveStreamRequest, RefreshDownloadUrlRequest,
-    ResponsePayload, UpsertQueueRequest, default_endpoint, read_json, write_json,
+    AddDownloadRequest, AddMediaDownloadRequest, ArchivePasswordStatus, ClientKind, Command,
+    DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DownloadEvent, DownloadInfo, DownloadState,
+    EnqueueMediaRequest, Envelope, ErrorCode, HandshakeRequest, IpcStream, LinkAvailabilitySpec,
+    LinkGrabberItemInfo, ListDownloadsRequest, MediaSubtitleSpec, PROTOCOL_VERSION, PackageInfo,
+    PackagizerRuleInfo, QueueInfo, RecordLiveStreamRequest, RefreshDownloadUrlRequest,
+    ResponsePayload, ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec,
+    UpsertQueueRequest, UpsertScheduleRequest, default_endpoint, read_json, write_json,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,8 +27,9 @@ mod ui {
 }
 
 use ui::{
-    DownloadRow, FilterChipRow, MainWindow, MediaTrackRow, PlaylistItemRow, QueueManageRow,
-    SegmentBar, SidecarRow, SubtitleOptionRow,
+    ArchiveRow, DownloadRow, FilterChipRow, LinkGrabberGroupRow, LinkGrabberItemRow, MainWindow,
+    MediaTrackRow, PackageFileRow, PackageRow, PackagizerRuleRow, PlaylistItemRow, QueueManageRow,
+    ScheduleRow, SegmentBar, SidecarRow, SubtitleOptionRow,
 };
 
 const SPARKLINE_LEN: usize = 40;
@@ -41,6 +44,10 @@ struct UiPrefs {
     compact_mode: bool,
     #[serde(default = "default_true")]
     show_details: bool,
+    #[serde(default)]
+    external_archive_tool_path: String,
+    #[serde(default = "default_true")]
+    keep_original_archive: bool,
 }
 
 fn default_true() -> bool {
@@ -54,6 +61,8 @@ impl Default for UiPrefs {
             theme_mode: "dark".into(),
             compact_mode: false,
             show_details: true,
+            external_archive_tool_path: String::new(),
+            keep_original_archive: true,
         }
     }
 }
@@ -154,6 +163,30 @@ enum UiCmd {
     RemoveSidecars,
     CheckForUpdates,
     ExtractMedia(String),
+    GrabLinks(Vec<String>),
+    RefreshGrabber,
+    ProbeGrabber,
+    SetGrabberSelected {
+        ids: Vec<u64>,
+        selected: bool,
+    },
+    StartGrabberSelected,
+    RemoveGrabberOffline,
+    ClearGrabber,
+    RefreshPackages,
+    ExtractArchive {
+        download_id: u64,
+        delete_after: bool,
+        external_tool_path: Option<String>,
+    },
+    RefreshScheduler,
+    UpsertSchedule(UpsertScheduleRequest),
+    DeleteSchedule(u64),
+    FetchArchiveSettings,
+    SetArchivePasswords(Vec<String>),
+    ClearArchivePasswords,
+    UpsertPackagizerRule(PackagizerRuleInfo),
+    DeletePackagizerRule(u64),
 }
 
 #[derive(Clone)]
@@ -201,6 +234,14 @@ struct SharedViewState {
     sort_column: String,
     sort_ascending: bool,
     max_per_host: u32,
+    grabber_items: Vec<LinkGrabberItemInfo>,
+    expanded_grabber_groups: BTreeSet<String>,
+    packages: Vec<PackageInfo>,
+    expanded_packages: BTreeSet<u64>,
+    extracted_outputs: BTreeMap<u64, String>,
+    schedules: Vec<ScheduleInfo>,
+    packagizer_rules: Vec<PackagizerRuleInfo>,
+    archive_password_status: Option<ArchivePasswordStatus>,
 }
 
 impl Default for SharedViewState {
@@ -224,6 +265,14 @@ impl Default for SharedViewState {
             sort_column: "id".into(),
             sort_ascending: false,
             max_per_host: 4,
+            grabber_items: Vec::new(),
+            expanded_grabber_groups: BTreeSet::new(),
+            packages: Vec::new(),
+            expanded_packages: BTreeSet::new(),
+            extracted_outputs: BTreeMap::new(),
+            schedules: Vec::new(),
+            packagizer_rules: Vec::new(),
+            archive_password_status: None,
         }
     }
 }
@@ -298,6 +347,8 @@ fn main() {
     window.set_dark_mode(initial_theme != "light");
     window.set_compact_mode(prefs.compact_mode);
     window.set_show_details(prefs.show_details);
+    window.set_keep_original_archive(prefs.keep_original_archive);
+    window.set_external_archive_tool_path(prefs.external_archive_tool_path.clone().into());
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     window.set_protocol_version_label(format!("IPC v{PROTOCOL_VERSION}").into());
 
@@ -335,6 +386,8 @@ fn main() {
                     theme_mode: next.into(),
                     compact_mode: win.get_compact_mode(),
                     show_details: win.get_show_details(),
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: win.get_keep_original_archive(),
                 });
             }
         });
@@ -352,6 +405,8 @@ fn main() {
                     theme_mode: next,
                     compact_mode: win.get_compact_mode(),
                     show_details: win.get_show_details(),
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: win.get_keep_original_archive(),
                 });
             }
         });
@@ -368,6 +423,8 @@ fn main() {
                     theme_mode: mode,
                     compact_mode: next,
                     show_details: win.get_show_details(),
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: win.get_keep_original_archive(),
                 });
             }
         });
@@ -384,6 +441,8 @@ fn main() {
                     theme_mode: mode,
                     compact_mode: win.get_compact_mode(),
                     show_details: next,
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: win.get_keep_original_archive(),
                 });
             }
         });
@@ -513,7 +572,9 @@ fn main() {
                     return;
                 }
                 if !win.get_connected() {
-                    win.set_batch_preview_text("Not connected to affluxd — batch not sent.".into());
+                    win.set_batch_preview_text(
+                        "Not connected to affluxd â€” batch not sent.".into(),
+                    );
                     return;
                 }
                 let count = expanded.len();
@@ -525,7 +586,7 @@ fn main() {
                     );
                 } else {
                     win.set_batch_preview_text(
-                        "Command queue full — batch not sent. Please retry.".into(),
+                        "Command queue full â€” batch not sent. Please retry.".into(),
                     );
                 }
             }
@@ -583,7 +644,7 @@ fn main() {
                     .and_then(|g| {
                         g.downloads
                             .get(&id)
-                            .map(|d| format!("#{} — {}", d.id, d.filename))
+                            .map(|d| format!("#{} â€” {}", d.id, d.filename))
                     })
                     .unwrap_or_else(|| format!("#{id}"));
                 win.set_remove_target_id(id.to_string().into());
@@ -600,7 +661,7 @@ fn main() {
         window.on_confirm_remove(move |delete_file| {
             if let Some(win) = w.upgrade() {
                 if !win.get_connected() {
-                    win.set_remove_error("Not connected to affluxd — could not remove.".into());
+                    win.set_remove_error("Not connected to affluxd â€” could not remove.".into());
                     return;
                 }
                 let Ok(id) = win.get_remove_target_id().trim().parse::<u64>() else {
@@ -612,7 +673,7 @@ fn main() {
                     win.set_remove_error(SharedString::default());
                     win.set_show_remove_dialog(false);
                 } else {
-                    win.set_remove_error("Command queue full — please retry.".into());
+                    win.set_remove_error("Command queue full â€” please retry.".into());
                 }
             }
         });
@@ -747,7 +808,7 @@ fn main() {
                 // clearing it and silently losing the download.
                 if !win.get_connected() {
                     win.set_status_banner(
-                        "Not connected to affluxd — download not started. \
+                        "Not connected to affluxd â€” download not started. \
                          Use Retry to reconnect, then press Enter again."
                             .into(),
                     );
@@ -825,7 +886,7 @@ fn main() {
                     // Keep the dialog open with an explicit failure instead of
                     // closing it as if the cancel had been sent.
                     win.set_status_banner(
-                        "Not connected to affluxd — cancel not sent. Reconnect and try again."
+                        "Not connected to affluxd â€” cancel not sent. Reconnect and try again."
                             .into(),
                     );
                     return;
@@ -938,7 +999,7 @@ fn main() {
                     win.set_media_loading(true);
                     if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                         win.set_media_loading(false);
-                        win.set_media_error("Command queue full — please retry.".into());
+                        win.set_media_error("Command queue full â€” please retry.".into());
                     }
                 }
             }
@@ -973,7 +1034,7 @@ fn main() {
                 win.set_media_loading(true);
                 if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                     win.set_media_loading(false);
-                    win.set_media_error("Command queue full — please retry.".into());
+                    win.set_media_error("Command queue full â€” please retry.".into());
                 }
             }
         });
@@ -1057,7 +1118,7 @@ fn main() {
                 win.set_show_playlist_dialog(true);
                 if !enqueue(&tx, UiCmd::ExtractPlaylist(trimmed), Some(&win)) {
                     win.set_playlist_loading(false);
-                    win.set_playlist_error("Command queue full — please retry.".into());
+                    win.set_playlist_error("Command queue full â€” please retry.".into());
                 }
             }
         });
@@ -1135,11 +1196,967 @@ fn main() {
             }
             if let Some(win) = w.upgrade() {
                 if !enqueue(&tx, UiCmd::EnqueueMediaBatch(urls), Some(&win)) {
-                    win.set_playlist_error("Command queue full — please retry.".into());
+                    win.set_playlist_error("Command queue full â€” please retry.".into());
                     return;
                 }
                 win.set_show_playlist_dialog(false);
                 win.set_show_media_dialog(false);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_send_playlist_to_linkgrabber(move || {
+            let urls: Vec<String> = st
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.playlist_items
+                        .iter()
+                        .filter(|p| p.selected)
+                        .map(|p| p.url.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if urls.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                if !enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win)) {
+                    win.set_playlist_error("Command queue full â€” please retry.".into());
+                    return;
+                }
+                win.set_show_playlist_dialog(false);
+                win.set_show_media_dialog(false);
+                win.set_active_workspace("linkgrabber".into());
+                win.set_grabber_note("Sent playlist entries to LinkGrabber.".into());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_workspace_changed(move |ws| {
+            if let Some(win) = w.upgrade() {
+                win.set_active_workspace(ws.clone());
+                match ws.as_str() {
+                    "linkgrabber" => {
+                        refresh_grabber_model(&win, &st);
+                        enqueue(&tx, UiCmd::RefreshGrabber, Some(&win));
+                    }
+                    "packages" => {
+                        refresh_packages_model(&win, &st);
+                        enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
+                        enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
+                    }
+                    "scheduler" => {
+                        refresh_scheduler_model(&win, &st);
+                        enqueue(&tx, UiCmd::FetchQueues, Some(&win));
+                        enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_grab_links(move |raw| {
+            let urls = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
+            if urls.is_empty() {
+                if let Some(win) = w.upgrade() {
+                    win.set_grabber_note("Enter at least one valid HTTP/HTTPS URL.".into());
+                }
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_input_urls(SharedString::default());
+                win.set_grabber_note(format!("Grabbing {} link(s)â€¦", urls.len()).into());
+                enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_probe_grabber(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_busy(true);
+                win.set_grabber_note("Probing availabilityâ€¦".into());
+                if !enqueue(&tx, UiCmd::ProbeGrabber, Some(&win)) {
+                    win.set_grabber_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_toggle_grabber_item(move |id_str, selected| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(
+                    &tx,
+                    UiCmd::SetGrabberSelected {
+                        ids: vec![id],
+                        selected,
+                    },
+                    Some(&win),
+                );
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_toggle_grabber_group(move |group_name, selected| {
+            let ids: Vec<u64> = st
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.grabber_items
+                        .iter()
+                        .filter(|it| it.package_name == group_name.as_str())
+                        .map(|it| it.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ids.is_empty()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::SetGrabberSelected { ids, selected }, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_grabber_group_expanded(move |group_name| {
+            if let Ok(mut g) = st.lock() {
+                let key = group_name.to_string();
+                if !g.expanded_grabber_groups.remove(&key) {
+                    g.expanded_grabber_groups.insert(key);
+                }
+            }
+            if let Some(win) = w.upgrade() {
+                refresh_grabber_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_start_grabber_selected(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_note("Starting selected linksâ€¦".into());
+                enqueue(&tx, UiCmd::StartGrabberSelected, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_remove_grabber_offline(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::RemoveGrabberOffline, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_clear_grabber(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::ClearGrabber, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_refresh_packages(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
+                enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_package_expanded(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>() {
+                if let Ok(mut g) = st.lock()
+                    && !g.expanded_packages.remove(&id)
+                {
+                    g.expanded_packages.insert(id);
+                }
+                if let Some(win) = w.upgrade() {
+                    refresh_packages_model(&win, &st);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_extract_archive(move |id_str, delete_after| {
+            if let Ok(download_id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                let ext_path = non_empty(win.get_external_archive_tool_path().as_str());
+                win.set_packages_busy(true);
+                win.set_packages_note(format!("Extracting #{download_id}â€¦").into());
+                if !enqueue(
+                    &tx,
+                    UiCmd::ExtractArchive {
+                        download_id,
+                        delete_after,
+                        external_tool_path: ext_path,
+                    },
+                    Some(&win),
+                ) {
+                    win.set_packages_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_open_archive_output(move |dir| {
+            let p = PathBuf::from(dir.as_str());
+            if p.exists()
+                && let Err(e) = open_local_path(&p)
+                && let Some(win) = w.upgrade()
+            {
+                win.set_packages_note(format!("Failed to open output folder: {e}").into());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_toggle_keep_original_archive(move |keep| {
+            if let Some(win) = w.upgrade() {
+                let mode = win.get_theme_mode().to_string();
+                save_prefs(&UiPrefs {
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: keep,
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_refresh_scheduler(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::FetchQueues, Some(&win));
+                enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_add_schedule(
+            move |name, qid_str, start_str, end_str, speed_str, days_mask, pause_on_end| {
+                let Some(win) = w.upgrade() else { return };
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    win.set_scheduler_note("Enter a schedule name.".into());
+                    return;
+                }
+                let Some(start_minute) = parse_hhmm(start_str.as_str()) else {
+                    win.set_scheduler_note("Start time must be HH:MM (00:00â€“23:59).".into());
+                    return;
+                };
+                let Some(end_minute) = parse_hhmm(end_str.as_str()) else {
+                    win.set_scheduler_note("End time must be HH:MM (00:00â€“23:59).".into());
+                    return;
+                };
+                let Some(speed_kbps) = parse_speed_kbps(speed_str.as_str()) else {
+                    win.set_scheduler_note("Invalid speed cap (KB/s).".into());
+                    return;
+                };
+                let queue_id = if qid_str.trim().is_empty() {
+                    None
+                } else {
+                    qid_str.trim().parse::<u64>().ok()
+                };
+                let dm = (days_mask.clamp(0, 127)) as u8;
+                if dm == 0 {
+                    win.set_scheduler_note("Select at least one day of the week.".into());
+                    return;
+                }
+                enqueue(
+                    &tx,
+                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
+                        id: None,
+                        queue_id,
+                        name,
+                        enabled: true,
+                        start_minute,
+                        end_minute,
+                        days_mask: dm,
+                        speed_limit_bps: speed_kbps.saturating_mul(1024),
+                        action_on_start: if speed_kbps > 0 {
+                            ScheduleStartActionSpec::SpeedLimit
+                        } else {
+                            ScheduleStartActionSpec::Resume
+                        },
+                        action_on_end: if pause_on_end {
+                            ScheduleEndActionSpec::Pause
+                        } else {
+                            ScheduleEndActionSpec::None
+                        },
+                    }),
+                    Some(&win),
+                );
+                win.set_scheduler_note("Saving scheduleâ€¦".into());
+            },
+        );
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_toggle_schedule(move |id_str, enabled| {
+            let Ok(id) = id_str.trim().parse::<u64>() else {
+                return;
+            };
+            let existing = st
+                .lock()
+                .ok()
+                .and_then(|g| g.schedules.iter().find(|s| s.id == id).cloned());
+            if let (Some(s), Some(win)) = (existing, w.upgrade()) {
+                enqueue(
+                    &tx,
+                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
+                        id: Some(s.id),
+                        queue_id: s.queue_id,
+                        name: s.name,
+                        enabled,
+                        start_minute: s.start_minute,
+                        end_minute: s.end_minute,
+                        days_mask: s.days_mask,
+                        speed_limit_bps: s.speed_limit_bps,
+                        action_on_start: s.action_on_start,
+                        action_on_end: s.action_on_end,
+                    }),
+                    Some(&win),
+                );
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_delete_schedule(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::DeleteSchedule(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_save_archive_passwords(move |raw| {
+            let passwords: Vec<String> = raw
+                .split([',', '\n', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if passwords.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_archive_passwords_input(SharedString::default());
+                win.set_archive_settings_note("Saving archive passwords to OS keyringâ€¦".into());
+                enqueue(&tx, UiCmd::SetArchivePasswords(passwords), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_clear_archive_passwords(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_archive_settings_note("Clearing stored archive passwordsâ€¦".into());
+                enqueue(&tx, UiCmd::ClearArchivePasswords, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_save_external_archive_tool(move |raw_path| {
+            if let Some(win) = w.upgrade() {
+                let p = raw_path.trim().to_string();
+                if !p.is_empty() && !Path::new(&p).is_absolute() {
+                    win.set_archive_settings_note(
+                        "External RAR tool must be an absolute path (never PATH).".into(),
+                    );
+                    return;
+                }
+                let mode = win.get_theme_mode().to_string();
+                save_prefs(&UiPrefs {
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                    external_archive_tool_path: p.clone(),
+                    keep_original_archive: win.get_keep_original_archive(),
+                });
+                win.set_archive_settings_note(if p.is_empty() {
+                    "Cleared external RAR tool path.".into()
+                } else {
+                    "Saved external RAR tool path.".into()
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_add_packagizer_rule(move |name, host, ext, cat, auto_extract| {
+            let Some(win) = w.upgrade() else { return };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                win.set_archive_settings_note("Rule name is required.".into());
+                return;
+            }
+            let rule = PackagizerRuleInfo {
+                id: 0,
+                name,
+                enabled: true,
+                priority: 0,
+                host_pattern: non_empty(host.as_str()),
+                glob_pattern: None,
+                extension: non_empty(ext.trim().trim_start_matches('.')),
+                mime_prefix: None,
+                min_size_bytes: None,
+                target_category: non_empty(cat.as_str()),
+                target_dir: None,
+                target_queue_id: None,
+                target_priority: None,
+                auto_extract,
+                package_template: None,
+            };
+            win.set_rule_name_input(SharedString::default());
+            win.set_rule_host_input(SharedString::default());
+            win.set_rule_ext_input(SharedString::default());
+            win.set_rule_category_input(SharedString::default());
+            win.set_rule_auto_extract_input(false);
+            win.set_archive_settings_note("Saving Packagizer ruleâ€¦".into());
+            enqueue(&tx, UiCmd::UpsertPackagizerRule(rule), Some(&win));
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_delete_packagizer_rule(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::DeletePackagizerRule(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_dismiss_event_lagged(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_event_lagged_banner(SharedString::default());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_send_playlist_to_linkgrabber(move || {
+            let urls: Vec<String> = st
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.playlist_items
+                        .iter()
+                        .filter(|p| p.selected)
+                        .map(|p| p.url.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if urls.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                if !enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win)) {
+                    win.set_playlist_error("Command queue full â€” please retry.".into());
+                    return;
+                }
+                win.set_show_playlist_dialog(false);
+                win.set_show_media_dialog(false);
+                win.set_active_workspace("linkgrabber".into());
+                win.set_grabber_note("Sent playlist entries to LinkGrabber.".into());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_workspace_changed(move |ws| {
+            if let Some(win) = w.upgrade() {
+                win.set_active_workspace(ws.clone());
+                match ws.as_str() {
+                    "linkgrabber" => {
+                        refresh_grabber_model(&win, &st);
+                        enqueue(&tx, UiCmd::RefreshGrabber, Some(&win));
+                    }
+                    "packages" => {
+                        refresh_packages_model(&win, &st);
+                        enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
+                        enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
+                    }
+                    "scheduler" => {
+                        refresh_scheduler_model(&win, &st);
+                        enqueue(&tx, UiCmd::FetchQueues, Some(&win));
+                        enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_grab_links(move |raw| {
+            let urls = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
+            if urls.is_empty() {
+                if let Some(win) = w.upgrade() {
+                    win.set_grabber_note("Enter at least one valid HTTP/HTTPS URL.".into());
+                }
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_input_urls(SharedString::default());
+                win.set_grabber_note(format!("Grabbing {} link(s)â€¦", urls.len()).into());
+                enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_probe_grabber(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_busy(true);
+                win.set_grabber_note("Probing availabilityâ€¦".into());
+                if !enqueue(&tx, UiCmd::ProbeGrabber, Some(&win)) {
+                    win.set_grabber_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_toggle_grabber_item(move |id_str, selected| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(
+                    &tx,
+                    UiCmd::SetGrabberSelected {
+                        ids: vec![id],
+                        selected,
+                    },
+                    Some(&win),
+                );
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_toggle_grabber_group(move |group_name, selected| {
+            let ids: Vec<u64> = st
+                .lock()
+                .ok()
+                .map(|g| {
+                    g.grabber_items
+                        .iter()
+                        .filter(|it| it.package_name == group_name.as_str())
+                        .map(|it| it.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ids.is_empty()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::SetGrabberSelected { ids, selected }, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_grabber_group_expanded(move |group_name| {
+            if let Ok(mut g) = st.lock() {
+                let key = group_name.to_string();
+                if !g.expanded_grabber_groups.remove(&key) {
+                    g.expanded_grabber_groups.insert(key);
+                }
+            }
+            if let Some(win) = w.upgrade() {
+                refresh_grabber_model(&win, &st);
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_start_grabber_selected(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_grabber_note("Starting selected linksâ€¦".into());
+                enqueue(&tx, UiCmd::StartGrabberSelected, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_remove_grabber_offline(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::RemoveGrabberOffline, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_clear_grabber(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::ClearGrabber, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_refresh_packages(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
+                enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let st = view_state.clone();
+        window.on_toggle_package_expanded(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>() {
+                if let Ok(mut g) = st.lock()
+                    && !g.expanded_packages.remove(&id)
+                {
+                    g.expanded_packages.insert(id);
+                }
+                if let Some(win) = w.upgrade() {
+                    refresh_packages_model(&win, &st);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_extract_archive(move |id_str, delete_after| {
+            if let Ok(download_id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                let ext_path = non_empty(win.get_external_archive_tool_path().as_str());
+                win.set_packages_busy(true);
+                win.set_packages_note(format!("Extracting #{download_id}â€¦").into());
+                if !enqueue(
+                    &tx,
+                    UiCmd::ExtractArchive {
+                        download_id,
+                        delete_after,
+                        external_tool_path: ext_path,
+                    },
+                    Some(&win),
+                ) {
+                    win.set_packages_busy(false);
+                }
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_open_archive_output(move |dir| {
+            let p = PathBuf::from(dir.as_str());
+            if p.exists()
+                && let Err(e) = open_local_path(&p)
+                && let Some(win) = w.upgrade()
+            {
+                win.set_packages_note(format!("Failed to open output folder: {e}").into());
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_toggle_keep_original_archive(move |keep| {
+            if let Some(win) = w.upgrade() {
+                let mode = win.get_theme_mode().to_string();
+                save_prefs(&UiPrefs {
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
+                    keep_original_archive: keep,
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_refresh_scheduler(move || {
+            if let Some(win) = w.upgrade() {
+                enqueue(&tx, UiCmd::FetchQueues, Some(&win));
+                enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_add_schedule(
+            move |name, qid_str, start_str, end_str, speed_str, days_mask, pause_on_end| {
+                let Some(win) = w.upgrade() else { return };
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    win.set_scheduler_note("Enter a schedule name.".into());
+                    return;
+                }
+                let Some(start_minute) = parse_hhmm(start_str.as_str()) else {
+                    win.set_scheduler_note("Start time must be HH:MM (00:00â€“23:59).".into());
+                    return;
+                };
+                let Some(end_minute) = parse_hhmm(end_str.as_str()) else {
+                    win.set_scheduler_note("End time must be HH:MM (00:00â€“23:59).".into());
+                    return;
+                };
+                let Some(speed_kbps) = parse_speed_kbps(speed_str.as_str()) else {
+                    win.set_scheduler_note("Invalid speed cap (KB/s).".into());
+                    return;
+                };
+                let queue_id = if qid_str.trim().is_empty() {
+                    None
+                } else {
+                    qid_str.trim().parse::<u64>().ok()
+                };
+                let dm = (days_mask.clamp(0, 127)) as u8;
+                if dm == 0 {
+                    win.set_scheduler_note("Select at least one day of the week.".into());
+                    return;
+                }
+                enqueue(
+                    &tx,
+                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
+                        id: None,
+                        queue_id,
+                        name,
+                        enabled: true,
+                        start_minute,
+                        end_minute,
+                        days_mask: dm,
+                        speed_limit_bps: speed_kbps.saturating_mul(1024),
+                        action_on_start: if speed_kbps > 0 {
+                            ScheduleStartActionSpec::SpeedLimit
+                        } else {
+                            ScheduleStartActionSpec::Resume
+                        },
+                        action_on_end: if pause_on_end {
+                            ScheduleEndActionSpec::Pause
+                        } else {
+                            ScheduleEndActionSpec::None
+                        },
+                    }),
+                    Some(&win),
+                );
+                win.set_scheduler_note("Saving scheduleâ€¦".into());
+            },
+        );
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        let st = view_state.clone();
+        window.on_toggle_schedule(move |id_str, enabled| {
+            let Ok(id) = id_str.trim().parse::<u64>() else {
+                return;
+            };
+            let existing = st
+                .lock()
+                .ok()
+                .and_then(|g| g.schedules.iter().find(|s| s.id == id).cloned());
+            if let (Some(s), Some(win)) = (existing, w.upgrade()) {
+                enqueue(
+                    &tx,
+                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
+                        id: Some(s.id),
+                        queue_id: s.queue_id,
+                        name: s.name,
+                        enabled,
+                        start_minute: s.start_minute,
+                        end_minute: s.end_minute,
+                        days_mask: s.days_mask,
+                        speed_limit_bps: s.speed_limit_bps,
+                        action_on_start: s.action_on_start,
+                        action_on_end: s.action_on_end,
+                    }),
+                    Some(&win),
+                );
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_delete_schedule(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::DeleteSchedule(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_save_archive_passwords(move |raw| {
+            let passwords: Vec<String> = raw
+                .split([',', '\n', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if passwords.is_empty() {
+                return;
+            }
+            if let Some(win) = w.upgrade() {
+                win.set_archive_passwords_input(SharedString::default());
+                win.set_archive_settings_note("Saving archive passwords to OS keyringâ€¦".into());
+                enqueue(&tx, UiCmd::SetArchivePasswords(passwords), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_clear_archive_passwords(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_archive_settings_note("Clearing stored archive passwordsâ€¦".into());
+                enqueue(&tx, UiCmd::ClearArchivePasswords, Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_save_external_archive_tool(move |raw_path| {
+            if let Some(win) = w.upgrade() {
+                let p = raw_path.trim().to_string();
+                if !p.is_empty() && !Path::new(&p).is_absolute() {
+                    win.set_archive_settings_note(
+                        "External RAR tool must be an absolute path (never PATH).".into(),
+                    );
+                    return;
+                }
+                let mode = win.get_theme_mode().to_string();
+                save_prefs(&UiPrefs {
+                    dark_mode: mode != "light",
+                    theme_mode: mode,
+                    compact_mode: win.get_compact_mode(),
+                    show_details: win.get_show_details(),
+                    external_archive_tool_path: p.clone(),
+                    keep_original_archive: win.get_keep_original_archive(),
+                });
+                win.set_archive_settings_note(if p.is_empty() {
+                    "Cleared external RAR tool path.".into()
+                } else {
+                    "Saved external RAR tool path.".into()
+                });
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_add_packagizer_rule(move |name, host, ext, cat, auto_extract| {
+            let Some(win) = w.upgrade() else { return };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                win.set_archive_settings_note("Rule name is required.".into());
+                return;
+            }
+            let rule = PackagizerRuleInfo {
+                id: 0,
+                name,
+                enabled: true,
+                priority: 0,
+                host_pattern: non_empty(host.as_str()),
+                glob_pattern: None,
+                extension: non_empty(ext.trim().trim_start_matches('.')),
+                mime_prefix: None,
+                min_size_bytes: None,
+                target_category: non_empty(cat.as_str()),
+                target_dir: None,
+                target_queue_id: None,
+                target_priority: None,
+                auto_extract,
+                package_template: None,
+            };
+            win.set_rule_name_input(SharedString::default());
+            win.set_rule_host_input(SharedString::default());
+            win.set_rule_ext_input(SharedString::default());
+            win.set_rule_category_input(SharedString::default());
+            win.set_rule_auto_extract_input(false);
+            win.set_archive_settings_note("Saving Packagizer ruleâ€¦".into());
+            enqueue(&tx, UiCmd::UpsertPackagizerRule(rule), Some(&win));
+        });
+    }
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_delete_packagizer_rule(move |id_str| {
+            if let Ok(id) = id_str.trim().parse::<u64>()
+                && let Some(win) = w.upgrade()
+            {
+                enqueue(&tx, UiCmd::DeletePackagizerRule(id), Some(&win));
+            }
+        });
+    }
+    {
+        let w = window.as_weak();
+        window.on_dismiss_event_lagged(move || {
+            if let Some(win) = w.upgrade() {
+                win.set_event_lagged_banner(SharedString::default());
             }
         });
     }
@@ -1268,6 +2285,7 @@ fn main() {
                 win.set_show_settings_dialog(true);
                 enqueue(&tx, UiCmd::FetchSettings, Some(&win));
                 enqueue(&tx, UiCmd::FetchQueues, Some(&win));
+                enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
             }
         });
     }
@@ -1375,7 +2393,7 @@ fn main() {
                         win.set_settings_note("Waiting for current settings to load...".into());
                         return;
                     }
-                    win.set_settings_note("Saving…".into());
+                    win.set_settings_note("Savingâ€¦".into());
                     let _ = st_save.lock().map(|mut g| g.max_per_host = max_per_host);
                     if !enqueue(
                         &tx,
@@ -1407,7 +2425,9 @@ fn enqueue(tx: &mpsc::Sender<UiCmd>, cmd: UiCmd, win: Option<&MainWindow>) -> bo
         Ok(()) => true,
         Err(_) => {
             if let Some(win) = win {
-                win.set_status_banner("Command queue full — action not sent, please retry.".into());
+                win.set_status_banner(
+                    "Command queue full â€” action not sent, please retry.".into(),
+                );
             }
             false
         }
@@ -1419,7 +2439,7 @@ fn parse_selected_id(win: &MainWindow) -> Option<u64> {
 }
 
 /// Parses the settings speed-limit field (KB/s) into KB/s. Accepts a plain
-/// number ("500"), suffixed forms ("500k", "2m", "1gb" — multipliers are
+/// number ("500"), suffixed forms ("500k", "2m", "1gb" â€” multipliers are
 /// KB-based), and empty as 0 (unlimited). Anything else is `None` so the
 /// caller can refuse the save instead of silently treating garbage as 0
 /// (which would remove the limit the user meant to set).
@@ -1630,6 +2650,8 @@ async fn ipc_worker(
         let mut sidecar_req_id: Option<u64> = None;
         let mut update_req_id: Option<u64> = None;
         let mut settings_save_req_id: Option<u64> = None;
+        let mut probe_grabber_req_id: Option<u64> = None;
+        let mut extract_archive_req: Option<(u64, u64)> = None;
         let mut banner_deadline: Option<Instant> = None;
         let mut staging_list = BTreeMap::<u64, DownloadInfo>::new();
         let mut list_req_id = send_req(
@@ -1649,6 +2671,11 @@ async fn ipc_worker(
         let settings_sent = send_req(&mut writer, &mut next_id, Command::GetSettings).await;
         let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
         let _ = send_req(&mut writer, &mut next_id, Command::GetProxyStatus).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::ListPackages).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::ListSchedules).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::ListPackagizerRules).await;
+        let _ = send_req(&mut writer, &mut next_id, Command::GetArchivePasswordStatus).await;
         if list_req_id.is_none() || status_sent.is_none() || settings_sent.is_none() {
             reader_task.abort();
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1729,6 +2756,9 @@ async fn ipc_worker(
                                             }
                                             list_req_id = None;
                                             dirty = true;
+                                            update_ui(&weak, |win| {
+                                                win.set_event_lagged_banner(SharedString::default());
+                                            });
                                         }
                                     }
                                 }
@@ -1826,7 +2856,7 @@ async fn ipc_worker(
                                             ps.scheme.unwrap_or_else(|| "proxy".into()),
                                             ps.host.unwrap_or_else(|| "configured".into()),
                                             if ps.restart_required {
-                                                " — restart affluxd to apply"
+                                                " â€” restart affluxd to apply"
                                             } else {
                                                 ""
                                             }
@@ -1848,7 +2878,7 @@ async fn ipc_worker(
                                         banner_deadline = Some(Instant::now() + Duration::from_secs(6));
                                         update_ui(&weak, |win| {
                                             win.set_status_banner(
-                                                "Adaptive media download started — muxing with ffmpeg into your downloads folder.".into(),
+                                                "Adaptive media download started â€” muxing with ffmpeg into your downloads folder.".into(),
                                             );
                                         });
                                     } else if refresh_req_id == Some(id) {
@@ -1894,6 +2924,18 @@ async fn ipc_worker(
                                         update_ui(&weak, move |win| {
                                             win.set_settings_update_status(format!("Update check failed: {msg}").into());
                                         });
+                                    } else if probe_grabber_req_id == Some(id) {
+                                        probe_grabber_req_id = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_grabber_busy(false);
+                                            win.set_grabber_note(format!("Probe failed: {msg}").into());
+                                        });
+                                    } else if extract_archive_req.is_some_and(|(rid, _)| rid == id) {
+                                        extract_archive_req = None;
+                                        update_ui(&weak, move |win| {
+                                            win.set_packages_busy(false);
+                                            win.set_packages_note(format!("Extraction failed: {msg}").into());
+                                        });
                                     } else {
                                         // Routine per-request error: the connection is
                                         // still alive, so show a transient banner (no
@@ -1911,10 +2953,10 @@ async fn ipc_worker(
                                     }
                                     sidecar_req_id = None;
                                     let summary = if sc.ready {
-                                        format!("Ready · pair {}", sc.yt_dlp_pair_tag)
+                                        format!("Ready Â· pair {}", sc.yt_dlp_pair_tag)
                                     } else {
                                         format!(
-                                            "Not installed / needs update · pair {}",
+                                            "Not installed / needs update Â· pair {}",
                                             sc.yt_dlp_pair_tag
                                         )
                                     };
@@ -1926,21 +2968,22 @@ async fn ipc_worker(
                                                 format!("{} (system: {})", it.version, sys_v)
                                             } else if let Some(iv) = &it.installed_version {
                                                 if iv != &it.version {
-                                                    format!("{} → {}", iv, it.version)
+                                                    format!("{} â†’ {}", iv, it.version)
                                                 } else {
                                                     it.version.clone()
                                                 }
                                             } else {
                                                 it.version.clone()
                                             };
+                                            let external = !it.verified && it.system_path.is_some();
                                             let status = if it.verified {
-                                                "Verified".into()
+                                                "SHA-256 verified".into()
                                             } else if it.update_available {
                                                 "Update available".into()
                                             } else if it.installed {
                                                 "Outdated / Unverified".into()
-                                            } else if it.system_path.is_some() {
-                                                "On PATH (unverified)".into()
+                                            } else if external {
+                                                "System (external)".into()
                                             } else {
                                                 "Missing".into()
                                             };
@@ -1949,6 +2992,7 @@ async fn ipc_worker(
                                                 version: version.into(),
                                                 status,
                                                 verified: it.verified,
+                                                external,
                                             }
                                         })
                                         .collect();
@@ -1969,7 +3013,7 @@ async fn ipc_worker(
                                         "Update check skipped (disabled).".into()
                                     } else if info.update_available {
                                         format!(
-                                            "Update available: {} → {} ({})",
+                                            "Update available: {} â†’ {} ({})",
                                             info.current_version,
                                             info.latest_version,
                                             info.release_url
@@ -1996,11 +3040,11 @@ async fn ipc_worker(
                                             let s = ms / 1000;
                                             format!("{}:{:02}", s / 60, s % 60)
                                         })
-                                        .unwrap_or_else(|| if info.is_live { "LIVE".into() } else { "—".into() });
+                                        .unwrap_or_else(|| if info.is_live { "LIVE".into() } else { "â€”".into() });
                                     let uploader = info
                                         .uploader
                                         .unwrap_or_else(|| "Unknown".into());
-                                    let meta = format!("{uploader} · {dur}");
+                                    let meta = format!("{uploader} Â· {dur}");
                                     let subs = info.subtitle_languages.join(", ");
                                     let best_audio_url = info
                                         .audio_tracks
@@ -2028,7 +3072,7 @@ async fn ipc_worker(
                                         );
                                         let queueable = true;
                                         let res = match (t.width, t.height) {
-                                            (Some(w), Some(h)) => format!("{w}×{h}"),
+                                            (Some(w), Some(h)) => format!("{w}Ã—{h}"),
                                             _ => String::new(),
                                         };
                                         let br = t
@@ -2051,7 +3095,7 @@ async fn ipc_worker(
                                             id: t.id.into(),
                                             kind: t.kind.to_ascii_uppercase().into(),
                                             label: t.label.into(),
-                                            meta: parts.join(" · ").into(),
+                                            meta: parts.join(" Â· ").into(),
                                             url: t.url.into(),
                                             queueable,
                                         });
@@ -2158,19 +3202,128 @@ async fn ipc_worker(
                                         )));
                                     });
                                 }
+                                ResponsePayload::LinkGrabberList(list) => {
+                                    let count = list.len();
+                                    let clear_busy = probe_grabber_req_id.is_none();
+                                    if let Ok(mut g) = state.lock() {
+                                        let prev_groups: BTreeSet<String> = g
+                                            .grabber_items
+                                            .iter()
+                                            .map(|it| it.package_name.clone())
+                                            .collect();
+                                        for it in &list {
+                                            if !prev_groups.contains(&it.package_name) {
+                                                g.expanded_grabber_groups
+                                                    .insert(it.package_name.clone());
+                                            }
+                                        }
+                                        g.grabber_items = list;
+                                    }
+                                    let st = state.clone();
+                                    update_ui(&weak, move |win| {
+                                        if clear_busy {
+                                            win.set_grabber_busy(false);
+                                        }
+                                        win.set_count_grabber(count.to_string().into());
+                                        refresh_grabber_model(win, &st);
+                                    });
+                                }
+                                ResponsePayload::PackageList(list) => {
+                                    let count = list.len();
+                                    if let Ok(mut g) = state.lock() {
+                                        let prev_ids: BTreeSet<u64> =
+                                            g.packages.iter().map(|p| p.id).collect();
+                                        for p in &list {
+                                            if !prev_ids.contains(&p.id) {
+                                                g.expanded_packages.insert(p.id);
+                                            }
+                                        }
+                                        g.packages = list;
+                                    }
+                                    let st = state.clone();
+                                    update_ui(&weak, move |win| {
+                                        win.set_count_packages(count.to_string().into());
+                                        refresh_packages_model(win, &st);
+                                    });
+                                }
+                                ResponsePayload::Package(_) => {
+                                    let _ = send_req(&mut writer, &mut next_id, Command::ListPackages).await;
+                                }
+                                ResponsePayload::ArchiveExtracted(res) => {
+                                    if let Some((rid, dl_id)) = extract_archive_req
+                                        && rid == id
+                                    {
+                                        extract_archive_req = None;
+                                        if let Ok(mut g) = state.lock() {
+                                            g.extracted_outputs.insert(dl_id, res.output_dir.clone());
+                                        }
+                                    }
+                                    let msg = match res.delete_warning {
+                                        Some(w) => format!(
+                                            "Extracted {} file(s) ({}) to {} â€” warning: {w}",
+                                            res.extracted_files, res.format, res.output_dir
+                                        ),
+                                        None => format!(
+                                            "Extracted {} file(s) ({}) to {}",
+                                            res.extracted_files, res.format, res.output_dir
+                                        ),
+                                    };
+                                    let st = state.clone();
+                                    update_ui(&weak, move |win| {
+                                        win.set_packages_busy(false);
+                                        win.set_packages_note(msg.into());
+                                        refresh_packages_model(win, &st);
+                                    });
+                                    let _ = send_req(&mut writer, &mut next_id, Command::ListPackages).await;
+                                }
+                                ResponsePayload::ScheduleList(list) => {
+                                    let count = list.len();
+                                    if let Ok(mut g) = state.lock() {
+                                        g.schedules = list;
+                                    }
+                                    let st = state.clone();
+                                    update_ui(&weak, move |win| {
+                                        win.set_count_schedules(count.to_string().into());
+                                        refresh_scheduler_model(win, &st);
+                                    });
+                                }
+                                ResponsePayload::Schedule(_) => {
+                                    update_ui(&weak, |win| {
+                                        win.set_scheduler_note("Schedule saved.".into());
+                                    });
+                                    let _ = send_req(&mut writer, &mut next_id, Command::ListSchedules).await;
+                                }
+                                ResponsePayload::PackagizerRuleList(list) => {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.packagizer_rules = list;
+                                    }
+                                    let st = state.clone();
+                                    update_ui(&weak, move |win| {
+                                        refresh_rules_model(win, &st);
+                                    });
+                                }
+                                ResponsePayload::PackagizerRule(_) => {
+                                    update_ui(&weak, |win| {
+                                        win.set_archive_settings_note("Packagizer rule saved.".into());
+                                    });
+                                    let _ = send_req(&mut writer, &mut next_id, Command::ListPackagizerRules).await;
+                                }
+                                ResponsePayload::ArchivePasswordStatus(ps) => {
+                                    let summary = format!(
+                                        "Archive passwords: {} stored ({})",
+                                        ps.count, ps.storage
+                                    );
+                                    if let Ok(mut g) = state.lock() {
+                                        g.archive_password_status = Some(ps);
+                                    }
+                                    update_ui(&weak, move |win| {
+                                        win.set_archive_password_status_text(summary.into());
+                                    });
+                                }
                                 ResponsePayload::Handshake(_)
                                 | ResponsePayload::Pong
-                                | ResponsePayload::Schedule(_)
-                                | ResponsePayload::ScheduleList(_)
                                 | ResponsePayload::Category(_)
                                 | ResponsePayload::CategoryList(_)
-                                | ResponsePayload::Package(_)
-                                | ResponsePayload::PackageList(_)
-                                | ResponsePayload::ArchiveExtracted(_)
-                                | ResponsePayload::LinkGrabberList(_)
-                                | ResponsePayload::PackagizerRule(_)
-                                | ResponsePayload::PackagizerRuleList(_)
-                                | ResponsePayload::ArchivePasswordStatus(_)
                                 | ResponsePayload::Count(_) => {}
                             }
                         }
@@ -2279,8 +3432,16 @@ async fn ipc_worker(
                                     );
                                 });
                             }
-                            DownloadEvent::ResyncRequired { .. } => {
+                            DownloadEvent::ResyncRequired { skipped } => {
                                 staging_list.clear();
+                                update_ui(&weak, move |win| {
+                                    win.set_event_lagged_banner(
+                                        format!(
+                                            "Event stream lagged ({skipped} skipped) â€” resyncing transfer list from daemon."
+                                        )
+                                        .into(),
+                                    );
+                                });
                                 list_req_id = send_req(
                                     &mut writer,
                                     &mut next_id,
@@ -2605,6 +3766,152 @@ async fn ipc_worker(
                             let _ = send_req(&mut writer, &mut next_id, Command::DeleteQueue { id }).await;
                             let _ = send_req(&mut writer, &mut next_id, Command::ListQueues).await;
                         }
+                        UiCmd::GrabLinks(urls) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::GrabLinks { urls }).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                        }
+                        UiCmd::RefreshGrabber => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                        }
+                        UiCmd::ProbeGrabber => {
+                            let sent = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::ProbeLinkGrabber { ids: Vec::new() },
+                            )
+                            .await;
+                            probe_grabber_req_id = sent;
+                            if sent.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_grabber_busy(false);
+                                    win.set_grabber_note("Probe failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::SetGrabberSelected { ids, selected } => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::SetLinkGrabberSelected { ids, selected },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                        }
+                        UiCmd::StartGrabberSelected => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::StartLinkGrabber { ids: Vec::new() },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListPackages).await;
+                            list_req_id = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::ListDownloads(ListDownloadsRequest {
+                                    cursor: None,
+                                    limit: Some(200),
+                                    filter: None,
+                                    category: None,
+                                    queue_id: None,
+                                    search: None,
+                                }),
+                            )
+                            .await;
+                        }
+                        UiCmd::RemoveGrabberOffline => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::RemoveLinkGrabber {
+                                    ids: Vec::new(),
+                                    offline_only: true,
+                                },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                        }
+                        UiCmd::ClearGrabber => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ClearLinkGrabber).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListLinkGrabber).await;
+                        }
+                        UiCmd::RefreshPackages => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListPackages).await;
+                        }
+                        UiCmd::ExtractArchive {
+                            download_id,
+                            delete_after,
+                            external_tool_path,
+                        } => {
+                            let sent = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::ExtractArchive {
+                                    download_id,
+                                    delete_after,
+                                    external_tool_path,
+                                },
+                            )
+                            .await;
+                            extract_archive_req = sent.map(|rid| (rid, download_id));
+                            if sent.is_none() {
+                                update_ui(&weak, |win| {
+                                    win.set_packages_busy(false);
+                                    win.set_packages_note("Extraction failed: daemon unreachable.".into());
+                                });
+                            }
+                        }
+                        UiCmd::RefreshScheduler => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListSchedules).await;
+                        }
+                        UiCmd::UpsertSchedule(req) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::UpsertSchedule(req)).await;
+                        }
+                        UiCmd::DeleteSchedule(id) => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::DeleteSchedule { id }).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListSchedules).await;
+                        }
+                        UiCmd::FetchArchiveSettings => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetArchivePasswordStatus).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListPackagizerRules).await;
+                        }
+                        UiCmd::SetArchivePasswords(passwords) => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::SetArchivePasswords { passwords },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetArchivePasswordStatus).await;
+                            update_ui(&weak, |win| {
+                                win.set_archive_settings_note("Archive passwords saved.".into());
+                            });
+                        }
+                        UiCmd::ClearArchivePasswords => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::ClearArchivePasswords).await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::GetArchivePasswordStatus).await;
+                            update_ui(&weak, |win| {
+                                win.set_archive_settings_note("Archive passwords cleared.".into());
+                            });
+                        }
+                        UiCmd::UpsertPackagizerRule(rule) => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::UpsertPackagizerRule(rule),
+                            )
+                            .await;
+                        }
+                        UiCmd::DeletePackagizerRule(id) => {
+                            let _ = send_req(
+                                &mut writer,
+                                &mut next_id,
+                                Command::DeletePackagizerRule { id },
+                            )
+                            .await;
+                            let _ = send_req(&mut writer, &mut next_id, Command::ListPackagizerRules).await;
+                        }
                     }
                 }
             }
@@ -2787,7 +4094,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 speed_text: if info.state == DownloadState::Downloading && info.speed_bps > 0 {
                     format_speed(info.speed_bps).into()
                 } else {
-                    "—".into()
+                    "â€”".into()
                 },
                 error_text: info.error.clone().unwrap_or_default().into(),
                 selected: effective_selected == Some(info.id),
@@ -2851,13 +4158,25 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         })
         .count();
     let total_count = guard.downloads.len();
-    win.set_counts_text(format!("{active_count} active · {total_count} total").into());
+    win.set_counts_text(format!("{active_count} active Â· {total_count} total").into());
     win.set_count_all(total_count.to_string().into());
     win.set_count_downloading(active_count.to_string().into());
     win.set_count_queued(queued_count.to_string().into());
     win.set_count_paused(paused_count.to_string().into());
     win.set_count_completed(completed_count.to_string().into());
     win.set_count_failed(failed_count.to_string().into());
+    let extracting_count = guard
+        .downloads
+        .values()
+        .filter(|d| d.source_kind == "extracting")
+        .count();
+    if extracting_count > 0 {
+        win.set_extracting_banner(
+            format!("Extracting media metadata for {extracting_count} item(s)â€¦").into(),
+        );
+    } else {
+        win.set_extracting_banner(SharedString::default());
+    }
 
     // Build dynamic category & queue sidebar filters + settings queue manager rows.
     let mut cat_counts = BTreeMap::<String, usize>::new();
@@ -2902,7 +4221,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 id: q.id.to_string().into(),
                 name: q.name.clone().into(),
                 meta: format!(
-                    "max {} · {} · {}",
+                    "max {} Â· {} Â· {}",
                     q.max_concurrent,
                     cap,
                     if q.enabled { "enabled" } else { "paused" }
@@ -2923,7 +4242,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         .sum();
     win.set_kpi_summary_text(
         format!(
-            "Active: {active_count}  ·  Speed: {}  ·  Queued: {queued_count}  ·  Completed: {completed_count}  ·  Queues: {q_count}",
+            "Active: {active_count}  Â·  Speed: {}  Â·  Queued: {queued_count}  Â·  Completed: {completed_count}  Â·  Queues: {q_count}",
             format_speed(agg_speed_kpi)
         )
         .into(),
@@ -2976,7 +4295,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
             if info.state == DownloadState::Downloading && info.speed_bps > 0 {
                 format_speed(info.speed_bps).into()
             } else {
-                "—".into()
+                "â€”".into()
             },
         );
         win.set_detail_eta_text(format_eta(info).into());
@@ -3033,7 +4352,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         win.set_detail_progress_text(SharedString::default());
         win.set_detail_size_text(SharedString::default());
         win.set_detail_speed_text(SharedString::default());
-        win.set_detail_eta_text("—".into());
+        win.set_detail_eta_text("â€”".into());
         win.set_detail_category_text(SharedString::default());
         win.set_detail_queue_text(SharedString::default());
         win.set_detail_path_text(SharedString::default());
@@ -3092,10 +4411,10 @@ pub fn format_speed(bps: u64) -> String {
 
 pub fn format_eta(info: &DownloadInfo) -> String {
     if info.state != DownloadState::Downloading || info.speed_bps == 0 {
-        return "—".into();
+        return "â€”".into();
     }
     let Some(total) = info.total_bytes else {
-        return "—".into();
+        return "â€”".into();
     };
     let remaining = total.saturating_sub(info.downloaded_bytes);
     if remaining == 0 {
@@ -3174,6 +4493,405 @@ fn open_local_path(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
+    let Ok(guard) = state.lock() else {
+        return;
+    };
+    let mut group_order = BTreeMap::<String, Vec<&LinkGrabberItemInfo>>::new();
+    let mut online_total = 0usize;
+    let mut offline_total = 0usize;
+    for it in &guard.grabber_items {
+        match it.availability {
+            LinkAvailabilitySpec::Online => online_total += 1,
+            LinkAvailabilitySpec::Offline => offline_total += 1,
+            _ => {}
+        }
+        group_order
+            .entry(it.package_name.clone())
+            .or_default()
+            .push(it);
+    }
+
+    let groups: Vec<LinkGrabberGroupRow> = group_order
+        .iter()
+        .map(|(name, list)| {
+            let online = list
+                .iter()
+                .filter(|it| it.availability == LinkAvailabilitySpec::Online)
+                .count();
+            let offline = list
+                .iter()
+                .filter(|it| it.availability == LinkAvailabilitySpec::Offline)
+                .count();
+            let all_selected = !list.is_empty() && list.iter().all(|it| it.selected);
+            let bytes_sum: u64 = list.iter().filter_map(|it| it.total_bytes).sum();
+            let rule_badge = list
+                .iter()
+                .find_map(|it| it.target_category.clone())
+                .unwrap_or_default();
+            let summary = if bytes_sum > 0 {
+                format!(
+                    "{} file(s) Â· {} Â· {online} online",
+                    list.len(),
+                    format_bytes(bytes_sum)
+                )
+            } else {
+                format!("{} file(s) Â· {online} online", list.len())
+            };
+            LinkGrabberGroupRow {
+                name: name.clone().into(),
+                summary: summary.into(),
+                rule_badge: rule_badge.into(),
+                item_count: list.len() as i32,
+                online_count: online as i32,
+                offline_count: offline as i32,
+                all_selected,
+                expanded: guard.expanded_grabber_groups.contains(name),
+            }
+        })
+        .collect();
+
+    let items: Vec<LinkGrabberItemRow> = guard
+        .grabber_items
+        .iter()
+        .map(|it| {
+            let avail = match it.availability {
+                LinkAvailabilitySpec::Online => "online",
+                LinkAvailabilitySpec::Offline => "offline",
+                LinkAvailabilitySpec::Checking => "checking",
+                LinkAvailabilitySpec::Unknown => "unknown",
+            };
+            LinkGrabberItemRow {
+                id: it.id.to_string().into(),
+                package_name: it.package_name.clone().into(),
+                filename: it.filename.clone().into(),
+                host: it.host.clone().into(),
+                availability: avail.into(),
+                size_text: it
+                    .total_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "â€”".into())
+                    .into(),
+                mime_text: it.mime_type.clone().unwrap_or_default().into(),
+                rule_badge: it.target_category.clone().unwrap_or_default().into(),
+                is_duplicate: it.is_duplicate,
+                auto_extract: it.auto_extract,
+                selected: it.selected,
+                error_text: it.error_message.clone().unwrap_or_default().into(),
+            }
+        })
+        .collect();
+
+    let summary = format!(
+        "{} link(s) Â· {} package(s) Â· {online_total} online Â· {offline_total} offline",
+        guard.grabber_items.len(),
+        groups.len()
+    );
+    win.set_grabber_summary_text(summary.into());
+    win.set_count_grabber(guard.grabber_items.len().to_string().into());
+    win.set_grabber_groups(ModelRc::from(Rc::new(VecModel::from(groups))));
+    win.set_grabber_items(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+fn detect_archive_format_label(filename: &str) -> Option<(&'static str, bool)> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some(("TAR.GZ", false))
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        Some(("TAR.XZ", false))
+    } else if lower.ends_with(".tar") {
+        Some(("TAR", false))
+    } else if lower.ends_with(".zip") {
+        Some(("ZIP", false))
+    } else if lower.ends_with(".7z") {
+        Some(("7Z", false))
+    } else if lower.ends_with(".gz") {
+        Some(("GZ", false))
+    } else if lower.ends_with(".xz") {
+        Some(("XZ", false))
+    } else if lower.ends_with(".rar") {
+        Some(("RAR (ext)", true))
+    } else {
+        None
+    }
+}
+
+fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
+    let Ok(guard) = state.lock() else {
+        return;
+    };
+
+    let mut pkg_rows = Vec::with_capacity(guard.packages.len());
+    let mut pkg_files = Vec::new();
+    for pkg in &guard.packages {
+        let members: Vec<&DownloadInfo> = guard
+            .downloads
+            .values()
+            .filter(|d| d.package_id == Some(pkg.id))
+            .collect();
+        let total_files = members.len();
+        let completed_files = members
+            .iter()
+            .filter(|d| d.state == DownloadState::Completed)
+            .count();
+        let failed_files = members
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.state,
+                    DownloadState::Failed | DownloadState::RemoteChanged
+                )
+            })
+            .count();
+        let downloading_files = members
+            .iter()
+            .filter(|d| matches!(d.state, DownloadState::Downloading | DownloadState::Probing))
+            .count();
+        let prog = if total_files == 0 {
+            0.0
+        } else {
+            let sum: f32 = members.iter().map(|d| progress_ratio(d)).sum();
+            (sum / total_files as f32).clamp(0.0, 1.0)
+        };
+        let (status_label, state_key) = if total_files > 0 && completed_files == total_files {
+            ("Completed", "completed")
+        } else if failed_files > 0 {
+            ("Has Failed", "failed")
+        } else if downloading_files > 0 {
+            ("Downloading", "downloading")
+        } else {
+            ("Queued", "queued")
+        };
+        let meta = format!(
+            "{total_files} file(s) Â· {completed_files} done{}",
+            pkg.category
+                .as_deref()
+                .map(|c| format!(" Â· {c}"))
+                .unwrap_or_default()
+        );
+        pkg_rows.push(PackageRow {
+            id: pkg.id.to_string().into(),
+            name: pkg.name.clone().into(),
+            meta: meta.into(),
+            progress_percent: prog,
+            status_label: status_label.into(),
+            state_key: state_key.into(),
+            auto_extract: pkg.auto_extract,
+            archive_extracted: pkg.archive_extracted,
+            expanded: guard.expanded_packages.contains(&pkg.id),
+        });
+        for d in members {
+            pkg_files.push(PackageFileRow {
+                id: d.id.to_string().into(),
+                package_id: pkg.id.to_string().into(),
+                filename: d.filename.clone().into(),
+                host: d.host.clone().into(),
+                state_label: state_label(d.state).into(),
+                state_key: state_key_for_dl(d.state).into(),
+                progress_percent: progress_ratio(d),
+                size_text: d
+                    .total_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "â€”".into())
+                    .into(),
+                is_archive: detect_archive_format_label(&d.filename).is_some(),
+            });
+        }
+    }
+
+    let mut archives = Vec::new();
+    for d in guard.downloads.values().rev() {
+        let Some((fmt, is_rar)) = detect_archive_format_label(&d.filename) else {
+            continue;
+        };
+        let out_dir = guard
+            .extracted_outputs
+            .get(&d.id)
+            .cloned()
+            .unwrap_or_default();
+        let extracted = !out_dir.is_empty();
+        let can_extract = d.state == DownloadState::Completed;
+        let (st_label, st_key) = if extracted {
+            ("Extracted", "completed")
+        } else if can_extract {
+            ("Ready", "queued")
+        } else {
+            (state_label(d.state), state_key_for_dl(d.state))
+        };
+        archives.push(ArchiveRow {
+            download_id: d.id.to_string().into(),
+            filename: d.filename.clone().into(),
+            format_label: fmt.into(),
+            status_label: st_label.into(),
+            state_key: st_key.into(),
+            output_dir: out_dir.into(),
+            size_text: d
+                .total_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "â€”".into())
+                .into(),
+            can_extract,
+            can_open: extracted,
+            is_rar,
+        });
+    }
+
+    win.set_count_packages(pkg_rows.len().to_string().into());
+    win.set_packages(ModelRc::from(Rc::new(VecModel::from(pkg_rows))));
+    win.set_package_files(ModelRc::from(Rc::new(VecModel::from(pkg_files))));
+    win.set_archives(ModelRc::from(Rc::new(VecModel::from(archives))));
+}
+
+fn state_key_for_dl(st: DownloadState) -> &'static str {
+    state_key(st)
+}
+
+fn parse_hhmm(raw: &str) -> Option<u16> {
+    let s = raw.trim();
+    let (h, m) = s.split_once(':')?;
+    let hh = h.parse::<u16>().ok()?;
+    let mm = m.parse::<u16>().ok()?;
+    if hh < 24 && mm < 60 {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+fn format_hhmm(minute: u16) -> String {
+    format!("{:02}:{:02}", (minute / 60) % 24, minute % 60)
+}
+
+fn format_days_mask(mask: u8) -> String {
+    if mask & 127 == 127 {
+        return "Daily".into();
+    }
+    if mask & 127 == 0b001_1111 {
+        return "Weekdays".into();
+    }
+    if mask & 127 == 0b110_0000 {
+        return "Weekends".into();
+    }
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let parts: Vec<&str> = NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1u8 << i) != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if parts.is_empty() {
+        "None".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn refresh_scheduler_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
+    let Ok(guard) = state.lock() else {
+        return;
+    };
+    let rows: Vec<ScheduleRow> = guard
+        .schedules
+        .iter()
+        .map(|s| {
+            let queue_label = s
+                .queue_id
+                .and_then(|qid| {
+                    guard
+                        .queues
+                        .iter()
+                        .find(|q| q.id == qid)
+                        .map(|q| q.name.clone())
+                })
+                .unwrap_or_else(|| "All Queues".into());
+            let speed = if s.speed_limit_bps > 0 {
+                format!("limit {}", format_speed(s.speed_limit_bps))
+            } else {
+                "unlimited".into()
+            };
+            let start_act = match s.action_on_start {
+                ScheduleStartActionSpec::Resume => "Resume",
+                ScheduleStartActionSpec::SpeedLimit => "Speed limit",
+            };
+            let end_act = match s.action_on_end {
+                ScheduleEndActionSpec::Pause => "Pause",
+                ScheduleEndActionSpec::None => "None",
+            };
+            ScheduleRow {
+                id: s.id.to_string().into(),
+                name: s.name.clone().into(),
+                queue_label: queue_label.into(),
+                window_label: format!(
+                    "{} â†’ {} ({speed})",
+                    format_hhmm(s.start_minute),
+                    format_hhmm(s.end_minute)
+                )
+                .into(),
+                days_label: format_days_mask(s.days_mask).into(),
+                actions_label: format!("On start: {start_act} Â· On end: {end_act}").into(),
+                enabled: s.enabled,
+                start_frac: (s.start_minute as f32 / 1440.0).clamp(0.0, 1.0),
+                end_frac: (s.end_minute as f32 / 1440.0).clamp(0.0, 1.0),
+                wraps_midnight: s.end_minute <= s.start_minute,
+            }
+        })
+        .collect();
+    win.set_count_schedules(rows.len().to_string().into());
+    win.set_schedules(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+fn refresh_rules_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
+    let Ok(guard) = state.lock() else {
+        return;
+    };
+    let rows: Vec<PackagizerRuleRow> = guard
+        .packagizer_rules
+        .iter()
+        .map(|r| {
+            let mut m = Vec::new();
+            if let Some(h) = &r.host_pattern {
+                m.push(format!("host:{h}"));
+            }
+            if let Some(g) = &r.glob_pattern {
+                m.push(format!("glob:{g}"));
+            }
+            if let Some(e) = &r.extension {
+                m.push(format!("ext:.{e}"));
+            }
+            let match_summary = if m.is_empty() {
+                "any link".into()
+            } else {
+                m.join(" Â· ")
+            };
+            let mut a = Vec::new();
+            if let Some(c) = &r.target_category {
+                a.push(format!("cat:{c}"));
+            }
+            if let Some(q) = r.target_queue_id {
+                a.push(format!("queue:#{q}"));
+            }
+            if r.auto_extract {
+                a.push("auto-extract".into());
+            }
+            let action_summary = if a.is_empty() {
+                "no action".into()
+            } else {
+                a.join(" Â· ")
+            };
+            PackagizerRuleRow {
+                id: r.id.to_string().into(),
+                name: r.name.clone().into(),
+                match_summary: match_summary.into(),
+                action_summary: action_summary.into(),
+                priority_text: format!("P{}", r.priority).into(),
+                enabled: r.enabled,
+                auto_extract: r.auto_extract,
+            }
+        })
+        .collect();
+    win.set_packagizer_rules(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3233,6 +4951,7 @@ mod tests {
             source_kind: "http".into(),
             speed_limit_bps: 0,
             has_auth_data: false,
+            package_id: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         };
@@ -3240,7 +4959,7 @@ mod tests {
         info.speed_bps = 10_000;
         assert_eq!(format_eta(&info), "12s");
         info.state = DownloadState::Paused;
-        assert_eq!(format_eta(&info), "—");
+        assert_eq!(format_eta(&info), "â€”");
     }
 
     #[test]
@@ -3294,6 +5013,7 @@ mod tests {
             source_kind: "http".into(),
             speed_limit_bps: 0,
             has_auth_data: false,
+            package_id: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         };
