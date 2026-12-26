@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      warm_cache_only:
+        description: "Only build release binaries to warm the main-branch Cargo cache (skip packaging/upload)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +21,7 @@ env:
 jobs:
   extensions:
     name: Package browser extensions
+    if: inputs.warm_cache_only != true
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -122,6 +129,12 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Tags are isolated from each other by GitHub Actions cache scoping;
+          # save only on main so future v* tags read the shared release cache
+          # instead of writing unreachable per-tag copies.
+          shared-key: release-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -140,7 +153,7 @@ jobs:
           cargo build --release --locked -p afflux-installer
 
       - name: Stage bundle and .deb (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.warm_cache_only != true
         run: |
           set -euo pipefail
           ver="$(grep -m1 '^version = "' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -218,7 +231,7 @@ jobs:
           sha256sum "$deb_name" > "${deb_name}.sha256"
 
       - name: Stage bundle and Setup.exe (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.warm_cache_only != true
         shell: pwsh
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
@@ -238,6 +251,7 @@ jobs:
           "$sh  $setupExe" | Out-File -Encoding ascii "${setupExe}.sha256"
 
       - name: Upload desktop bundle
+        if: inputs.warm_cache_only != true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: afflux-${{ matrix.target }}
