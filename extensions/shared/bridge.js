@@ -8,7 +8,7 @@
 //   event:    {"kind":"event","v":5,"event":{"type":"progress",...}}  (BrowserEvent)
 "use strict";
 
-const AFFLUX_PROTOCOL_VERSION = 7;
+const AFFLUX_PROTOCOL_VERSION = 8;
 const AFFLUX_NMH_HOST = "io.afflux.nmh";
 const AFFLUX_EXTENSION_VERSION = "0.3.0";
 

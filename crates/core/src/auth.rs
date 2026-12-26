@@ -26,6 +26,72 @@ const KEYRING_SERVICE: &str = "afflux";
 const KEYRING_USER: &str = "master-key-v1";
 #[cfg(any(windows, target_os = "linux"))]
 const KEYRING_PROXY_USER: &str = "proxy-url-v1";
+#[cfg(any(windows, target_os = "linux"))]
+const KEYRING_ARCHIVE_PASSWORDS_USER: &str = "archive-passwords-v1";
+
+/// Loads encrypted archive extraction passwords from the OS keyring.
+/// Never falls back to plaintext files on disk.
+pub fn load_os_archive_passwords() -> Result<Vec<String>, KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ARCHIVE_PASSWORDS_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        match entry.get_password() {
+            Ok(raw) if !raw.trim().is_empty() => serde_json::from_str::<Vec<String>>(&raw)
+                .map_err(|e| KeyError::Corrupt(format!("corrupt archive passwords entry: {e}"))),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(Vec::new()),
+            Err(e) => Err(KeyError::Unavailable(e.to_string())),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Saves archive extraction passwords into the OS keyring (deduplicated, capped at 64 entries).
+pub fn save_os_archive_passwords(passwords: &[String]) -> Result<(), KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let mut clean = Vec::new();
+        for pw in passwords.iter().take(64) {
+            if !pw.is_empty() && !clean.contains(pw) {
+                clean.push(pw.clone());
+            }
+        }
+        let json = serde_json::to_string(&clean)
+            .map_err(|e| KeyError::Unavailable(format!("serialize failed: {e}")))?;
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ARCHIVE_PASSWORDS_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        entry
+            .set_password(&json)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = passwords;
+        Err(KeyError::Unavailable(
+            "OS keyring not supported on this platform".into(),
+        ))
+    }
+}
+
+/// Deletes all saved archive extraction passwords from the OS keyring.
+pub fn delete_os_archive_passwords() -> Result<(), KeyError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ARCHIVE_PASSWORDS_USER)
+            .map_err(|e| KeyError::Unavailable(e.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(KeyError::Unavailable(e.to_string())),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Ok(())
+    }
+}
 
 /// Loads a credentialed proxy URL from the OS keyring, if configured.
 /// Never falls back to plaintext files on disk.

@@ -14,15 +14,17 @@ pub use codec::{
     write_json,
 };
 pub use protocol::{
-    AddDownloadRequest, AddMediaDownloadRequest, BrowserDownloadView, BrowserErrorPayload,
-    BrowserEvent, BrowserResponsePayload, CategoryInfo, ChecksumSpec, ClientKind, Command,
-    DEFAULT_LIST_LIMIT, DaemonSettings, DaemonStatus, DownloadEvent, DownloadInfo, DownloadState,
-    EnqueueMediaRequest, Envelope, ErrorCode, ErrorPayload, HandshakeRequest, HandshakeResponse,
+    AddDownloadRequest, AddMediaDownloadRequest, ArchiveExtractResultInfo, ArchivePasswordStatus,
+    BrowserDownloadView, BrowserErrorPayload, BrowserEvent, BrowserResponsePayload, CategoryInfo,
+    ChecksumSpec, ClientKind, Command, DEFAULT_LIST_LIMIT, DaemonSettings, DaemonStatus,
+    DownloadEvent, DownloadInfo, DownloadState, EnqueueMediaRequest, Envelope, ErrorCode,
+    ErrorPayload, HandshakeRequest, HandshakeResponse, LinkAvailabilitySpec, LinkGrabberItemInfo,
     ListDownloadsRequest, MAX_LIST_LIMIT, MediaInfoView, MediaSidecarItem, MediaSidecarStatus,
-    MediaSubtitleSpec, MediaTrackView, OverwriteMode, PROTOCOL_VERSION, PlaylistEntryView,
-    PlaylistInfoView, PostActionSpec, ProxyStatusInfo, QueueInfo, RecordLiveStreamRequest,
-    RefreshDownloadUrlRequest, ResponsePayload, ScheduleEndActionSpec, ScheduleInfo,
-    ScheduleStartActionSpec, SegmentInfo, SubtitleTrackView, UpdateCheckInfo, UpsertQueueRequest,
-    UpsertScheduleRequest, is_allowed_for_nmh, sanitize_browser_add_request,
+    MediaSubtitleSpec, MediaTrackView, OverwriteMode, PROTOCOL_VERSION, PackageInfo,
+    PackagizerRuleInfo, PlaylistEntryView, PlaylistInfoView, PostActionSpec, ProxyStatusInfo,
+    QueueInfo, RecordLiveStreamRequest, RefreshDownloadUrlRequest, ResponsePayload,
+    ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec, SegmentInfo, SubtitleTrackView,
+    UpdateCheckInfo, UpsertPackageRequest, UpsertQueueRequest, UpsertScheduleRequest,
+    is_allowed_for_nmh, sanitize_browser_add_request,
 };
 pub use transport::{IpcListener, IpcStream, default_endpoint};

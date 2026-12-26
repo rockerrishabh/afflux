@@ -58,6 +58,19 @@ directories = "6.0.0"
 flate2 = { version = "1.1.11", default-features = false, features = [
     "rust_backend",
 ] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = [
+    "std",
+    "xz",
+] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = [
+    "aes256",
+    "deflate",
+] }
+tar = { version = "0.4.47", default-features = false }
+zip = { version = "9.10.1", default-features = false, features = [
+    "deflate-flate2",
+    "aes-crypto",
+] }
 futures-util = { version = "0.3.34", default-features = false, features = [
     "std",
 ] }

@@ -1,5 +1,6 @@
 //! Core download engine, SQLite persistence, and protocol traits for Afflux.
 
+pub mod archive;
 pub mod auth;
 pub mod checksum;
 pub mod db;
@@ -8,8 +9,10 @@ pub mod engine;
 pub mod error;
 pub mod http_parse;
 pub mod limiter;
+pub mod linkgrabber;
 #[cfg(feature = "media")]
 pub mod media;
+pub mod packagizer;
 pub mod post_action;
 pub mod redact;
 pub mod scheduler;
@@ -17,15 +20,21 @@ pub mod segments;
 
 pub const ENGINE_NAME: &str = "afflux-core";
 
+pub use archive::{
+    ArchiveFormat, ExtractArchiveOptions, ExtractResult, MAX_ARCHIVE_ENTRIES,
+    MAX_COMPRESSION_RATIO, MAX_EXTRACTED_BYTES, detect_archive_format, extract_archive_safe,
+    validate_external_extractor_path,
+};
 pub use auth::{
     AdaptiveAuthState, AdaptiveSubtitleSpec, AuthBlob, AuthStore, KeyError, KeyProvider,
-    MemoryKeyProvider, OsKeyringProvider, UnavailableKeyProvider, delete_os_proxy_secret,
-    load_os_proxy_secret, save_os_proxy_secret,
+    MemoryKeyProvider, OsKeyringProvider, UnavailableKeyProvider, delete_os_archive_passwords,
+    delete_os_proxy_secret, load_os_archive_passwords, load_os_proxy_secret,
+    save_os_archive_passwords, save_os_proxy_secret,
 };
 pub use checksum::{ExpectedChecksum, file_md5_hex, file_sha256_hex, verify_file_checksum};
 pub use db::{
     CURRENT_SCHEMA_VERSION, CategoryRecord, Database, DbDurability, DownloadRecord, DownloadState,
-    DuplicateMatch, QueueRecord, ScheduleRecord,
+    DuplicateMatch, LinkGrabberItemRecord, PackageRecord, QueueRecord, ScheduleRecord,
 };
 pub use disk::{available_disk_bytes, ensure_disk_space};
 pub use engine::{
@@ -39,6 +48,14 @@ pub use http_parse::{
     sanitize_filename, select_if_range,
 };
 pub use limiter::SpeedLimiter;
+pub use linkgrabber::{
+    LinkAvailability, LinkProbeOutcome, ProbeTarget, build_probe_client, probe_links_batch,
+    probe_single_link, safe_grabber_url,
+};
+pub use packagizer::{
+    PackagizerCandidate, PackagizerOutcome, PackagizerRuleRecord, apply_rules, glob_matches,
+    infer_package_name,
+};
 pub use post_action::{
     OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction, PowerExecutor,
     execute_non_power_action,

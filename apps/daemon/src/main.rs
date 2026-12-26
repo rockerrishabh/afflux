@@ -16,20 +16,25 @@ use afflux_core::{
     AdaptiveAuthState, AdaptivePauseOutcome, AdaptiveResumeStart, AdaptiveSubtitleSpec,
     AddDownloadOptions, AuthBlob, CategoryRecord, ControlSignal, CoreError, DbDurability,
     DownloadEngine, DownloadRecord, DownloadState as CoreState, EngineConfig, EngineEvent,
-    ErrorCode as CoreErrorCode, OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PostAction,
-    PowerExecutor, QueueRecord, RefreshLinkRequest, ScheduleEndAction, ScheduleRecord,
-    ScheduleStartAction, SlotScheduler, current_local_weekday_minute, delete_os_proxy_secret,
-    execute_non_power_action, is_schedule_active, load_os_proxy_secret, redact_urls_in_text,
-    save_os_proxy_secret,
+    ErrorCode as CoreErrorCode, ExtractArchiveOptions, LinkAvailability, LinkGrabberItemRecord,
+    OsPowerExecutor, POWER_ACTION_COUNTDOWN_SECS, PackageRecord, PackagizerCandidate,
+    PackagizerRuleRecord, PostAction, PowerExecutor, ProbeTarget, QueueRecord, RefreshLinkRequest,
+    ScheduleEndAction, ScheduleRecord, ScheduleStartAction, SlotScheduler, apply_rules,
+    build_probe_client, current_local_weekday_minute, delete_os_archive_passwords,
+    delete_os_proxy_secret, execute_non_power_action, extract_archive_safe, infer_package_name,
+    is_schedule_active, load_os_archive_passwords, load_os_proxy_secret, probe_links_batch,
+    redact_urls_in_text, safe_grabber_url, save_os_archive_passwords, save_os_proxy_secret,
 };
 use afflux_ipc::{
-    CategoryInfo, ClientKind, Command, DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus,
-    DownloadEvent, DownloadInfo, DownloadState, Envelope, ErrorCode, HandshakeResponse,
-    IpcListener, IpcStream, MediaInfoView, MediaSidecarItem, MediaSidecarStatus, MediaTrackView,
-    PROTOCOL_VERSION, PlaylistEntryView, PlaylistInfoView, PostActionSpec, ProxyStatusInfo,
-    QueueInfo, ResponsePayload, ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec,
-    SegmentInfo, SubtitleTrackView, UpdateCheckInfo, default_endpoint, is_allowed_for_nmh,
-    read_json, sanitize_browser_add_request, write_json,
+    ArchiveExtractResultInfo, ArchivePasswordStatus, CategoryInfo, ClientKind, Command,
+    DEFAULT_MAX_FRAME_SIZE, DaemonSettings, DaemonStatus, DownloadEvent, DownloadInfo,
+    DownloadState, Envelope, ErrorCode, HandshakeResponse, IpcListener, IpcStream,
+    LinkAvailabilitySpec, LinkGrabberItemInfo, MediaInfoView, MediaSidecarItem, MediaSidecarStatus,
+    MediaTrackView, PROTOCOL_VERSION, PackageInfo, PackagizerRuleInfo, PlaylistEntryView,
+    PlaylistInfoView, PostActionSpec, ProxyStatusInfo, QueueInfo, ResponsePayload,
+    ScheduleEndActionSpec, ScheduleInfo, ScheduleStartActionSpec, SegmentInfo, SubtitleTrackView,
+    UpdateCheckInfo, UpsertPackageRequest, default_endpoint, is_allowed_for_nmh, read_json,
+    sanitize_browser_add_request, write_json,
 };
 
 const UPDATE_REPO: &str = "rockerrishabh/afflux";
@@ -2180,6 +2185,407 @@ async fn process_envelope(
                 ResponsePayload::ProxyStatus(status),
             ))
         }
+        Command::ListPackages => match engine.db().list_packages().await {
+            Ok(list) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::PackageList(list.into_iter().map(map_package).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::UpsertPackage(UpsertPackageRequest {
+            id: pkg_id,
+            name,
+            output_dir,
+            category,
+            queue_id,
+            auto_extract,
+        }) => match engine
+            .db()
+            .upsert_package(pkg_id, name, output_dir, category, queue_id, auto_extract)
+            .await
+        {
+            Ok(pkg) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::Package(map_package(pkg)),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::DeletePackage { id: pkg_id } => match engine.db().delete_package(pkg_id).await {
+            Ok(deleted) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::Count(u64::from(deleted)),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ExtractArchive {
+            download_id,
+            delete_after,
+            external_tool_path,
+        } => {
+            let rec = match engine.get(download_id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return Some(Envelope::response_err(
+                        id,
+                        ErrorCode::NotFound,
+                        format!("download {download_id} not found"),
+                    ));
+                }
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let Some(final_path) = rec.final_path else {
+                return Some(Envelope::response_err(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "download has not completed yet",
+                ));
+            };
+            let passwords = load_os_archive_passwords().unwrap_or_default();
+            let opts = ExtractArchiveOptions {
+                delete_after,
+                passwords,
+                external_tool_path: external_tool_path
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from),
+                ..ExtractArchiveOptions::default()
+            };
+            let eng = engine.clone();
+            let pkg_id = rec.package_id;
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let archive_pb = PathBuf::from(final_path);
+                let res =
+                    tokio::task::spawn_blocking(move || extract_archive_safe(&archive_pb, &opts))
+                        .await;
+                let resp = match res {
+                    Ok(Ok(extracted)) => {
+                        if let Some(pid) = pkg_id {
+                            let _ = eng.db().mark_package_extracted(pid).await;
+                        }
+                        Envelope::response_ok(
+                            id,
+                            ResponsePayload::ArchiveExtracted(ArchiveExtractResultInfo {
+                                output_dir: extracted.output_dir.to_string_lossy().into_owned(),
+                                extracted_files: extracted.extracted_files,
+                                extracted_bytes: extracted.extracted_bytes,
+                                format: format!("{:?}", extracted.format).to_ascii_lowercase(),
+                            }),
+                        )
+                    }
+                    Ok(Err(err)) => map_core_err(id, err),
+                    Err(_) => Envelope::response_err(
+                        id,
+                        ErrorCode::Internal,
+                        "archive extraction worker panicked",
+                    ),
+                };
+                let _ = tx.send(resp).await;
+            });
+            None
+        }
+        Command::GrabLinks { urls } => {
+            let rules = engine
+                .db()
+                .list_packagizer_rules()
+                .await
+                .unwrap_or_default();
+            let mut added = Vec::new();
+            for raw in urls.into_iter().take(500) {
+                let trimmed = raw.trim().to_string();
+                let Ok(parsed) = url::Url::parse(&trimmed) else {
+                    continue;
+                };
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    continue;
+                }
+                let host = parsed.host_str().unwrap_or("unknown").to_string();
+                let clean_url = safe_grabber_url(&trimmed);
+                let filename = afflux_core::http_parse::filename_from_url(&parsed)
+                    .unwrap_or_else(|| "download".into());
+                let rule_out = apply_rules(
+                    &rules,
+                    &PackagizerCandidate {
+                        host: &host,
+                        filename: &filename,
+                        mime_type: None,
+                        size_bytes: None,
+                    },
+                );
+                let pkg_name = rule_out
+                    .package_name
+                    .unwrap_or_else(|| infer_package_name(&filename, &host));
+                let dup = engine
+                    .db()
+                    .find_duplicate_by_url(clean_url.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                let item = LinkGrabberItemRecord {
+                    id: 0,
+                    sanitized_url: clean_url,
+                    host,
+                    filename,
+                    package_name: pkg_name,
+                    availability: LinkAvailability::Unknown,
+                    total_bytes: None,
+                    mime_type: None,
+                    is_duplicate: dup.is_some(),
+                    duplicate_download_id: dup.map(|d| d.id),
+                    auto_extract: rule_out.auto_extract,
+                    target_category: rule_out.category,
+                    target_dir: rule_out.output_dir,
+                    target_queue_id: rule_out.queue_id,
+                    target_priority: rule_out.priority,
+                    selected: true,
+                    error_message: None,
+                    url_blob: None,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                };
+                if let Ok(item_id) = engine.db().insert_link_grabber_item(item).await {
+                    let _ = engine.save_grabber_url(item_id, &trimmed).await;
+                    added.push(item_id);
+                }
+            }
+            Some(Envelope::response_ok(
+                id,
+                ResponsePayload::Count(added.len() as u64),
+            ))
+        }
+        Command::ListLinkGrabber => match engine.db().list_link_grabber_items().await {
+            Ok(items) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::LinkGrabberList(items.into_iter().map(map_grabber_item).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ProbeLinkGrabber { ids } => {
+            let items = match engine.db().list_link_grabber_items().await {
+                Ok(list) => list,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let id_filter: std::collections::HashSet<u64> = ids.into_iter().collect();
+            let mut targets = Vec::new();
+            for it in items {
+                if !id_filter.is_empty() && !id_filter.contains(&it.id) {
+                    continue;
+                }
+                let url = engine
+                    .load_grabber_url(it.id, it.url_blob.as_deref())
+                    .unwrap_or(it.sanitized_url);
+                targets.push(ProbeTarget { id: it.id, url });
+            }
+            let proxy = settings.effective_proxy();
+            let client = match build_probe_client(proxy.as_deref()) {
+                Ok(c) => c,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let tx = reply_tx.clone();
+            let eng = engine.clone();
+            let mut shut_rx = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    while !*shut_rx.borrow() {
+                        if shut_rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = cancel_tx.send(true);
+                });
+                let outcomes = probe_links_batch(&client, targets, 4, cancel_rx).await;
+                let count = outcomes.len() as u64;
+                for o in outcomes {
+                    let _ = eng
+                        .db()
+                        .update_link_grabber_probe(
+                            o.id,
+                            o.availability,
+                            o.total_bytes,
+                            o.mime_type,
+                            o.filename,
+                            false,
+                            None,
+                            o.error_message,
+                        )
+                        .await;
+                }
+                let _ = tx
+                    .send(Envelope::response_ok(id, ResponsePayload::Count(count)))
+                    .await;
+            });
+            None
+        }
+        Command::SetLinkGrabberSelected { ids, selected } => {
+            match engine.db().set_link_grabber_selected(ids, selected).await {
+                Ok(n) => Some(Envelope::response_ok(id, ResponsePayload::Count(n))),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::RemoveLinkGrabber { ids, offline_only } => {
+            for gid in &ids {
+                engine.evict_grabber_url(*gid);
+            }
+            match engine
+                .db()
+                .delete_link_grabber_items(ids, offline_only)
+                .await
+            {
+                Ok(n) => Some(Envelope::response_ok(id, ResponsePayload::Count(n))),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::StartLinkGrabber { ids } => {
+            let items = match engine.db().list_link_grabber_items().await {
+                Ok(list) => list,
+                Err(err) => return Some(map_core_err(id, err)),
+            };
+            let id_filter: std::collections::HashSet<u64> = ids.into_iter().collect();
+            let cur_settings = settings.snapshot();
+            let mut pkg_cache = std::collections::HashMap::<String, u64>::new();
+            let mut started_ids = Vec::new();
+            let mut consumed_ids = Vec::new();
+            for it in items {
+                let want = if id_filter.is_empty() {
+                    it.selected && it.availability != LinkAvailability::Offline
+                } else {
+                    id_filter.contains(&it.id)
+                };
+                if !want {
+                    continue;
+                }
+                let Some(full_url) = engine.load_grabber_url(it.id, it.url_blob.as_deref()) else {
+                    continue;
+                };
+                let pkg_id = if let Some(&pid) = pkg_cache.get(&it.package_name) {
+                    Some(pid)
+                } else if let Ok(pkg) = engine
+                    .db()
+                    .upsert_package(
+                        None,
+                        it.package_name.clone(),
+                        it.target_dir.clone(),
+                        it.target_category.clone(),
+                        it.target_queue_id,
+                        it.auto_extract,
+                    )
+                    .await
+                {
+                    pkg_cache.insert(it.package_name.clone(), pkg.id);
+                    Some(pkg.id)
+                } else {
+                    None
+                };
+                let mut opts = AddDownloadOptions::simple(full_url);
+                opts.output_dir = it
+                    .target_dir
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from(&cur_settings.default_download_dir)));
+                opts.filename = Some(it.filename);
+                opts.connections = Some(cur_settings.default_connections);
+                opts.priority = it.target_priority.unwrap_or(0);
+                opts.category = it.target_category;
+                opts.queue_id = it.target_queue_id.unwrap_or(1);
+                if let Ok(dl_id) = engine.add_download(opts).await {
+                    if pkg_id.is_some() {
+                        let _ = engine.db().set_download_package(dl_id, pkg_id).await;
+                    }
+                    engine.evict_grabber_url(it.id);
+                    started_ids.push(dl_id);
+                    consumed_ids.push(it.id);
+                }
+            }
+            if !consumed_ids.is_empty() {
+                let _ = engine
+                    .db()
+                    .delete_link_grabber_items(consumed_ids, false)
+                    .await;
+            }
+            Some(Envelope::response_ok(
+                id,
+                ResponsePayload::Count(started_ids.len() as u64),
+            ))
+        }
+        Command::ClearLinkGrabber => match engine.db().clear_link_grabber().await {
+            Ok(n) => Some(Envelope::response_ok(id, ResponsePayload::Count(n))),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::ListPackagizerRules => match engine.db().list_packagizer_rules().await {
+            Ok(list) => Some(Envelope::response_ok(
+                id,
+                ResponsePayload::PackagizerRuleList(list.into_iter().map(map_rule).collect()),
+            )),
+            Err(err) => Some(map_core_err(id, err)),
+        },
+        Command::UpsertPackagizerRule(r) => {
+            let rec = PackagizerRuleRecord {
+                id: r.id,
+                name: r.name,
+                enabled: r.enabled,
+                priority: r.priority,
+                host_pattern: r.host_pattern,
+                glob_pattern: r.glob_pattern,
+                extension: r.extension,
+                mime_prefix: r.mime_prefix,
+                min_size_bytes: r.min_size_bytes,
+                target_category: r.target_category,
+                target_dir: r.target_dir,
+                target_queue_id: r.target_queue_id,
+                target_priority: r.target_priority,
+                auto_extract: r.auto_extract,
+                package_template: r.package_template,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            match engine.db().upsert_packagizer_rule(rec).await {
+                Ok(saved) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::PackagizerRule(map_rule(saved)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::DeletePackagizerRule { id: rule_id } => {
+            match engine.db().delete_packagizer_rule(rule_id).await {
+                Ok(deleted) => Some(Envelope::response_ok(
+                    id,
+                    ResponsePayload::Count(u64::from(deleted)),
+                )),
+                Err(err) => Some(map_core_err(id, err)),
+            }
+        }
+        Command::GetArchivePasswordStatus => {
+            let status = match load_os_archive_passwords() {
+                Ok(list) => ArchivePasswordStatus {
+                    count: list.len() as u32,
+                    storage: "os_keyring".into(),
+                },
+                Err(_) => ArchivePasswordStatus {
+                    count: 0,
+                    storage: "unavailable".into(),
+                },
+            };
+            Some(Envelope::response_ok(
+                id,
+                ResponsePayload::ArchivePasswordStatus(status),
+            ))
+        }
+        Command::SetArchivePasswords { passwords } => match save_os_archive_passwords(&passwords) {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(Envelope::response_err(
+                id,
+                ErrorCode::Internal,
+                format!("OS keyring error: {err}"),
+            )),
+        },
+        Command::ClearArchivePasswords => match delete_os_archive_passwords() {
+            Ok(()) => Some(Envelope::response_ok(id, ResponsePayload::Ok)),
+            Err(err) => Some(Envelope::response_err(
+                id,
+                ErrorCode::Internal,
+                format!("OS keyring error: {err}"),
+            )),
+        },
         Command::CancelPowerAction => {
             power_coord.cancel();
             Some(Envelope::response_ok(id, ResponsePayload::Ok))
@@ -2764,6 +3170,64 @@ async fn spawn_tracked_adaptive(
     });
 
     rec_envelope
+}
+
+fn map_package(p: PackageRecord) -> PackageInfo {
+    PackageInfo {
+        id: p.id,
+        name: p.name,
+        output_dir: p.output_dir,
+        category: p.category,
+        queue_id: p.queue_id,
+        auto_extract: p.auto_extract,
+        archive_extracted: p.archive_extracted,
+    }
+}
+
+fn map_grabber_item(it: LinkGrabberItemRecord) -> LinkGrabberItemInfo {
+    LinkGrabberItemInfo {
+        id: it.id,
+        host: it.host,
+        filename: it.filename,
+        package_name: it.package_name,
+        availability: match it.availability {
+            LinkAvailability::Unknown => LinkAvailabilitySpec::Unknown,
+            LinkAvailability::Checking => LinkAvailabilitySpec::Checking,
+            LinkAvailability::Online => LinkAvailabilitySpec::Online,
+            LinkAvailability::Offline => LinkAvailabilitySpec::Offline,
+        },
+        total_bytes: it.total_bytes,
+        mime_type: it.mime_type,
+        is_duplicate: it.is_duplicate,
+        duplicate_download_id: it.duplicate_download_id,
+        auto_extract: it.auto_extract,
+        target_category: it.target_category,
+        target_dir: it.target_dir,
+        target_queue_id: it.target_queue_id,
+        target_priority: it.target_priority,
+        selected: it.selected,
+        error_message: it.error_message,
+    }
+}
+
+fn map_rule(r: PackagizerRuleRecord) -> PackagizerRuleInfo {
+    PackagizerRuleInfo {
+        id: r.id,
+        name: r.name,
+        enabled: r.enabled,
+        priority: r.priority,
+        host_pattern: r.host_pattern,
+        glob_pattern: r.glob_pattern,
+        extension: r.extension,
+        mime_prefix: r.mime_prefix,
+        min_size_bytes: r.min_size_bytes,
+        target_category: r.target_category,
+        target_dir: r.target_dir,
+        target_queue_id: r.target_queue_id,
+        target_priority: r.target_priority,
+        auto_extract: r.auto_extract,
+        package_template: r.package_template,
+    }
 }
 
 fn map_record(rec: DownloadRecord) -> DownloadInfo {
