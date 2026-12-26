@@ -572,9 +572,7 @@ fn main() {
                     return;
                 }
                 if !win.get_connected() {
-                    win.set_batch_preview_text(
-                        "Not connected to affluxd â€” batch not sent.".into(),
-                    );
+                    win.set_batch_preview_text("Not connected to affluxd — batch not sent.".into());
                     return;
                 }
                 let count = expanded.len();
@@ -586,7 +584,7 @@ fn main() {
                     );
                 } else {
                     win.set_batch_preview_text(
-                        "Command queue full â€” batch not sent. Please retry.".into(),
+                        "Command queue full — batch not sent. Please retry.".into(),
                     );
                 }
             }
@@ -644,7 +642,7 @@ fn main() {
                     .and_then(|g| {
                         g.downloads
                             .get(&id)
-                            .map(|d| format!("#{} â€” {}", d.id, d.filename))
+                            .map(|d| format!("#{} — {}", d.id, d.filename))
                     })
                     .unwrap_or_else(|| format!("#{id}"));
                 win.set_remove_target_id(id.to_string().into());
@@ -661,7 +659,7 @@ fn main() {
         window.on_confirm_remove(move |delete_file| {
             if let Some(win) = w.upgrade() {
                 if !win.get_connected() {
-                    win.set_remove_error("Not connected to affluxd â€” could not remove.".into());
+                    win.set_remove_error("Not connected to affluxd — could not remove.".into());
                     return;
                 }
                 let Ok(id) = win.get_remove_target_id().trim().parse::<u64>() else {
@@ -673,7 +671,7 @@ fn main() {
                     win.set_remove_error(SharedString::default());
                     win.set_show_remove_dialog(false);
                 } else {
-                    win.set_remove_error("Command queue full â€” please retry.".into());
+                    win.set_remove_error("Command queue full — please retry.".into());
                 }
             }
         });
@@ -808,7 +806,7 @@ fn main() {
                 // clearing it and silently losing the download.
                 if !win.get_connected() {
                     win.set_status_banner(
-                        "Not connected to affluxd â€” download not started. \
+                        "Not connected to affluxd — download not started. \
                          Use Retry to reconnect, then press Enter again."
                             .into(),
                     );
@@ -886,7 +884,7 @@ fn main() {
                     // Keep the dialog open with an explicit failure instead of
                     // closing it as if the cancel had been sent.
                     win.set_status_banner(
-                        "Not connected to affluxd â€” cancel not sent. Reconnect and try again."
+                        "Not connected to affluxd — cancel not sent. Reconnect and try again."
                             .into(),
                     );
                     return;
@@ -999,7 +997,7 @@ fn main() {
                     win.set_media_loading(true);
                     if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                         win.set_media_loading(false);
-                        win.set_media_error("Command queue full â€” please retry.".into());
+                        win.set_media_error("Command queue full — please retry.".into());
                     }
                 }
             }
@@ -1034,7 +1032,7 @@ fn main() {
                 win.set_media_loading(true);
                 if !enqueue(&tx, UiCmd::ExtractMedia(trimmed), Some(&win)) {
                     win.set_media_loading(false);
-                    win.set_media_error("Command queue full â€” please retry.".into());
+                    win.set_media_error("Command queue full — please retry.".into());
                 }
             }
         });
@@ -1118,7 +1116,7 @@ fn main() {
                 win.set_show_playlist_dialog(true);
                 if !enqueue(&tx, UiCmd::ExtractPlaylist(trimmed), Some(&win)) {
                     win.set_playlist_loading(false);
-                    win.set_playlist_error("Command queue full â€” please retry.".into());
+                    win.set_playlist_error("Command queue full — please retry.".into());
                 }
             }
         });
@@ -1196,7 +1194,7 @@ fn main() {
             }
             if let Some(win) = w.upgrade() {
                 if !enqueue(&tx, UiCmd::EnqueueMediaBatch(urls), Some(&win)) {
-                    win.set_playlist_error("Command queue full â€” please retry.".into());
+                    win.set_playlist_error("Command queue full — please retry.".into());
                     return;
                 }
                 win.set_show_playlist_dialog(false);
@@ -1225,7 +1223,7 @@ fn main() {
             }
             if let Some(win) = w.upgrade() {
                 if !enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win)) {
-                    win.set_playlist_error("Command queue full â€” please retry.".into());
+                    win.set_playlist_error("Command queue full — please retry.".into());
                     return;
                 }
                 win.set_show_playlist_dialog(false);
@@ -1275,7 +1273,7 @@ fn main() {
             }
             if let Some(win) = w.upgrade() {
                 win.set_grabber_input_urls(SharedString::default());
-                win.set_grabber_note(format!("Grabbing {} link(s)â€¦", urls.len()).into());
+                win.set_grabber_note(format!("Grabbing {} link(s)…", urls.len()).into());
                 enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win));
             }
         });
@@ -1286,7 +1284,7 @@ fn main() {
         window.on_probe_grabber(move || {
             if let Some(win) = w.upgrade() {
                 win.set_grabber_busy(true);
-                win.set_grabber_note("Probing availabilityâ€¦".into());
+                win.set_grabber_note("Probing availability…".into());
                 if !enqueue(&tx, UiCmd::ProbeGrabber, Some(&win)) {
                     win.set_grabber_busy(false);
                 }
@@ -1354,7 +1352,7 @@ fn main() {
         let tx = cmd_tx.clone();
         window.on_start_grabber_selected(move || {
             if let Some(win) = w.upgrade() {
-                win.set_grabber_note("Starting selected linksâ€¦".into());
+                win.set_grabber_note("Starting selected links…".into());
                 enqueue(&tx, UiCmd::StartGrabberSelected, Some(&win));
             }
         });
@@ -1412,7 +1410,7 @@ fn main() {
             {
                 let ext_path = non_empty(win.get_external_archive_tool_path().as_str());
                 win.set_packages_busy(true);
-                win.set_packages_note(format!("Extracting #{download_id}â€¦").into());
+                win.set_packages_note(format!("Extracting #{download_id}…").into());
                 if !enqueue(
                     &tx,
                     UiCmd::ExtractArchive {
@@ -1477,11 +1475,11 @@ fn main() {
                     return;
                 }
                 let Some(start_minute) = parse_hhmm(start_str.as_str()) else {
-                    win.set_scheduler_note("Start time must be HH:MM (00:00â€“23:59).".into());
+                    win.set_scheduler_note("Start time must be HH:MM (00:00–23:59).".into());
                     return;
                 };
                 let Some(end_minute) = parse_hhmm(end_str.as_str()) else {
-                    win.set_scheduler_note("End time must be HH:MM (00:00â€“23:59).".into());
+                    win.set_scheduler_note("End time must be HH:MM (00:00–23:59).".into());
                     return;
                 };
                 let Some(speed_kbps) = parse_speed_kbps(speed_str.as_str()) else {
@@ -1522,7 +1520,7 @@ fn main() {
                     }),
                     Some(&win),
                 );
-                win.set_scheduler_note("Saving scheduleâ€¦".into());
+                win.set_scheduler_note("Saving schedule…".into());
             },
         );
     }
@@ -1584,7 +1582,7 @@ fn main() {
             }
             if let Some(win) = w.upgrade() {
                 win.set_archive_passwords_input(SharedString::default());
-                win.set_archive_settings_note("Saving archive passwords to OS keyringâ€¦".into());
+                win.set_archive_settings_note("Saving archive passwords to OS keyring…".into());
                 enqueue(&tx, UiCmd::SetArchivePasswords(passwords), Some(&win));
             }
         });
@@ -1594,7 +1592,7 @@ fn main() {
         let tx = cmd_tx.clone();
         window.on_clear_archive_passwords(move || {
             if let Some(win) = w.upgrade() {
-                win.set_archive_settings_note("Clearing stored archive passwordsâ€¦".into());
+                win.set_archive_settings_note("Clearing stored archive passwords…".into());
                 enqueue(&tx, UiCmd::ClearArchivePasswords, Some(&win));
             }
         });
@@ -1659,485 +1657,7 @@ fn main() {
             win.set_rule_ext_input(SharedString::default());
             win.set_rule_category_input(SharedString::default());
             win.set_rule_auto_extract_input(false);
-            win.set_archive_settings_note("Saving Packagizer ruleâ€¦".into());
-            enqueue(&tx, UiCmd::UpsertPackagizerRule(rule), Some(&win));
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_delete_packagizer_rule(move |id_str| {
-            if let Ok(id) = id_str.trim().parse::<u64>()
-                && let Some(win) = w.upgrade()
-            {
-                enqueue(&tx, UiCmd::DeletePackagizerRule(id), Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        window.on_dismiss_event_lagged(move || {
-            if let Some(win) = w.upgrade() {
-                win.set_event_lagged_banner(SharedString::default());
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        let st = view_state.clone();
-        window.on_send_playlist_to_linkgrabber(move || {
-            let urls: Vec<String> = st
-                .lock()
-                .ok()
-                .map(|g| {
-                    g.playlist_items
-                        .iter()
-                        .filter(|p| p.selected)
-                        .map(|p| p.url.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if urls.is_empty() {
-                return;
-            }
-            if let Some(win) = w.upgrade() {
-                if !enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win)) {
-                    win.set_playlist_error("Command queue full â€” please retry.".into());
-                    return;
-                }
-                win.set_show_playlist_dialog(false);
-                win.set_show_media_dialog(false);
-                win.set_active_workspace("linkgrabber".into());
-                win.set_grabber_note("Sent playlist entries to LinkGrabber.".into());
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        let st = view_state.clone();
-        window.on_workspace_changed(move |ws| {
-            if let Some(win) = w.upgrade() {
-                win.set_active_workspace(ws.clone());
-                match ws.as_str() {
-                    "linkgrabber" => {
-                        refresh_grabber_model(&win, &st);
-                        enqueue(&tx, UiCmd::RefreshGrabber, Some(&win));
-                    }
-                    "packages" => {
-                        refresh_packages_model(&win, &st);
-                        enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
-                        enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
-                    }
-                    "scheduler" => {
-                        refresh_scheduler_model(&win, &st);
-                        enqueue(&tx, UiCmd::FetchQueues, Some(&win));
-                        enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_grab_links(move |raw| {
-            let urls = expand_batch_urls(raw.as_str(), MAX_BATCH_URLS);
-            if urls.is_empty() {
-                if let Some(win) = w.upgrade() {
-                    win.set_grabber_note("Enter at least one valid HTTP/HTTPS URL.".into());
-                }
-                return;
-            }
-            if let Some(win) = w.upgrade() {
-                win.set_grabber_input_urls(SharedString::default());
-                win.set_grabber_note(format!("Grabbing {} link(s)â€¦", urls.len()).into());
-                enqueue(&tx, UiCmd::GrabLinks(urls), Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_probe_grabber(move || {
-            if let Some(win) = w.upgrade() {
-                win.set_grabber_busy(true);
-                win.set_grabber_note("Probing availabilityâ€¦".into());
-                if !enqueue(&tx, UiCmd::ProbeGrabber, Some(&win)) {
-                    win.set_grabber_busy(false);
-                }
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_toggle_grabber_item(move |id_str, selected| {
-            if let Ok(id) = id_str.trim().parse::<u64>()
-                && let Some(win) = w.upgrade()
-            {
-                enqueue(
-                    &tx,
-                    UiCmd::SetGrabberSelected {
-                        ids: vec![id],
-                        selected,
-                    },
-                    Some(&win),
-                );
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        let st = view_state.clone();
-        window.on_toggle_grabber_group(move |group_name, selected| {
-            let ids: Vec<u64> = st
-                .lock()
-                .ok()
-                .map(|g| {
-                    g.grabber_items
-                        .iter()
-                        .filter(|it| it.package_name == group_name.as_str())
-                        .map(|it| it.id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !ids.is_empty()
-                && let Some(win) = w.upgrade()
-            {
-                enqueue(&tx, UiCmd::SetGrabberSelected { ids, selected }, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let st = view_state.clone();
-        window.on_toggle_grabber_group_expanded(move |group_name| {
-            if let Ok(mut g) = st.lock() {
-                let key = group_name.to_string();
-                if !g.expanded_grabber_groups.remove(&key) {
-                    g.expanded_grabber_groups.insert(key);
-                }
-            }
-            if let Some(win) = w.upgrade() {
-                refresh_grabber_model(&win, &st);
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_start_grabber_selected(move || {
-            if let Some(win) = w.upgrade() {
-                win.set_grabber_note("Starting selected linksâ€¦".into());
-                enqueue(&tx, UiCmd::StartGrabberSelected, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_remove_grabber_offline(move || {
-            if let Some(win) = w.upgrade() {
-                enqueue(&tx, UiCmd::RemoveGrabberOffline, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_clear_grabber(move || {
-            if let Some(win) = w.upgrade() {
-                enqueue(&tx, UiCmd::ClearGrabber, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_refresh_packages(move || {
-            if let Some(win) = w.upgrade() {
-                enqueue(&tx, UiCmd::RefreshPackages, Some(&win));
-                enqueue(&tx, UiCmd::FetchArchiveSettings, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let st = view_state.clone();
-        window.on_toggle_package_expanded(move |id_str| {
-            if let Ok(id) = id_str.trim().parse::<u64>() {
-                if let Ok(mut g) = st.lock()
-                    && !g.expanded_packages.remove(&id)
-                {
-                    g.expanded_packages.insert(id);
-                }
-                if let Some(win) = w.upgrade() {
-                    refresh_packages_model(&win, &st);
-                }
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_extract_archive(move |id_str, delete_after| {
-            if let Ok(download_id) = id_str.trim().parse::<u64>()
-                && let Some(win) = w.upgrade()
-            {
-                let ext_path = non_empty(win.get_external_archive_tool_path().as_str());
-                win.set_packages_busy(true);
-                win.set_packages_note(format!("Extracting #{download_id}â€¦").into());
-                if !enqueue(
-                    &tx,
-                    UiCmd::ExtractArchive {
-                        download_id,
-                        delete_after,
-                        external_tool_path: ext_path,
-                    },
-                    Some(&win),
-                ) {
-                    win.set_packages_busy(false);
-                }
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        window.on_open_archive_output(move |dir| {
-            let p = PathBuf::from(dir.as_str());
-            if p.exists()
-                && let Err(e) = open_local_path(&p)
-                && let Some(win) = w.upgrade()
-            {
-                win.set_packages_note(format!("Failed to open output folder: {e}").into());
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        window.on_toggle_keep_original_archive(move |keep| {
-            if let Some(win) = w.upgrade() {
-                let mode = win.get_theme_mode().to_string();
-                save_prefs(&UiPrefs {
-                    dark_mode: mode != "light",
-                    theme_mode: mode,
-                    compact_mode: win.get_compact_mode(),
-                    show_details: win.get_show_details(),
-                    external_archive_tool_path: win.get_external_archive_tool_path().to_string(),
-                    keep_original_archive: keep,
-                });
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_refresh_scheduler(move || {
-            if let Some(win) = w.upgrade() {
-                enqueue(&tx, UiCmd::FetchQueues, Some(&win));
-                enqueue(&tx, UiCmd::RefreshScheduler, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_add_schedule(
-            move |name, qid_str, start_str, end_str, speed_str, days_mask, pause_on_end| {
-                let Some(win) = w.upgrade() else { return };
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    win.set_scheduler_note("Enter a schedule name.".into());
-                    return;
-                }
-                let Some(start_minute) = parse_hhmm(start_str.as_str()) else {
-                    win.set_scheduler_note("Start time must be HH:MM (00:00â€“23:59).".into());
-                    return;
-                };
-                let Some(end_minute) = parse_hhmm(end_str.as_str()) else {
-                    win.set_scheduler_note("End time must be HH:MM (00:00â€“23:59).".into());
-                    return;
-                };
-                let Some(speed_kbps) = parse_speed_kbps(speed_str.as_str()) else {
-                    win.set_scheduler_note("Invalid speed cap (KB/s).".into());
-                    return;
-                };
-                let queue_id = if qid_str.trim().is_empty() {
-                    None
-                } else {
-                    qid_str.trim().parse::<u64>().ok()
-                };
-                let dm = (days_mask.clamp(0, 127)) as u8;
-                if dm == 0 {
-                    win.set_scheduler_note("Select at least one day of the week.".into());
-                    return;
-                }
-                enqueue(
-                    &tx,
-                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
-                        id: None,
-                        queue_id,
-                        name,
-                        enabled: true,
-                        start_minute,
-                        end_minute,
-                        days_mask: dm,
-                        speed_limit_bps: speed_kbps.saturating_mul(1024),
-                        action_on_start: if speed_kbps > 0 {
-                            ScheduleStartActionSpec::SpeedLimit
-                        } else {
-                            ScheduleStartActionSpec::Resume
-                        },
-                        action_on_end: if pause_on_end {
-                            ScheduleEndActionSpec::Pause
-                        } else {
-                            ScheduleEndActionSpec::None
-                        },
-                    }),
-                    Some(&win),
-                );
-                win.set_scheduler_note("Saving scheduleâ€¦".into());
-            },
-        );
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        let st = view_state.clone();
-        window.on_toggle_schedule(move |id_str, enabled| {
-            let Ok(id) = id_str.trim().parse::<u64>() else {
-                return;
-            };
-            let existing = st
-                .lock()
-                .ok()
-                .and_then(|g| g.schedules.iter().find(|s| s.id == id).cloned());
-            if let (Some(s), Some(win)) = (existing, w.upgrade()) {
-                enqueue(
-                    &tx,
-                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
-                        id: Some(s.id),
-                        queue_id: s.queue_id,
-                        name: s.name,
-                        enabled,
-                        start_minute: s.start_minute,
-                        end_minute: s.end_minute,
-                        days_mask: s.days_mask,
-                        speed_limit_bps: s.speed_limit_bps,
-                        action_on_start: s.action_on_start,
-                        action_on_end: s.action_on_end,
-                    }),
-                    Some(&win),
-                );
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_delete_schedule(move |id_str| {
-            if let Ok(id) = id_str.trim().parse::<u64>()
-                && let Some(win) = w.upgrade()
-            {
-                enqueue(&tx, UiCmd::DeleteSchedule(id), Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_save_archive_passwords(move |raw| {
-            let passwords: Vec<String> = raw
-                .split([',', '\n', ';'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            if passwords.is_empty() {
-                return;
-            }
-            if let Some(win) = w.upgrade() {
-                win.set_archive_passwords_input(SharedString::default());
-                win.set_archive_settings_note("Saving archive passwords to OS keyringâ€¦".into());
-                enqueue(&tx, UiCmd::SetArchivePasswords(passwords), Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_clear_archive_passwords(move || {
-            if let Some(win) = w.upgrade() {
-                win.set_archive_settings_note("Clearing stored archive passwordsâ€¦".into());
-                enqueue(&tx, UiCmd::ClearArchivePasswords, Some(&win));
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        window.on_save_external_archive_tool(move |raw_path| {
-            if let Some(win) = w.upgrade() {
-                let p = raw_path.trim().to_string();
-                if !p.is_empty() && !Path::new(&p).is_absolute() {
-                    win.set_archive_settings_note(
-                        "External RAR tool must be an absolute path (never PATH).".into(),
-                    );
-                    return;
-                }
-                let mode = win.get_theme_mode().to_string();
-                save_prefs(&UiPrefs {
-                    dark_mode: mode != "light",
-                    theme_mode: mode,
-                    compact_mode: win.get_compact_mode(),
-                    show_details: win.get_show_details(),
-                    external_archive_tool_path: p.clone(),
-                    keep_original_archive: win.get_keep_original_archive(),
-                });
-                win.set_archive_settings_note(if p.is_empty() {
-                    "Cleared external RAR tool path.".into()
-                } else {
-                    "Saved external RAR tool path.".into()
-                });
-            }
-        });
-    }
-    {
-        let w = window.as_weak();
-        let tx = cmd_tx.clone();
-        window.on_add_packagizer_rule(move |name, host, ext, cat, auto_extract| {
-            let Some(win) = w.upgrade() else { return };
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                win.set_archive_settings_note("Rule name is required.".into());
-                return;
-            }
-            let rule = PackagizerRuleInfo {
-                id: 0,
-                name,
-                enabled: true,
-                priority: 0,
-                host_pattern: non_empty(host.as_str()),
-                glob_pattern: None,
-                extension: non_empty(ext.trim().trim_start_matches('.')),
-                mime_prefix: None,
-                min_size_bytes: None,
-                target_category: non_empty(cat.as_str()),
-                target_dir: None,
-                target_queue_id: None,
-                target_priority: None,
-                auto_extract,
-                package_template: None,
-            };
-            win.set_rule_name_input(SharedString::default());
-            win.set_rule_host_input(SharedString::default());
-            win.set_rule_ext_input(SharedString::default());
-            win.set_rule_category_input(SharedString::default());
-            win.set_rule_auto_extract_input(false);
-            win.set_archive_settings_note("Saving Packagizer ruleâ€¦".into());
+            win.set_archive_settings_note("Saving Packagizer rule…".into());
             enqueue(&tx, UiCmd::UpsertPackagizerRule(rule), Some(&win));
         });
     }
@@ -2393,7 +1913,7 @@ fn main() {
                         win.set_settings_note("Waiting for current settings to load...".into());
                         return;
                     }
-                    win.set_settings_note("Savingâ€¦".into());
+                    win.set_settings_note("Saving…".into());
                     let _ = st_save.lock().map(|mut g| g.max_per_host = max_per_host);
                     if !enqueue(
                         &tx,
@@ -2425,9 +1945,7 @@ fn enqueue(tx: &mpsc::Sender<UiCmd>, cmd: UiCmd, win: Option<&MainWindow>) -> bo
         Ok(()) => true,
         Err(_) => {
             if let Some(win) = win {
-                win.set_status_banner(
-                    "Command queue full â€” action not sent, please retry.".into(),
-                );
+                win.set_status_banner("Command queue full — action not sent, please retry.".into());
             }
             false
         }
@@ -2439,7 +1957,7 @@ fn parse_selected_id(win: &MainWindow) -> Option<u64> {
 }
 
 /// Parses the settings speed-limit field (KB/s) into KB/s. Accepts a plain
-/// number ("500"), suffixed forms ("500k", "2m", "1gb" â€” multipliers are
+/// number ("500"), suffixed forms ("500k", "2m", "1gb" — multipliers are
 /// KB-based), and empty as 0 (unlimited). Anything else is `None` so the
 /// caller can refuse the save instead of silently treating garbage as 0
 /// (which would remove the limit the user meant to set).
@@ -2856,7 +2374,7 @@ async fn ipc_worker(
                                             ps.scheme.unwrap_or_else(|| "proxy".into()),
                                             ps.host.unwrap_or_else(|| "configured".into()),
                                             if ps.restart_required {
-                                                " â€” restart affluxd to apply"
+                                                " — restart affluxd to apply"
                                             } else {
                                                 ""
                                             }
@@ -2878,7 +2396,7 @@ async fn ipc_worker(
                                         banner_deadline = Some(Instant::now() + Duration::from_secs(6));
                                         update_ui(&weak, |win| {
                                             win.set_status_banner(
-                                                "Adaptive media download started â€” muxing with ffmpeg into your downloads folder.".into(),
+                                                "Adaptive media download started — muxing with ffmpeg into your downloads folder.".into(),
                                             );
                                         });
                                     } else if refresh_req_id == Some(id) {
@@ -2953,10 +2471,10 @@ async fn ipc_worker(
                                     }
                                     sidecar_req_id = None;
                                     let summary = if sc.ready {
-                                        format!("Ready Â· pair {}", sc.yt_dlp_pair_tag)
+                                        format!("Ready · pair {}", sc.yt_dlp_pair_tag)
                                     } else {
                                         format!(
-                                            "Not installed / needs update Â· pair {}",
+                                            "Not installed / needs update · pair {}",
                                             sc.yt_dlp_pair_tag
                                         )
                                     };
@@ -2968,7 +2486,7 @@ async fn ipc_worker(
                                                 format!("{} (system: {})", it.version, sys_v)
                                             } else if let Some(iv) = &it.installed_version {
                                                 if iv != &it.version {
-                                                    format!("{} â†’ {}", iv, it.version)
+                                                    format!("{} → {}", iv, it.version)
                                                 } else {
                                                     it.version.clone()
                                                 }
@@ -3013,7 +2531,7 @@ async fn ipc_worker(
                                         "Update check skipped (disabled).".into()
                                     } else if info.update_available {
                                         format!(
-                                            "Update available: {} â†’ {} ({})",
+                                            "Update available: {} → {} ({})",
                                             info.current_version,
                                             info.latest_version,
                                             info.release_url
@@ -3040,11 +2558,11 @@ async fn ipc_worker(
                                             let s = ms / 1000;
                                             format!("{}:{:02}", s / 60, s % 60)
                                         })
-                                        .unwrap_or_else(|| if info.is_live { "LIVE".into() } else { "â€”".into() });
+                                        .unwrap_or_else(|| if info.is_live { "LIVE".into() } else { "—".into() });
                                     let uploader = info
                                         .uploader
                                         .unwrap_or_else(|| "Unknown".into());
-                                    let meta = format!("{uploader} Â· {dur}");
+                                    let meta = format!("{uploader} · {dur}");
                                     let subs = info.subtitle_languages.join(", ");
                                     let best_audio_url = info
                                         .audio_tracks
@@ -3072,7 +2590,7 @@ async fn ipc_worker(
                                         );
                                         let queueable = true;
                                         let res = match (t.width, t.height) {
-                                            (Some(w), Some(h)) => format!("{w}Ã—{h}"),
+                                            (Some(w), Some(h)) => format!("{w}×{h}"),
                                             _ => String::new(),
                                         };
                                         let br = t
@@ -3095,7 +2613,7 @@ async fn ipc_worker(
                                             id: t.id.into(),
                                             kind: t.kind.to_ascii_uppercase().into(),
                                             label: t.label.into(),
-                                            meta: parts.join(" Â· ").into(),
+                                            meta: parts.join(" · ").into(),
                                             url: t.url.into(),
                                             queueable,
                                         });
@@ -3260,7 +2778,7 @@ async fn ipc_worker(
                                     }
                                     let msg = match res.delete_warning {
                                         Some(w) => format!(
-                                            "Extracted {} file(s) ({}) to {} â€” warning: {w}",
+                                            "Extracted {} file(s) ({}) to {} — warning: {w}",
                                             res.extracted_files, res.format, res.output_dir
                                         ),
                                         None => format!(
@@ -3437,7 +2955,7 @@ async fn ipc_worker(
                                 update_ui(&weak, move |win| {
                                     win.set_event_lagged_banner(
                                         format!(
-                                            "Event stream lagged ({skipped} skipped) â€” resyncing transfer list from daemon."
+                                            "Event stream lagged ({skipped} skipped) — resyncing transfer list from daemon."
                                         )
                                         .into(),
                                     );
@@ -4094,7 +3612,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 speed_text: if info.state == DownloadState::Downloading && info.speed_bps > 0 {
                     format_speed(info.speed_bps).into()
                 } else {
-                    "â€”".into()
+                    "—".into()
                 },
                 error_text: info.error.clone().unwrap_or_default().into(),
                 selected: effective_selected == Some(info.id),
@@ -4158,7 +3676,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         })
         .count();
     let total_count = guard.downloads.len();
-    win.set_counts_text(format!("{active_count} active Â· {total_count} total").into());
+    win.set_counts_text(format!("{active_count} active · {total_count} total").into());
     win.set_count_all(total_count.to_string().into());
     win.set_count_downloading(active_count.to_string().into());
     win.set_count_queued(queued_count.to_string().into());
@@ -4172,7 +3690,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         .count();
     if extracting_count > 0 {
         win.set_extracting_banner(
-            format!("Extracting media metadata for {extracting_count} item(s)â€¦").into(),
+            format!("Extracting media metadata for {extracting_count} item(s)…").into(),
         );
     } else {
         win.set_extracting_banner(SharedString::default());
@@ -4221,7 +3739,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
                 id: q.id.to_string().into(),
                 name: q.name.clone().into(),
                 meta: format!(
-                    "max {} Â· {} Â· {}",
+                    "max {} · {} · {}",
                     q.max_concurrent,
                     cap,
                     if q.enabled { "enabled" } else { "paused" }
@@ -4242,7 +3760,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         .sum();
     win.set_kpi_summary_text(
         format!(
-            "Active: {active_count}  Â·  Speed: {}  Â·  Queued: {queued_count}  Â·  Completed: {completed_count}  Â·  Queues: {q_count}",
+            "Active: {active_count}  ·  Speed: {}  ·  Queued: {queued_count}  ·  Completed: {completed_count}  ·  Queues: {q_count}",
             format_speed(agg_speed_kpi)
         )
         .into(),
@@ -4295,7 +3813,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
             if info.state == DownloadState::Downloading && info.speed_bps > 0 {
                 format_speed(info.speed_bps).into()
             } else {
-                "â€”".into()
+                "—".into()
             },
         );
         win.set_detail_eta_text(format_eta(info).into());
@@ -4352,7 +3870,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
         win.set_detail_progress_text(SharedString::default());
         win.set_detail_size_text(SharedString::default());
         win.set_detail_speed_text(SharedString::default());
-        win.set_detail_eta_text("â€”".into());
+        win.set_detail_eta_text("—".into());
         win.set_detail_category_text(SharedString::default());
         win.set_detail_queue_text(SharedString::default());
         win.set_detail_path_text(SharedString::default());
@@ -4411,10 +3929,10 @@ pub fn format_speed(bps: u64) -> String {
 
 pub fn format_eta(info: &DownloadInfo) -> String {
     if info.state != DownloadState::Downloading || info.speed_bps == 0 {
-        return "â€”".into();
+        return "—".into();
     }
     let Some(total) = info.total_bytes else {
-        return "â€”".into();
+        return "—".into();
     };
     let remaining = total.saturating_sub(info.downloaded_bytes);
     if remaining == 0 {
@@ -4531,12 +4049,12 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
                 .unwrap_or_default();
             let summary = if bytes_sum > 0 {
                 format!(
-                    "{} file(s) Â· {} Â· {online} online",
+                    "{} file(s) · {} · {online} online",
                     list.len(),
                     format_bytes(bytes_sum)
                 )
             } else {
-                format!("{} file(s) Â· {online} online", list.len())
+                format!("{} file(s) · {online} online", list.len())
             };
             LinkGrabberGroupRow {
                 name: name.clone().into(),
@@ -4570,7 +4088,7 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
                 size_text: it
                     .total_bytes
                     .map(format_bytes)
-                    .unwrap_or_else(|| "â€”".into())
+                    .unwrap_or_else(|| "—".into())
                     .into(),
                 mime_text: it.mime_type.clone().unwrap_or_default().into(),
                 rule_badge: it.target_category.clone().unwrap_or_default().into(),
@@ -4583,7 +4101,7 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
         .collect();
 
     let summary = format!(
-        "{} link(s) Â· {} package(s) Â· {online_total} online Â· {offline_total} offline",
+        "{} link(s) · {} package(s) · {online_total} online · {offline_total} offline",
         guard.grabber_items.len(),
         groups.len()
     );
@@ -4663,10 +4181,10 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
             ("Queued", "queued")
         };
         let meta = format!(
-            "{total_files} file(s) Â· {completed_files} done{}",
+            "{total_files} file(s) · {completed_files} done{}",
             pkg.category
                 .as_deref()
-                .map(|c| format!(" Â· {c}"))
+                .map(|c| format!(" · {c}"))
                 .unwrap_or_default()
         );
         pkg_rows.push(PackageRow {
@@ -4692,7 +4210,7 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
                 size_text: d
                     .total_bytes
                     .map(format_bytes)
-                    .unwrap_or_else(|| "â€”".into())
+                    .unwrap_or_else(|| "—".into())
                     .into(),
                 is_archive: detect_archive_format_label(&d.filename).is_some(),
             });
@@ -4728,7 +4246,7 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
             size_text: d
                 .total_bytes
                 .map(format_bytes)
-                .unwrap_or_else(|| "â€”".into())
+                .unwrap_or_else(|| "—".into())
                 .into(),
             can_extract,
             can_open: extracted,
@@ -4822,13 +4340,13 @@ fn refresh_scheduler_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>
                 name: s.name.clone().into(),
                 queue_label: queue_label.into(),
                 window_label: format!(
-                    "{} â†’ {} ({speed})",
+                    "{} → {} ({speed})",
                     format_hhmm(s.start_minute),
                     format_hhmm(s.end_minute)
                 )
                 .into(),
                 days_label: format_days_mask(s.days_mask).into(),
-                actions_label: format!("On start: {start_act} Â· On end: {end_act}").into(),
+                actions_label: format!("On start: {start_act} · On end: {end_act}").into(),
                 enabled: s.enabled,
                 start_frac: (s.start_minute as f32 / 1440.0).clamp(0.0, 1.0),
                 end_frac: (s.end_minute as f32 / 1440.0).clamp(0.0, 1.0),
@@ -4861,7 +4379,7 @@ fn refresh_rules_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
             let match_summary = if m.is_empty() {
                 "any link".into()
             } else {
-                m.join(" Â· ")
+                m.join(" · ")
             };
             let mut a = Vec::new();
             if let Some(c) = &r.target_category {
@@ -4876,7 +4394,7 @@ fn refresh_rules_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
             let action_summary = if a.is_empty() {
                 "no action".into()
             } else {
-                a.join(" Â· ")
+                a.join(" · ")
             };
             PackagizerRuleRow {
                 id: r.id.to_string().into(),
@@ -4959,7 +4477,7 @@ mod tests {
         info.speed_bps = 10_000;
         assert_eq!(format_eta(&info), "12s");
         info.state = DownloadState::Paused;
-        assert_eq!(format_eta(&info), "â€”");
+        assert_eq!(format_eta(&info), "—");
     }
 
     #[test]
