@@ -15,6 +15,9 @@ const shared = [
   "popup.html",
   "popup.js",
   "popup.css",
+  "options.html",
+  "options.js",
+  "options.css",
 ];
 
 const targets = [

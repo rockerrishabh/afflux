@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="icon" type="image/png" sizes="32x32" href="icons/icon-32.png" />
+    <link rel="stylesheet" href="options.css" />
+    <title>Afflux Extension — Options &amp; Onboarding</title>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icons/icon-48.png" alt="" width="24" height="24" />
+          <span>Afflux Extension</span>
+        </div>
+        <div class="topbar-badges">
+          <span class="pill-muted">Manifest V3</span>
+          <span id="host-status" class="pill disconnected">Checking…</span>
+        </div>
+      </header>
+
+      <div class="layout">
+        <nav class="sidebar" aria-label="Extension settings">
+          <div class="nav-label">Extension</div>
+          <button type="button" class="nav-item active" data-section="connection">Connection</button>
+          <button type="button" class="nav-item" data-section="onboarding">Onboarding</button>
+          <button type="button" class="nav-item" data-section="bypass">Site bypass</button>
+          <button type="button" class="nav-item" data-section="rules">Interception rules</button>
+          <button type="button" class="nav-item" data-section="privacy">Privacy</button>
+
+          <div class="sidebar-tip">
+            <div class="tip-title">Quick capture</div>
+            <div class="kbd">Alt+Click</div>
+            <p class="muted">Send a link straight to Afflux without changing site bypass rules.</p>
+          </div>
+        </nav>
+
+        <main class="content">
+          <section id="sec-connection" class="card section-panel">
+            <div class="section-head">
+              <div>
+                <h1>Connection &amp; diagnostics</h1>
+                <p class="muted">Connect your browser extension to the local Afflux daemon via Native Messaging.</p>
+              </div>
+              <button id="check-connection" type="button" class="btn-primary">Check connection</button>
+            </div>
+            <div class="grid-meta">
+              <div class="meta-box">
+                <div class="muted-small">Native Messaging Host</div>
+                <div class="meta-value">io.afflux.nmh</div>
+              </div>
+              <div class="meta-box">
+                <div class="muted-small">IPC Protocol</div>
+                <div id="proto-version" class="meta-value">—</div>
+              </div>
+              <div class="meta-box">
+                <div class="muted-small">Extension Version</div>
+                <div id="ext-version" class="meta-value">—</div>
+              </div>
+              <div class="meta-box">
+                <div class="muted-small">Connection State</div>
+                <div id="conn-detail" class="meta-value">Checking…</div>
+              </div>
+            </div>
+            <p id="conn-note" class="note" hidden></p>
+          </section>
+
+          <section id="sec-onboarding" class="card section-panel" hidden>
+            <h1>Setup checklist</h1>
+            <p class="muted">Follow these steps if the extension cannot reach affluxd.</p>
+            <ol class="checklist">
+              <li>
+                <span class="step-num">01</span>
+                <div class="step-body">
+                  <strong>Install the Afflux desktop app</strong>
+                  <p class="muted">Run the per-user Afflux installer (Windows/Linux) or extract the desktop release bundle.</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">02</span>
+                <div class="step-body">
+                  <strong>Register the Native Messaging Host</strong>
+                  <p class="muted">The installer registers <code>io.afflux.nmh</code> for Chrome, Edge, Brave, and Firefox automatically.</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">03</span>
+                <div class="step-body">
+                  <strong>Load unpacked in Chromium or install the signed Firefox .xpi</strong>
+                  <p class="muted">Firefox uses an unlisted self-hosted <code>.xpi</code> with an <code>updates.json</code> feed during Phase B.</p>
+                </div>
+              </li>
+            </ol>
+          </section>
+
+          <section id="sec-bypass" class="card section-panel" hidden>
+            <h1>Bypass these sites</h1>
+            <p class="muted">Bypassed domains keep downloads in the browser and suppress media sniffing and the floating video overlay.</p>
+            <div class="form-row">
+              <input id="bypass-input" type="text" placeholder="example.com" />
+              <label class="inline-check">
+                <input id="bypass-subdomains" type="checkbox" checked />
+                <span>Include subdomains</span>
+              </label>
+              <button id="add-bypass-btn" type="button" class="btn-primary">Add domain</button>
+            </div>
+            <ul id="bypass-rules-list" class="rules-list"></ul>
+            <p id="bypass-empty" class="muted">No bypassed sites configured.</p>
+          </section>
+
+          <section id="sec-rules" class="card section-panel" hidden>
+            <h1>Interception rules</h1>
+            <p class="muted">Control browser capture shortcuts, overlay behavior, and MIME / extension preferences.</p>
+
+            <label class="toggle-row">
+              <input id="opt-enabled" type="checkbox" checked />
+              <div>
+                <strong>Intercept browser downloads</strong>
+                <div class="muted-small">Hands eligible HTTP/HTTPS downloads to Afflux and cancels the browser copy only after probe confirmation.</div>
+              </div>
+            </label>
+            <label class="toggle-row">
+              <input id="opt-overlay" type="checkbox" checked />
+              <div>
+                <strong>Floating video download overlay</strong>
+                <div class="muted-small">Shows a compact Signal Mint pill inside a closed Shadow DOM when hovering HTML5 videos (including iframe embeds).</div>
+              </div>
+            </label>
+            <label class="toggle-row">
+              <input id="opt-alt-click" type="checkbox" checked />
+              <div>
+                <strong>Alt+Click direct link capture</strong>
+                <div class="muted-small">Hold Alt and click any HTTP/HTTPS link to send it directly to Afflux.</div>
+              </div>
+            </label>
+
+            <div class="divider"></div>
+
+            <div class="form-col">
+              <label class="inline-check">
+                <input id="opt-mime-enabled" type="checkbox" checked />
+                <strong>MIME types (comma-separated)</strong>
+              </label>
+              <input id="opt-mime-list" type="text" placeholder="application/zip, application/octet-stream" />
+            </div>
+            <div class="form-col">
+              <label class="inline-check">
+                <input id="opt-ext-enabled" type="checkbox" checked />
+                <strong>File extensions (comma-separated)</strong>
+              </label>
+              <input id="opt-ext-list" type="text" placeholder="iso, 7z, mkv, zip" />
+            </div>
+
+            <div class="actions-end">
+              <button id="save-options" type="button" class="btn-primary">Save rules</button>
+            </div>
+            <p id="options-note" class="note" hidden></p>
+          </section>
+
+          <section id="sec-privacy" class="card section-panel" hidden>
+            <h1>Privacy &amp; security boundary</h1>
+            <div class="privacy-banner">
+              <strong>Browser never receives cookies, headers, or URL tokens back from affluxd.</strong>
+              <p class="muted">
+                The Native Messaging Host uses a strict allowlist (<code>AddDownload</code>, <code>EnqueueMedia</code>,
+                <code>GetDownload</code>, <code>ListDownloads</code>, and ID-only <code>PauseDownload</code>,
+                <code>ResumeDownload</code>, <code>CancelDownload</code>). Path overrides, overwrite mode, post-download
+                actions, settings, keyring secrets, and bulk controls are rejected at the NMH boundary.
+              </p>
+            </div>
+            <p class="muted">
+              Returned download views contain only <code>host</code>, <code>filename</code>, state, progress, speed, and
+              static error categories—never full URLs, query strings, path tokens, cookies, or filesystem paths.
+            </p>
+          </section>
+        </main>
+      </div>
+    </div>
+    <script src="options.js"></script>
+  </body>
+</html>
