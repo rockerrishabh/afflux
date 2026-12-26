@@ -115,6 +115,7 @@ export struct LinkGrabberGroupRow {
     offline_count: int,
     all_selected: bool,
     expanded: bool,
+    items: [LinkGrabberItemRow],
 }
 
 export struct PackageFileRow {
@@ -139,6 +140,7 @@ export struct PackageRow {
     auto_extract: bool,
     archive_extracted: bool,
     expanded: bool,
+    files: [PackageFileRow],
 }
 
 export struct ArchiveRow {
@@ -162,9 +164,11 @@ export struct ScheduleRow {
     days_label: string,
     actions_label: string,
     enabled: bool,
-    start_frac: float, // 0.0..1.0 across 24h
-    end_frac: float,   // 0.0..1.0 across 24h
-    wraps_midnight: bool,
+}
+
+export struct TimelineSegment {
+    start_frac: float, // 0.0..1.0 across today's 24h local time
+    end_frac: float,   // 0.0..1.0 across today's 24h local time
 }
 
 export struct PackagizerRuleRow {

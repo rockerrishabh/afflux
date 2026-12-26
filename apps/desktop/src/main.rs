@@ -29,7 +29,7 @@ mod ui {
 use ui::{
     ArchiveRow, DownloadRow, FilterChipRow, LinkGrabberGroupRow, LinkGrabberItemRow, MainWindow,
     MediaTrackRow, PackageFileRow, PackageRow, PackagizerRuleRow, PlaylistItemRow, QueueManageRow,
-    ScheduleRow, SegmentBar, SidecarRow, SubtitleOptionRow,
+    ScheduleRow, SegmentBar, SidecarRow, SubtitleOptionRow, TimelineSegment,
 };
 
 const SPARKLINE_LEN: usize = 40;
@@ -1498,26 +1498,15 @@ fn main() {
                 }
                 enqueue(
                     &tx,
-                    UiCmd::UpsertSchedule(UpsertScheduleRequest {
-                        id: None,
+                    UiCmd::UpsertSchedule(build_schedule_request(
                         queue_id,
                         name,
-                        enabled: true,
                         start_minute,
                         end_minute,
-                        days_mask: dm,
-                        speed_limit_bps: speed_kbps.saturating_mul(1024),
-                        action_on_start: if speed_kbps > 0 {
-                            ScheduleStartActionSpec::SpeedLimit
-                        } else {
-                            ScheduleStartActionSpec::Resume
-                        },
-                        action_on_end: if pause_on_end {
-                            ScheduleEndActionSpec::Pause
-                        } else {
-                            ScheduleEndActionSpec::None
-                        },
-                    }),
+                        dm,
+                        speed_kbps,
+                        pause_on_end,
+                    )),
                     Some(&win),
                 );
                 win.set_scheduler_note("Saving schedule…".into());
@@ -3686,7 +3675,7 @@ fn refresh_ui_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
     let extracting_count = guard
         .downloads
         .values()
-        .filter(|d| d.source_kind == "extracting")
+        .filter(|d| is_extracting_download(d))
         .count();
     if extracting_count > 0 {
         win.set_extracting_banner(
@@ -4056,6 +4045,35 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
             } else {
                 format!("{} file(s) · {online} online", list.len())
             };
+            let nested_items: Vec<LinkGrabberItemRow> = list
+                .iter()
+                .map(|it| {
+                    let avail = match it.availability {
+                        LinkAvailabilitySpec::Online => "online",
+                        LinkAvailabilitySpec::Offline => "offline",
+                        LinkAvailabilitySpec::Checking => "checking",
+                        LinkAvailabilitySpec::Unknown => "unknown",
+                    };
+                    LinkGrabberItemRow {
+                        id: it.id.to_string().into(),
+                        package_name: it.package_name.clone().into(),
+                        filename: it.filename.clone().into(),
+                        host: it.host.clone().into(),
+                        availability: avail.into(),
+                        size_text: it
+                            .total_bytes
+                            .map(format_bytes)
+                            .unwrap_or_else(|| "—".into())
+                            .into(),
+                        mime_text: it.mime_type.clone().unwrap_or_default().into(),
+                        rule_badge: it.target_category.clone().unwrap_or_default().into(),
+                        is_duplicate: it.is_duplicate,
+                        auto_extract: it.auto_extract,
+                        selected: it.selected,
+                        error_text: it.error_message.clone().unwrap_or_default().into(),
+                    }
+                })
+                .collect();
             LinkGrabberGroupRow {
                 name: name.clone().into(),
                 summary: summary.into(),
@@ -4065,37 +4083,7 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
                 offline_count: offline as i32,
                 all_selected,
                 expanded: guard.expanded_grabber_groups.contains(name),
-            }
-        })
-        .collect();
-
-    let items: Vec<LinkGrabberItemRow> = guard
-        .grabber_items
-        .iter()
-        .map(|it| {
-            let avail = match it.availability {
-                LinkAvailabilitySpec::Online => "online",
-                LinkAvailabilitySpec::Offline => "offline",
-                LinkAvailabilitySpec::Checking => "checking",
-                LinkAvailabilitySpec::Unknown => "unknown",
-            };
-            LinkGrabberItemRow {
-                id: it.id.to_string().into(),
-                package_name: it.package_name.clone().into(),
-                filename: it.filename.clone().into(),
-                host: it.host.clone().into(),
-                availability: avail.into(),
-                size_text: it
-                    .total_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into())
-                    .into(),
-                mime_text: it.mime_type.clone().unwrap_or_default().into(),
-                rule_badge: it.target_category.clone().unwrap_or_default().into(),
-                is_duplicate: it.is_duplicate,
-                auto_extract: it.auto_extract,
-                selected: it.selected,
-                error_text: it.error_message.clone().unwrap_or_default().into(),
+                items: ModelRc::from(Rc::new(VecModel::from(nested_items))),
             }
         })
         .collect();
@@ -4107,8 +4095,8 @@ fn refresh_grabber_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) 
     );
     win.set_grabber_summary_text(summary.into());
     win.set_count_grabber(guard.grabber_items.len().to_string().into());
+    win.set_grabber_has_items(!guard.grabber_items.is_empty());
     win.set_grabber_groups(ModelRc::from(Rc::new(VecModel::from(groups))));
-    win.set_grabber_items(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 fn detect_archive_format_label(filename: &str) -> Option<(&'static str, bool)> {
@@ -4140,7 +4128,6 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
     };
 
     let mut pkg_rows = Vec::with_capacity(guard.packages.len());
-    let mut pkg_files = Vec::new();
     for pkg in &guard.packages {
         let members: Vec<&DownloadInfo> = guard
             .downloads
@@ -4187,19 +4174,9 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
                 .map(|c| format!(" · {c}"))
                 .unwrap_or_default()
         );
-        pkg_rows.push(PackageRow {
-            id: pkg.id.to_string().into(),
-            name: pkg.name.clone().into(),
-            meta: meta.into(),
-            progress_percent: prog,
-            status_label: status_label.into(),
-            state_key: state_key.into(),
-            auto_extract: pkg.auto_extract,
-            archive_extracted: pkg.archive_extracted,
-            expanded: guard.expanded_packages.contains(&pkg.id),
-        });
-        for d in members {
-            pkg_files.push(PackageFileRow {
+        let files: Vec<PackageFileRow> = members
+            .into_iter()
+            .map(|d| PackageFileRow {
                 id: d.id.to_string().into(),
                 package_id: pkg.id.to_string().into(),
                 filename: d.filename.clone().into(),
@@ -4213,8 +4190,20 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
                     .unwrap_or_else(|| "—".into())
                     .into(),
                 is_archive: detect_archive_format_label(&d.filename).is_some(),
-            });
-        }
+            })
+            .collect();
+        pkg_rows.push(PackageRow {
+            id: pkg.id.to_string().into(),
+            name: pkg.name.clone().into(),
+            meta: meta.into(),
+            progress_percent: prog,
+            status_label: status_label.into(),
+            state_key: state_key.into(),
+            auto_extract: pkg.auto_extract,
+            archive_extracted: pkg.archive_extracted,
+            expanded: guard.expanded_packages.contains(&pkg.id),
+            files: ModelRc::from(Rc::new(VecModel::from(files))),
+        });
     }
 
     let mut archives = Vec::new();
@@ -4256,8 +4245,144 @@ fn refresh_packages_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>)
 
     win.set_count_packages(pkg_rows.len().to_string().into());
     win.set_packages(ModelRc::from(Rc::new(VecModel::from(pkg_rows))));
-    win.set_package_files(ModelRc::from(Rc::new(VecModel::from(pkg_files))));
     win.set_archives(ModelRc::from(Rc::new(VecModel::from(archives))));
+}
+
+fn is_extracting_download(d: &DownloadInfo) -> bool {
+    d.state == DownloadState::Probing
+        && (d.source_kind == "adaptive" || d.filename.starts_with("Extracting media"))
+}
+
+/// Builds a schedule upsert request that always uses `Resume` on start so a
+/// speed-capped schedule with `pause_on_end` still restarts its queue on the
+/// next window; `affluxd` independently enforces nonzero `speed_limit_bps`.
+fn build_schedule_request(
+    queue_id: Option<u64>,
+    name: String,
+    start_minute: u16,
+    end_minute: u16,
+    days_mask: u8,
+    speed_kbps: u64,
+    pause_on_end: bool,
+) -> UpsertScheduleRequest {
+    UpsertScheduleRequest {
+        id: None,
+        queue_id,
+        name,
+        enabled: true,
+        start_minute,
+        end_minute,
+        days_mask,
+        speed_limit_bps: speed_kbps.saturating_mul(1024),
+        action_on_start: ScheduleStartActionSpec::Resume,
+        action_on_end: if pause_on_end {
+            ScheduleEndActionSpec::Pause
+        } else {
+            ScheduleEndActionSpec::None
+        },
+    }
+}
+
+/// Returns today's local weekday index (`0 = Monday .. 6 = Sunday`).
+#[cfg(windows)]
+fn current_local_weekday_mon0() -> u8 {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    // SAFETY: GetLocalTime is part of kernel32 with standard C ABI matching SystemTimeWin.
+    #[allow(unsafe_code)]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    // SAFETY: `st` is a valid stack buffer matching Win32 SYSTEMTIME.
+    #[allow(unsafe_code)]
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    ((st.day_of_week + 6) % 7) as u8
+}
+
+#[cfg(unix)]
+fn current_local_weekday_mon0() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `secs` and `tm` are valid pointers; `localtime_r` initializes `tm` on non-null return.
+    #[allow(unsafe_code)]
+    let ok = unsafe { !libc::localtime_r(&secs, tm.as_mut_ptr()).is_null() };
+    if ok {
+        // SAFETY: `localtime_r` returned non-null and initialized `tm`.
+        #[allow(unsafe_code)]
+        let tm = unsafe { tm.assume_init() };
+        ((tm.tm_wday + 6) % 7) as u8
+    } else {
+        utc_weekday_mon0()
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn current_local_weekday_mon0() -> u8 {
+    utc_weekday_mon0()
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn utc_weekday_mon0() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400;
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
+    ((days + 3) % 7) as u8
+}
+
+fn compute_today_segments(schedules: &[ScheduleInfo], weekday_mon0: u8) -> Vec<(f32, f32)> {
+    let today_bit = 1u8 << (weekday_mon0 % 7);
+    let prev_bit = 1u8 << ((weekday_mon0 + 6) % 7);
+    let mut out = Vec::new();
+    for s in schedules {
+        if !s.enabled {
+            continue;
+        }
+        let start = (s.start_minute.min(1440) as f32) / 1440.0;
+        let end = (s.end_minute.min(1440) as f32) / 1440.0;
+        if s.start_minute < s.end_minute {
+            if s.days_mask & today_bit != 0 {
+                out.push((start, end));
+            }
+        } else {
+            // Window crosses midnight: tail from yesterday + head starting today.
+            if s.days_mask & prev_bit != 0 && s.end_minute > 0 {
+                out.push((0.0, end));
+            }
+            if s.days_mask & today_bit != 0 && s.start_minute < 1440 {
+                out.push((start, 1.0));
+            }
+        }
+    }
+    out
 }
 
 fn state_key_for_dl(st: DownloadState) -> &'static str {
@@ -4348,14 +4473,20 @@ fn refresh_scheduler_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>
                 days_label: format_days_mask(s.days_mask).into(),
                 actions_label: format!("On start: {start_act} · On end: {end_act}").into(),
                 enabled: s.enabled,
-                start_frac: (s.start_minute as f32 / 1440.0).clamp(0.0, 1.0),
-                end_frac: (s.end_minute as f32 / 1440.0).clamp(0.0, 1.0),
-                wraps_midnight: s.end_minute <= s.start_minute,
             }
         })
         .collect();
+    let segments: Vec<TimelineSegment> =
+        compute_today_segments(&guard.schedules, current_local_weekday_mon0())
+            .into_iter()
+            .map(|(start_frac, end_frac)| TimelineSegment {
+                start_frac,
+                end_frac,
+            })
+            .collect();
     win.set_count_schedules(rows.len().to_string().into());
     win.set_schedules(ModelRc::from(Rc::new(VecModel::from(rows))));
+    win.set_today_timeline_segments(ModelRc::from(Rc::new(VecModel::from(segments))));
 }
 
 fn refresh_rules_model(win: &MainWindow, state: &Arc<Mutex<SharedViewState>>) {
@@ -4538,5 +4669,100 @@ mod tests {
         assert!(matches_filter(&base, "downloading"));
         assert!(matches_filter(&base, "all"));
         assert!(!matches_filter(&base, "completed"));
+    }
+
+    #[test]
+    fn schedule_request_resumes_even_when_speed_capped() {
+        let req = build_schedule_request(Some(2), "Night".into(), 22 * 60, 6 * 60, 127, 500, true);
+        assert_eq!(req.action_on_start, ScheduleStartActionSpec::Resume);
+        assert_eq!(req.action_on_end, ScheduleEndActionSpec::Pause);
+        assert_eq!(req.speed_limit_bps, 500 * 1024);
+    }
+
+    #[test]
+    fn today_timeline_filters_by_weekday_and_midnight_wrap() {
+        let schedules = vec![
+            // Monday only (bit 0): 09:00 -> 12:00
+            ScheduleInfo {
+                id: 1,
+                queue_id: Some(1),
+                name: "MonDay".into(),
+                enabled: true,
+                start_minute: 9 * 60,
+                end_minute: 12 * 60,
+                days_mask: 0b000_0001,
+                speed_limit_bps: 0,
+                action_on_start: ScheduleStartActionSpec::Resume,
+                action_on_end: ScheduleEndActionSpec::Pause,
+            },
+            // Sunday only (bit 6): 22:00 -> 06:00 (spills into Monday morning)
+            ScheduleInfo {
+                id: 2,
+                queue_id: Some(2),
+                name: "SunNight".into(),
+                enabled: true,
+                start_minute: 22 * 60,
+                end_minute: 6 * 60,
+                days_mask: 0b100_0000,
+                speed_limit_bps: 0,
+                action_on_start: ScheduleStartActionSpec::Resume,
+                action_on_end: ScheduleEndActionSpec::Pause,
+            },
+            // Disabled schedule should never show
+            ScheduleInfo {
+                id: 3,
+                queue_id: None,
+                name: "Off".into(),
+                enabled: false,
+                start_minute: 0,
+                end_minute: 12 * 60,
+                days_mask: 127,
+                speed_limit_bps: 0,
+                action_on_start: ScheduleStartActionSpec::Resume,
+                action_on_end: ScheduleEndActionSpec::None,
+            },
+        ];
+        // On Monday (0): expect SunNight morning tail (0.0..0.25) + MonDay (0.375..0.5)
+        let mon = compute_today_segments(&schedules, 0);
+        assert_eq!(mon.len(), 2);
+        assert!((mon[0].0 - 0.375).abs() < 1e-4 && (mon[0].1 - 0.5).abs() < 1e-4);
+        assert!((mon[1].0 - 0.0).abs() < 1e-4 && (mon[1].1 - 0.25).abs() < 1e-4);
+        // On Wednesday (2): neither window applies
+        assert!(compute_today_segments(&schedules, 2).is_empty());
+    }
+
+    #[test]
+    fn extracting_banner_matches_probing_media_jobs() {
+        let mut info = DownloadInfo {
+            id: 1,
+            host: "youtube.com".into(),
+            filename: "Extracting media…".into(),
+            state: DownloadState::Probing,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            supports_range: false,
+            connections: 1,
+            etag: None,
+            last_modified: None,
+            error_code: None,
+            error: None,
+            segments: vec![],
+            category: "Videos".into(),
+            queue_id: 1,
+            post_action: None,
+            priority: 0,
+            output_dir: "/tmp".into(),
+            final_path: None,
+            source_kind: "http".into(),
+            speed_limit_bps: 0,
+            has_auth_data: false,
+            package_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert!(is_extracting_download(&info));
+        info.state = DownloadState::Downloading;
+        assert!(!is_extracting_download(&info));
     }
 }

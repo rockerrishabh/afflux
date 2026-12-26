@@ -1,14 +1,14 @@
 import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { ActionButton, LinkGrabberGroupRow, LinkGrabberItemRow, StateBadge, Theme } from "components.slint";
+import { ActionButton, LinkGrabberGroupRow, StateBadge, Theme } from "components.slint";
 
 export component LinkGrabberWorkspace inherits Rectangle {
     in property <bool> connected: false;
     in property <bool> busy: false;
+    in property <bool> has-items: false;
     in-out property <string> input-urls: "";
     in property <string> summary-text: "0 links · 0 packages";
     in property <string> status-note: "";
     in property <[LinkGrabberGroupRow]> groups: [];
-    in property <[LinkGrabberItemRow]> items: [];
 
     callback grab-urls(string);
     callback probe-all();
@@ -50,13 +50,13 @@ export component LinkGrabberWorkspace inherits Rectangle {
                     label: "Start Selected";
                     primary: true;
                     dark: Theme.dark;
-                    enabled: root.connected && root.items.length > 0;
+                    enabled: root.connected && root.has-items;
                     clicked => { root.start-selected(); }
                 }
                 ActionButton {
                     label: "Remove Offline";
                     dark: Theme.dark;
-                    enabled: root.connected && root.items.length > 0;
+                    enabled: root.connected && root.has-items;
                     clicked => { root.remove-offline(); }
                 }
                 ActionButton {
@@ -64,7 +64,7 @@ export component LinkGrabberWorkspace inherits Rectangle {
                     ghost: true;
                     danger: true;
                     dark: Theme.dark;
-                    enabled: root.connected && root.items.length > 0;
+                    enabled: root.connected && root.has-items;
                     clicked => { root.clear-all(); }
                 }
             }
@@ -101,7 +101,7 @@ export component LinkGrabberWorkspace inherits Rectangle {
                     label: root.busy ? "Probing..." : "Probe Availability";
                     primary: true;
                     dark: Theme.dark;
-                    enabled: root.connected && !root.busy && root.items.length > 0;
+                    enabled: root.connected && !root.busy && root.has-items;
                     clicked => { root.probe-all(); }
                 }
                 ActionButton {
@@ -230,10 +230,8 @@ export component LinkGrabberWorkspace inherits Rectangle {
                             }
 
                             if grp.expanded : VerticalLayout {
-                                for item in root.items : Rectangle {
-                                    height: item.package_name == grp.name ? 36px : 0px;
-                                    visible: item.package_name == grp.name;
-                                    clip: true;
+                                for item in grp.items : Rectangle {
+                                    height: 36px;
                                     VerticalLayout {
                                         Rectangle { height: 1px; background: Theme.row-divider; }
                                         HorizontalLayout {

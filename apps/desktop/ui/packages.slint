@@ -1,5 +1,5 @@
 import { CheckBox, ScrollView } from "std-widgets.slint";
-import { ActionButton, ArchiveRow, PackageFileRow, PackageRow, StateBadge, Theme } from "components.slint";
+import { ActionButton, ArchiveRow, PackageRow, StateBadge, Theme } from "components.slint";
 
 export component PackagesWorkspace inherits Rectangle {
     in property <bool> connected: false;
@@ -8,7 +8,6 @@ export component PackagesWorkspace inherits Rectangle {
     in property <string> status-note: "";
     in property <string> password-status-text: "OS keyring: 0 passwords";
     in property <[PackageRow]> packages: [];
-    in property <[PackageFileRow]> package-files: [];
     in property <[ArchiveRow]> archives: [];
 
     callback refresh();
@@ -185,10 +184,8 @@ export component PackagesWorkspace inherits Rectangle {
                                 }
                             }
                             if pkg.expanded : VerticalLayout {
-                                for pf in root.package-files : Rectangle {
-                                    height: pf.package_id == pkg.id ? 32px : 0px;
-                                    visible: pf.package_id == pkg.id;
-                                    clip: true;
+                                for pf in pkg.files : Rectangle {
+                                    height: 32px;
                                     VerticalLayout {
                                         Rectangle { height: 1px; background: Theme.row-divider; }
                                         HorizontalLayout {

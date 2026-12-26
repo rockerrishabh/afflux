@@ -21,6 +21,7 @@ import {
     StateBadge,
     SubtitleOptionRow,
     Theme,
+    TimelineSegment,
 } from "components.slint";
 import { LinkGrabberWorkspace } from "linkgrabber.slint";
 import { PackagesWorkspace } from "packages.slint";
@@ -42,6 +43,7 @@ export {
     SegmentBar,
     SidecarRow,
     SubtitleOptionRow,
+    TimelineSegment,
 }
 export component MainWindow inherits Window {
     title: "Afflux Download Manager";
@@ -84,11 +86,11 @@ export component MainWindow inherits Window {
 
     // LinkGrabber workspace state
     in property <bool> grabber-busy: false;
+    in property <bool> grabber-has-items: false;
     in-out property <string> grabber-input-urls: "";
     in property <string> grabber-summary-text: "0 links · 0 packages";
     in property <string> grabber-note: "";
     in property <[LinkGrabberGroupRow]> grabber-groups: [];
-    in property <[LinkGrabberItemRow]> grabber-items: [];
 
     // Packages & Archive Extractor workspace state
     in property <bool> packages-busy: false;
@@ -96,12 +98,12 @@ export component MainWindow inherits Window {
     in property <string> packages-note: "";
     in property <string> archive-password-status-text: "OS keyring: 0 passwords";
     in property <[PackageRow]> packages: [];
-    in property <[PackageFileRow]> package-files: [];
     in property <[ArchiveRow]> archives: [];
 
     // Scheduler workspace state
     in property <string> scheduler-note: "";
     in property <[ScheduleRow]> schedules: [];
+    in property <[TimelineSegment]> today-timeline-segments: [];
 
     // Archives & Rules settings tab state
     in-out property <string> archive-passwords-input: "";
@@ -844,11 +846,11 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     connected: root.connected;
                     busy: root.grabber-busy;
+                    has-items: root.grabber-has-items;
                     input-urls <=> root.grabber-input-urls;
                     summary-text: root.grabber-summary-text;
                     status-note: root.grabber-note;
                     groups: root.grabber-groups;
-                    items: root.grabber-items;
                     grab-urls(urls) => { root.grab-links(urls); }
                     probe-all => { root.probe-grabber(); }
                     toggle-item-selected(id, sel) => { root.toggle-grabber-item(id, sel); }
@@ -868,7 +870,6 @@ export component MainWindow inherits Window {
                     status-note: root.packages-note;
                     password-status-text: root.archive-password-status-text;
                     packages: root.packages;
-                    package-files: root.package-files;
                     archives: root.archives;
                     refresh => { root.refresh-packages(); }
                     toggle-package-expanded(id) => { root.toggle-package-expanded(id); }
@@ -884,6 +885,7 @@ export component MainWindow inherits Window {
                     status-note: root.scheduler-note;
                     queues: root.queue-manage-rows;
                     schedules: root.schedules;
+                    timeline-segments: root.today-timeline-segments;
                     new-queue-name <=> root.new-queue-name;
                     refresh => { root.refresh-scheduler(); }
                     create-queue(n) => { root.create-queue(n); }
