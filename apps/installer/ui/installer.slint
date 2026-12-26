@@ -548,12 +548,22 @@ export component InstallerWindow inherits Window {
                     Text { text: "SETUP / 03 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
                     Text { text: "Choose what to install"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
                     Text { text: "Select which integrations Afflux should set up for this account."; font-size: 11px; color: #8CA0B2; }
-                    OptionCard { title: "Desktop app"; subtitle: "Main window, CLI, NMH host, and affluxd service"; badge: "Required"; checked: true; locked: true; }
-                    OptionCard { title: "Tray helper"; subtitle: "Quick Add, clipboard monitor, and drop target"; checked <=> root.opt-tray; }
-                    OptionCard { title: "Start with OS"; subtitle: "Launch Afflux Tray when you sign in"; checked <=> root.register-autostart; }
+                    OptionCard { title: "Desktop app & Tray helper"; subtitle: "Main window, tray helper, CLI, NMH host, and affluxd service"; badge: "Required"; checked: true; locked: true; }
+                    OptionCard { title: "Start with OS"; subtitle: "Launch Afflux Tray automatically when you sign in"; checked <=> root.register-autostart; }
                     OptionCard { title: "CLI on PATH"; subtitle: "Add Afflux install folder to your user PATH"; checked <=> root.add-cli-path; }
                     OptionCard { title: "Application shortcut"; subtitle: "Create a Start Menu / application launcher entry"; checked <=> root.create-shortcut; }
-                    OptionCard { title: "Media sidecars (in-app)"; subtitle: "Opt in to managed yt-dlp, QuickJS & FFmpeg later via Settings"; badge: "Optional"; checked <=> root.opt-sidecars; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 11px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "Optional media sidecars (yt-dlp, QuickJS, FFmpeg; ~180 MB) are managed in-app under Settings → Media Sidecars."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; }
                 }
 

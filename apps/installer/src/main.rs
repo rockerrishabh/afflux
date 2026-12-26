@@ -516,7 +516,7 @@ fn main() {
                 nmh_edge: win.get_nmh_edge(),
                 nmh_brave: win.get_nmh_brave(),
                 nmh_firefox: win.get_nmh_firefox(),
-                register_autostart: win.get_register_autostart() && win.get_opt_tray(),
+                register_autostart: win.get_register_autostart(),
                 create_shortcut: win.get_create_shortcut(),
                 add_cli_to_path: win.get_add_cli_path(),
                 dry_run: false,

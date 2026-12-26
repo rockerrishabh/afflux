@@ -1,5 +1,5 @@
-import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { ActionButton, LinkGrabberGroupRow, StateBadge, Theme } from "components.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ActionButton, LinkGrabberGroupRow, SignalCheckBox, StateBadge, Theme } from "components.slint";
 
 export component LinkGrabberWorkspace inherits Rectangle {
     in property <bool> connected: false;
@@ -186,7 +186,8 @@ export component LinkGrabberWorkspace inherits Rectangle {
                                     padding-left: 10px;
                                     padding-right: 12px;
                                     spacing: 8px;
-                                    CheckBox {
+                                    SignalCheckBox {
+                                        label: "";
                                         checked: grp.all_selected;
                                         toggled => { root.toggle-group-selected(grp.name, !grp.all_selected); }
                                     }
@@ -238,7 +239,8 @@ export component LinkGrabberWorkspace inherits Rectangle {
                                             padding-left: 26px;
                                             padding-right: 12px;
                                             spacing: 8px;
-                                            CheckBox {
+                                            SignalCheckBox {
+                                                label: "";
                                                 checked: item.selected;
                                                 toggled => { root.toggle-item-selected(item.id, !item.selected); }
                                             }

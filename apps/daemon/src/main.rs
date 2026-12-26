@@ -1172,6 +1172,25 @@ async fn process_envelope(
                 }
                 None => None,
             };
+            let effective_conflict = match req.overwrite_mode {
+                Some(m) => m,
+                None if kind == ClientKind::Nmh
+                    && cur_settings.default_conflict_mode
+                        == afflux_ipc::OverwriteMode::Overwrite =>
+                {
+                    afflux_ipc::OverwriteMode::AutoRename
+                }
+                None => cur_settings.default_conflict_mode,
+            };
+            let effective_post_action =
+                req.post_action
+                    .or_else(|| match &cur_settings.default_post_action {
+                        PostActionSpec::OpenFile if kind == ClientKind::Nmh => None,
+                        PostActionSpec::OpenFile
+                        | PostActionSpec::OpenFolder
+                        | PostActionSpec::Notify => Some(cur_settings.default_post_action.clone()),
+                        _ => None,
+                    });
             let opts = AddDownloadOptions {
                 url: req.url,
                 output_dir: req
@@ -1180,22 +1199,13 @@ async fn process_envelope(
                     .or_else(|| Some(PathBuf::from(cur_settings.default_download_dir))),
                 filename: req.filename,
                 connections: req.connections.or(Some(cur_settings.default_connections)),
-                conflict_mode: map_conflict_mode(
-                    req.overwrite_mode
-                        .or(Some(cur_settings.default_conflict_mode)),
-                ),
+                conflict_mode: map_conflict_mode(Some(effective_conflict)),
                 priority: req.priority,
                 category: req.category,
                 expected_checksum,
                 speed_limit_bps: req.speed_limit_bps,
                 queue_id: req.queue_id.unwrap_or(1),
-                post_action: req
-                    .post_action
-                    .or_else(|| {
-                        (!matches!(cur_settings.default_post_action, PostActionSpec::None))
-                            .then(|| cur_settings.default_post_action.clone())
-                    })
-                    .map(map_post_action_to_core),
+                post_action: effective_post_action.map(map_post_action_to_core),
                 headers: req.headers,
                 cookies: req.cookies,
                 referer: req.referer,
@@ -2633,8 +2643,17 @@ async fn process_envelope(
                     .or_else(|| Some(PathBuf::from(&cur_settings.default_download_dir)));
                 opts.filename = Some(it.filename);
                 opts.connections = Some(cur_settings.default_connections);
-                opts.conflict_mode = map_conflict_mode(Some(cur_settings.default_conflict_mode));
-                if !matches!(cur_settings.default_post_action, PostActionSpec::None) {
+                let safe_conflict =
+                    if cur_settings.default_conflict_mode == afflux_ipc::OverwriteMode::Overwrite {
+                        afflux_ipc::OverwriteMode::AutoRename
+                    } else {
+                        cur_settings.default_conflict_mode
+                    };
+                opts.conflict_mode = map_conflict_mode(Some(safe_conflict));
+                if matches!(
+                    cur_settings.default_post_action,
+                    PostActionSpec::OpenFolder | PostActionSpec::Notify
+                ) {
                     opts.post_action = Some(map_post_action_to_core(
                         cur_settings.default_post_action.clone(),
                     ));

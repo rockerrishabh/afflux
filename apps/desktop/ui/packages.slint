@@ -1,5 +1,5 @@
-import { CheckBox, ScrollView } from "std-widgets.slint";
-import { ActionButton, ArchiveRow, PackageRow, StateBadge, Theme } from "components.slint";
+import { ScrollView } from "std-widgets.slint";
+import { ActionButton, ArchiveRow, PackageRow, SignalCheckBox, StateBadge, Theme } from "components.slint";
 
 export component PackagesWorkspace inherits Rectangle {
     in property <bool> connected: false;
@@ -255,8 +255,8 @@ export component PackagesWorkspace inherits Rectangle {
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
-                        CheckBox {
-                            text: "Keep original archive";
+                        SignalCheckBox {
+                            label: "Keep original archive";
                             checked <=> root.keep-original-archive;
                             toggled => { root.toggle-keep-original(root.keep-original-archive); }
                         }

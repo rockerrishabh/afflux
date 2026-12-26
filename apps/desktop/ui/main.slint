@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import {
     ActionButton,
     ArchiveRow,
@@ -1700,7 +1700,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 490px;
-                height: 300px;
+                height: 332px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -1709,15 +1709,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: "Refresh Expired Link (#" + root.refresh-target-id + ")";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
+                    ModalHeader {
+                        title: "Refresh Expired Link (#" + root.refresh-target-id + ")";
+                        eyebrow: "RESUME TRANSFER";
+                        close-clicked => { root.show-refresh-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: "Checks total size and 64 KiB overlap bytes before saving new validators and resuming.";
@@ -1782,6 +1783,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1793,7 +1795,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 440px;
-                height: 210px;
+                height: 242px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -1802,15 +1804,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: "Remove download from list?";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
+                    ModalHeader {
+                        title: "Remove Download";
+                        eyebrow: "CONFIRM";
+                        close-clicked => { root.show-remove-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: root.remove-target-label;
@@ -1863,6 +1866,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1874,7 +1878,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 580px;
-                height: 360px;
+                height: 392px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -1883,15 +1887,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: "Batch URL Import";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
+                    ModalHeader {
+                        title: "Batch Import";
+                        eyebrow: "CTRL+B";
+                        close-clicked => { root.show-batch-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: "Paste URLs separated by spaces or commas, or use wildcards like https://example.com/part[01-10].zip (cap: 500 URLs).";
@@ -1941,6 +1946,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1952,7 +1958,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 420px;
-                height: 176px;
+                height: 208px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -1961,15 +1967,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: "Cancel download?";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
+                    ModalHeader {
+                        title: "Cancel Active Transfer";
+                        eyebrow: "CONFIRM";
+                        close-clicked => { root.show-cancel-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: root.cancel-target-label;
@@ -2007,6 +2014,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -2018,7 +2026,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 680px;
-                height: 560px;
+                height: 592px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -2027,15 +2035,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: "Media Extractor & Quality Picker";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
+                    ModalHeader {
+                        title: "Media Extractor & Quality Picker";
+                        eyebrow: "MEDIA";
+                        close-clicked => { root.show-media-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: "Uses SHA-256-verified yt-dlp + yt-dlp-ejs + QuickJS sidecars. DRM-protected streams are refused.";
@@ -2077,19 +2086,19 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         alignment: start;
 
-                        CheckBox {
-                            text: "Save as .mkv (mux subtitles inside)";
+                        SignalCheckBox {
+                            label: "Save as .mkv (mux subtitles inside)";
                             checked <=> root.media-save-mkv;
                         }
 
-                        CheckBox {
-                            text: "Embed thumbnail";
+                        SignalCheckBox {
+                            label: "Embed thumbnail";
                             enabled: root.media-has-thumbnail || root.media-url != "";
                             checked <=> root.media-embed-thumbnail;
                         }
 
-                        CheckBox {
-                            text: "Live recording";
+                        SignalCheckBox {
+                            label: "Live recording";
                             checked <=> root.media-show-live-controls;
                         }
                     }
@@ -2204,8 +2213,8 @@ export component MainWindow inherits Window {
                                     alignment: start;
                                     padding: 6px;
                                     spacing: 2px;
-                                    for sub[idx] in root.media-subtitle-options: CheckBox {
-                                        text: sub.label;
+                                    for sub[idx] in root.media-subtitle-options: SignalCheckBox {
+                                        label: sub.label;
                                         checked: sub.selected;
                                         toggled => { root.toggle-media-subtitle(idx); }
                                     }
@@ -2307,6 +2316,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -2317,7 +2327,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: 620px;
-                height: 460px;
+                height: 492px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -2326,16 +2336,16 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-
-                    Text {
-                        text: root.playlist-title != "" ? root.playlist-title : "Playlist Checklist";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: root.fg;
-                        overflow: elide;
+                    ModalHeader {
+                        title: root.playlist-title != "" ? root.playlist-title : "Playlist Checklist";
+                        eyebrow: "PLAYLIST";
+                        close-clicked => { root.show-playlist-dialog = false; }
                     }
+                    Rectangle { height: 1px; background: root.border; }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                     Text {
                         text: "Select entries to queue directly or send them to LinkGrabber for grouping and availability checks.";
@@ -2411,8 +2421,8 @@ export component MainWindow inherits Window {
                                         padding-right: 8px;
                                         spacing: 8px;
 
-                                        CheckBox {
-                                            text: item.title;
+                                        SignalCheckBox {
+                                            label: item.title;
                                             checked: item.selected;
                                             horizontal-stretch: 1;
                                             toggled => { root.toggle-playlist-item(idx); }
@@ -2455,6 +2465,7 @@ export component MainWindow inherits Window {
                             clicked => { root.queue-selected-playlist(); }
                         }
                     }
+                }
                 }
             }
         }
@@ -2656,22 +2667,6 @@ export component MainWindow inherits Window {
                                                     SignalToggle {
                                                         checked <=> root.settings-launch-on-login;
                                                         toggled(v) => { root.toggle-launch-on-login(v); }
-                                                    }
-                                                }
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                VerticalLayout {
-                                                    horizontal-stretch: 1;
-                                                    spacing: 1px;
-                                                    Text { text: "Minimize to the system tray"; font-size: 12px; color: root.fg; }
-                                                    Text { text: "Keep downloads running when the window closes."; font-size: 10px; color: root.fg-muted; }
-                                                }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    SignalToggle {
-                                                        checked <=> root.settings-minimize-to-tray;
-                                                        toggled(v) => { root.toggle-minimize-to-tray(v); }
                                                     }
                                                 }
                                             }

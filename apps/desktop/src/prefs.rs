@@ -82,6 +82,14 @@ pub(crate) fn save_prefs(prefs: &UiPrefs) {
     }
 }
 
+#[cfg(windows)]
+fn win_system_exe(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel)
+}
+
 /// Zero-dependency native OS folder picker (no console flash on Windows).
 pub(crate) fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     #[cfg(windows)]
@@ -100,7 +108,8 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     [Console]::Out.Write($dlg.SelectedPath)
 }
 "#;
-        let out = std::process::Command::new("powershell")
+        let ps = win_system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        let out = std::process::Command::new(ps)
             .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
             .env("AFFLUX_PICK_INITIAL_DIR", initial_dir)
             .creation_flags(CREATE_NO_WINDOW)
@@ -144,6 +153,39 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
 }
 
+/// Checks whether login autostart for `afflux-tray` is currently registered with the OS.
+pub(crate) fn is_launch_on_login_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let reg = win_system_exe("reg.exe");
+        std::process::Command::new(reg)
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "AffluxTray",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|st| st.success())
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        xdg.join("autostart").join("afflux-tray.desktop").is_file()
+    }
+}
+
 /// Registers or removes per-user login autostart for `afflux-tray` (no elevation required).
 pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
@@ -151,6 +193,7 @@ pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let reg = win_system_exe("reg.exe");
         if enabled {
             let tray_exe = std::env::current_exe()
                 .ok()
@@ -158,7 +201,7 @@ pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
                 .filter(|p| p.is_file())
                 .ok_or_else(|| "afflux-tray.exe not found beside afflux-desktop.exe".to_string())?;
             let val = format!("\"{}\"", tray_exe.to_string_lossy());
-            let status = std::process::Command::new("reg")
+            let status = std::process::Command::new(reg)
                 .args([
                     "add",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -179,7 +222,11 @@ pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
                 return Err(format!("reg.exe add exited with {status}"));
             }
         } else {
-            let _ = std::process::Command::new("reg")
+            // Treat absent entry as success; surface real failures so the toggle reverts.
+            if !is_launch_on_login_enabled() {
+                return Ok(());
+            }
+            let status = std::process::Command::new(reg)
                 .args([
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -190,7 +237,11 @@ pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
-                .status();
+                .status()
+                .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
+            if !status.success() {
+                return Err(format!("reg.exe delete exited with {status}"));
+            }
         }
         Ok(())
     }
@@ -217,8 +268,10 @@ pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
                 tray.to_string_lossy()
             );
             fs::write(&entry, body).map_err(|e| e.to_string())?;
-        } else if entry.exists() {
-            let _ = fs::remove_file(&entry);
+        } else if let Err(e) = fs::remove_file(&entry)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("remove {}: {e}", entry.display()));
         }
         Ok(())
     }

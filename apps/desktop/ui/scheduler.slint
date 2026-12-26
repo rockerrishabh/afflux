@@ -1,5 +1,5 @@
-import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { ActionButton, QueueManageRow, ScheduleRow, StateBadge, Theme, TimelineSegment } from "components.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ActionButton, QueueManageRow, ScheduleRow, SignalCheckBox, StateBadge, Theme, TimelineSegment } from "components.slint";
 
 export component SchedulerWorkspace inherits Rectangle {
     in property <bool> connected: false;
@@ -245,16 +245,16 @@ export component SchedulerWorkspace inherits Rectangle {
                                         }
                                     }
                                     HorizontalLayout {
-                                        spacing: 6px;
-                                        CheckBox { text: "Mon"; checked <=> root.day-mon; }
-                                        CheckBox { text: "Tue"; checked <=> root.day-tue; }
-                                        CheckBox { text: "Wed"; checked <=> root.day-wed; }
-                                        CheckBox { text: "Thu"; checked <=> root.day-thu; }
-                                        CheckBox { text: "Fri"; checked <=> root.day-fri; }
-                                        CheckBox { text: "Sat"; checked <=> root.day-sat; }
-                                        CheckBox { text: "Sun"; checked <=> root.day-sun; }
+                                        spacing: 8px;
+                                        SignalCheckBox { label: "Mon"; checked <=> root.day-mon; }
+                                        SignalCheckBox { label: "Tue"; checked <=> root.day-tue; }
+                                        SignalCheckBox { label: "Wed"; checked <=> root.day-wed; }
+                                        SignalCheckBox { label: "Thu"; checked <=> root.day-thu; }
+                                        SignalCheckBox { label: "Fri"; checked <=> root.day-fri; }
+                                        SignalCheckBox { label: "Sat"; checked <=> root.day-sat; }
+                                        SignalCheckBox { label: "Sun"; checked <=> root.day-sun; }
                                         Rectangle { horizontal-stretch: 1; }
-                                        CheckBox { text: "Pause on end"; checked <=> root.sched-pause-on-end; }
+                                        SignalCheckBox { label: "Pause on end"; checked <=> root.sched-pause-on-end; }
                                         ActionButton {
                                             label: "+ Add Window";
                                             primary: true;
