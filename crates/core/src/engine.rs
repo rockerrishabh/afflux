@@ -820,6 +820,39 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// Encrypts a full LinkGrabber URL using a namespace distinct from `downloads.id`.
+    pub async fn save_grabber_url(&self, id: u64, full_url: &str) -> Result<(), CoreError> {
+        let key_id = id ^ 0x4C47_0000_0000_0000;
+        let blob = AuthBlob {
+            url: full_url.to_string(),
+            headers: BTreeMap::new(),
+            cookies: None,
+            referer: None,
+            user_agent: None,
+            adaptive: None,
+        };
+        let encrypted = self
+            .inner
+            .auth
+            .protect(key_id, &blob)
+            .map_err(CoreError::Internal)?;
+        self.inner
+            .db
+            .set_link_grabber_url_blob(id, encrypted)
+            .await?;
+        Ok(())
+    }
+
+    /// Loads the decrypted full URL for a LinkGrabber item (falls back to `sanitized_url` only if absent).
+    pub fn load_grabber_url(&self, id: u64, url_blob: Option<&[u8]>) -> Option<String> {
+        let key_id = id ^ 0x4C47_0000_0000_0000;
+        self.inner.auth.load(key_id, url_blob).map(|b| b.url)
+    }
+
+    pub fn evict_grabber_url(&self, id: u64) {
+        self.inner.auth.evict(id ^ 0x4C47_0000_0000_0000);
+    }
+
     /// Loads encrypted/RAM adaptive resume state for `id`.
     pub async fn load_adaptive_auth(&self, id: u64) -> Result<Option<AuthBlob>, CoreError> {
         let rec = self

@@ -39,15 +39,15 @@ async function testBridgeWire() {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(JSON.parse(JSON.stringify(msg)));
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 7, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 8, id: msg.id, payload }), 0);
       const cmd = msg.command || {};
       switch (cmd.op) {
         case "handshake":
           assert.equal(msg.kind, "request");
-          assert.equal(msg.v, 7);
-          assert.equal(cmd.protocol_version, 7);
+          assert.equal(msg.v, 8);
+          assert.equal(cmd.protocol_version, 8);
           assert.equal(cmd.client, "nmh");
-          respond({ status: "handshake", protocol_version: 7, daemon_version: "0.3.0" });
+          respond({ status: "handshake", protocol_version: 8, daemon_version: "0.3.0" });
           break;
         case "add_download":
           assert.equal(cmd.url, "https://example.com/a.bin?token=SECRET");
@@ -91,7 +91,7 @@ async function testBridgeWire() {
 
   assert.equal((await bridge.ping()).status, "pong");
 
-  messageListener({ kind: "event", v: 7, event: { type: "completed", id: 1, total_bytes: 10 } });
+  messageListener({ kind: "event", v: 8, event: { type: "completed", id: 1, total_bytes: 10 } });
   assert.equal(
     JSON.stringify(events),
     JSON.stringify([{ type: "completed", id: 1, total_bytes: 10 }]),
@@ -116,10 +116,10 @@ async function testBridgeHandshakeRecovery() {
       onDisconnect: { addListener: (fn) => { port.discFn = fn; } },
       disconnect: () => { port.disconnected = true; },
       postMessage: (msg) => {
-        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 7, id: msg.id, payload }), 0);
+        const respond = (payload) => setTimeout(() => port.msgFn({ kind: "response", v: 8, id: msg.id, payload }), 0);
         if (msg.command.op === "handshake") {
           if (behavior === "fail") respond({ status: "error", code: "version_mismatch", message: "Protocol version mismatch" });
-          else respond({ status: "handshake", protocol_version: 7, daemon_version: "0.3.0" });
+          else respond({ status: "handshake", protocol_version: 8, daemon_version: "0.3.0" });
         } else if (msg.command.op === "ping") {
           respond({ status: "pong" });
         } else {
@@ -172,9 +172,9 @@ async function makeBackgroundEnv(probeState) {
     onDisconnect: { addListener: () => {} },
     postMessage: (msg) => {
       sent.push(msg);
-      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 7, id: msg.id, payload }), 0);
+      const respond = (payload) => setTimeout(() => messageListener({ kind: "response", v: 8, id: msg.id, payload }), 0);
       switch (msg.command.op) {
-        case "handshake": respond({ status: "handshake", protocol_version: 7, daemon_version: "0.3.0" }); break;
+        case "handshake": respond({ status: "handshake", protocol_version: 8, daemon_version: "0.3.0" }); break;
         case "ping": respond({ status: "pong" }); break;
         case "subscribe_events": respond({ status: "ok" }); break;
         case "add_download": respond({ status: "download", ...queuedView }); break;

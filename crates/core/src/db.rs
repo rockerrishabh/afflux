@@ -13,7 +13,44 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageRecord {
+    pub id: u64,
+    pub name: String,
+    pub output_dir: Option<String>,
+    pub category: Option<String>,
+    pub queue_id: Option<u64>,
+    pub auto_extract: bool,
+    pub archive_extracted: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkGrabberItemRecord {
+    pub id: u64,
+    pub sanitized_url: String,
+    pub host: String,
+    pub filename: String,
+    pub package_name: String,
+    pub availability: crate::linkgrabber::LinkAvailability,
+    pub total_bytes: Option<u64>,
+    pub mime_type: Option<String>,
+    pub is_duplicate: bool,
+    pub duplicate_download_id: Option<u64>,
+    pub auto_extract: bool,
+    pub target_category: Option<String>,
+    pub target_dir: Option<String>,
+    pub target_queue_id: Option<u64>,
+    pub target_priority: Option<i32>,
+    pub selected: bool,
+    pub error_message: Option<String>,
+    pub url_blob: Option<Vec<u8>>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueRecord {
@@ -146,6 +183,7 @@ pub struct DownloadRecord {
     pub overlap_verified: bool,
     pub queue_id: u64,
     pub post_action: Option<PostAction>,
+    pub package_id: Option<u64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub segments: Vec<SegmentRecord>,
@@ -298,6 +336,88 @@ enum DbCmd {
         id: u64,
         queue_id: u64,
         reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    SetDownloadPackage {
+        id: u64,
+        package_id: Option<u64>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListPackages {
+        reply: oneshot::Sender<Result<Vec<PackageRecord>, CoreError>>,
+    },
+    UpsertPackage {
+        id: Option<u64>,
+        name: String,
+        output_dir: Option<String>,
+        category: Option<String>,
+        queue_id: Option<u64>,
+        auto_extract: bool,
+        reply: oneshot::Sender<Result<PackageRecord, CoreError>>,
+    },
+    MarkPackageExtracted {
+        id: u64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    DeletePackage {
+        id: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    InsertLinkGrabberItem {
+        item: Box<LinkGrabberItemRecord>,
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    SetLinkGrabberUrlBlob {
+        id: u64,
+        url_blob: Option<Vec<u8>>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListLinkGrabberItems {
+        reply: oneshot::Sender<Result<Vec<LinkGrabberItemRecord>, CoreError>>,
+    },
+    UpdateLinkGrabberProbe {
+        id: u64,
+        availability: crate::linkgrabber::LinkAvailability,
+        total_bytes: Option<u64>,
+        mime_type: Option<String>,
+        filename: Option<String>,
+        is_duplicate: bool,
+        duplicate_download_id: Option<u64>,
+        error_message: Option<String>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    UpdateLinkGrabberRules {
+        id: u64,
+        package_name: String,
+        target_category: Option<String>,
+        target_dir: Option<String>,
+        target_queue_id: Option<u64>,
+        target_priority: Option<i32>,
+        auto_extract: bool,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    SetLinkGrabberSelected {
+        ids: Vec<u64>,
+        selected: bool,
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    DeleteLinkGrabberItems {
+        ids: Vec<u64>,
+        offline_only: bool,
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    ClearLinkGrabber {
+        reply: oneshot::Sender<Result<u64, CoreError>>,
+    },
+    ListPackagizerRules {
+        reply: oneshot::Sender<Result<Vec<crate::packagizer::PackagizerRuleRecord>, CoreError>>,
+    },
+    UpsertPackagizerRule {
+        rule: Box<crate::packagizer::PackagizerRuleRecord>,
+        reply: oneshot::Sender<Result<crate::packagizer::PackagizerRuleRecord, CoreError>>,
+    },
+    DeletePackagizerRule {
+        id: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
     },
     ListQueues {
         reply: oneshot::Sender<Result<Vec<QueueRecord>, CoreError>>,
@@ -718,6 +838,252 @@ impl Database {
             .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
     }
 
+    pub async fn set_download_package(
+        &self,
+        id: u64,
+        package_id: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::SetDownloadPackage {
+                id,
+                package_id,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_packages(&self) -> Result<Vec<PackageRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListPackages { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn upsert_package(
+        &self,
+        id: Option<u64>,
+        name: String,
+        output_dir: Option<String>,
+        category: Option<String>,
+        queue_id: Option<u64>,
+        auto_extract: bool,
+    ) -> Result<PackageRecord, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpsertPackage {
+                id,
+                name,
+                output_dir,
+                category,
+                queue_id,
+                auto_extract,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn mark_package_extracted(&self, id: u64) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::MarkPackageExtracted { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_package(&self, id: u64) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeletePackage { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn insert_link_grabber_item(
+        &self,
+        item: LinkGrabberItemRecord,
+    ) -> Result<u64, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::InsertLinkGrabberItem {
+                item: Box::new(item),
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn set_link_grabber_url_blob(
+        &self,
+        id: u64,
+        url_blob: Option<Vec<u8>>,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::SetLinkGrabberUrlBlob {
+                id,
+                url_blob,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_link_grabber_items(&self) -> Result<Vec<LinkGrabberItemRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListLinkGrabberItems { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_link_grabber_probe(
+        &self,
+        id: u64,
+        availability: crate::linkgrabber::LinkAvailability,
+        total_bytes: Option<u64>,
+        mime_type: Option<String>,
+        filename: Option<String>,
+        is_duplicate: bool,
+        duplicate_download_id: Option<u64>,
+        error_message: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpdateLinkGrabberProbe {
+                id,
+                availability,
+                total_bytes,
+                mime_type,
+                filename,
+                is_duplicate,
+                duplicate_download_id,
+                error_message,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_link_grabber_rules(
+        &self,
+        id: u64,
+        package_name: String,
+        target_category: Option<String>,
+        target_dir: Option<String>,
+        target_queue_id: Option<u64>,
+        target_priority: Option<i32>,
+        auto_extract: bool,
+    ) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpdateLinkGrabberRules {
+                id,
+                package_name,
+                target_category,
+                target_dir,
+                target_queue_id,
+                target_priority,
+                auto_extract,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn set_link_grabber_selected(
+        &self,
+        ids: Vec<u64>,
+        selected: bool,
+    ) -> Result<u64, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::SetLinkGrabberSelected {
+                ids,
+                selected,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_link_grabber_items(
+        &self,
+        ids: Vec<u64>,
+        offline_only: bool,
+    ) -> Result<u64, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeleteLinkGrabberItems {
+                ids,
+                offline_only,
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn clear_link_grabber(&self) -> Result<u64, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ClearLinkGrabber { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn list_packagizer_rules(
+        &self,
+    ) -> Result<Vec<crate::packagizer::PackagizerRuleRecord>, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::ListPackagizerRules { reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn upsert_packagizer_rule(
+        &self,
+        rule: crate::packagizer::PackagizerRuleRecord,
+    ) -> Result<crate::packagizer::PackagizerRuleRecord, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::UpsertPackagizerRule {
+                rule: Box::new(rule),
+                reply,
+            })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
+    pub async fn delete_packagizer_rule(&self, id: u64) -> Result<bool, CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::DeletePackagizerRule { id, reply })
+            .map_err(|_| CoreError::Database("afflux-db thread stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Database("afflux-db dropped reply".into()))?
+    }
+
     pub async fn list_queues(&self) -> Result<Vec<QueueRecord>, CoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -947,6 +1313,63 @@ INSERT OR IGNORE INTO categories (name, output_dir, extensions, queue_id) VALUES
     ('Other', NULL, '', 1);
 ";
 
+const V6_EXTRA_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS packages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    output_dir TEXT,
+    category TEXT,
+    queue_id INTEGER REFERENCES queues(id) ON DELETE SET NULL,
+    auto_extract INTEGER NOT NULL DEFAULT 0,
+    archive_extracted INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS link_grabber_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sanitized_url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    package_name TEXT NOT NULL,
+    availability TEXT NOT NULL DEFAULT 'unknown',
+    total_bytes INTEGER,
+    mime_type TEXT,
+    is_duplicate INTEGER NOT NULL DEFAULT 0,
+    duplicate_download_id INTEGER,
+    auto_extract INTEGER NOT NULL DEFAULT 0,
+    target_category TEXT,
+    target_dir TEXT,
+    target_queue_id INTEGER,
+    target_priority INTEGER,
+    selected INTEGER NOT NULL DEFAULT 1,
+    error_message TEXT,
+    url_blob BLOB,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS packagizer_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    host_pattern TEXT,
+    glob_pattern TEXT,
+    extension TEXT,
+    mime_prefix TEXT,
+    min_size_bytes INTEGER,
+    target_category TEXT,
+    target_dir TEXT,
+    target_queue_id INTEGER,
+    target_priority INTEGER,
+    auto_extract INTEGER NOT NULL DEFAULT 0,
+    package_template TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_downloads_package ON downloads(package_id);
+CREATE INDEX IF NOT EXISTS idx_grabber_package ON link_grabber_items(package_name);
+";
+
 fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
     let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version > CURRENT_SCHEMA_VERSION {
@@ -988,6 +1411,7 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
                 overlap_verified INTEGER NOT NULL DEFAULT 0,
                 queue_id INTEGER NOT NULL DEFAULT 1,
                 post_action TEXT,
+                package_id INTEGER,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -1002,9 +1426,10 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_state ON downloads(state);
             {V5_EXTRA_TABLES_AND_SEEDS}
+            {V6_EXTRA_TABLES}
             CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
             CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
-            PRAGMA user_version = 5;"
+            PRAGMA user_version = 6;"
         ))?;
         tx.commit()?;
     } else if version == 1 {
@@ -1015,10 +1440,12 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
              ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             ALTER TABLE downloads ADD COLUMN package_id INTEGER;
              {V5_EXTRA_TABLES_AND_SEEDS}
+             {V6_EXTRA_TABLES}
              CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
              CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
-             PRAGMA user_version = 5;"
+             PRAGMA user_version = 6;"
         ))?;
         tx.commit()?;
     } else if version == 2 {
@@ -1028,10 +1455,12 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
              ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             ALTER TABLE downloads ADD COLUMN package_id INTEGER;
              {V5_EXTRA_TABLES_AND_SEEDS}
+             {V6_EXTRA_TABLES}
              CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
              CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
-             PRAGMA user_version = 5;"
+             PRAGMA user_version = 6;"
         ))?;
         tx.commit()?;
     } else if version == 3 {
@@ -1040,10 +1469,12 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
             "ALTER TABLE downloads ADD COLUMN overlap_verified INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             ALTER TABLE downloads ADD COLUMN package_id INTEGER;
              {V5_EXTRA_TABLES_AND_SEEDS}
+             {V6_EXTRA_TABLES}
              CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
              CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
-             PRAGMA user_version = 5;"
+             PRAGMA user_version = 6;"
         ))?;
         tx.commit()?;
     } else if version == 4 {
@@ -1051,10 +1482,20 @@ fn migrate_connection(conn: &Connection) -> Result<(), CoreError> {
         tx.execute_batch(&format!(
             "ALTER TABLE downloads ADD COLUMN queue_id INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE downloads ADD COLUMN post_action TEXT;
+             ALTER TABLE downloads ADD COLUMN package_id INTEGER;
              {V5_EXTRA_TABLES_AND_SEEDS}
+             {V6_EXTRA_TABLES}
              CREATE INDEX IF NOT EXISTS idx_downloads_queue_state ON downloads(queue_id, state);
              CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads(url);
-             PRAGMA user_version = 5;"
+             PRAGMA user_version = 6;"
+        ))?;
+        tx.commit()?;
+    } else if version == 5 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(&format!(
+            "ALTER TABLE downloads ADD COLUMN package_id INTEGER;
+             {V6_EXTRA_TABLES}
+             PRAGMA user_version = 6;"
         ))?;
         tx.commit()?;
     }
@@ -1371,9 +1812,542 @@ fn db_loop(mut conn: Connection, rx: mpsc::Receiver<DbCmd>) {
             } => {
                 let _ = reply.send(exec_list_queue_download_ids(&conn, queue_id, &states));
             }
+            DbCmd::SetDownloadPackage {
+                id,
+                package_id,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE downloads SET package_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![package_id.map(|v| v as i64), now_ms(), id as i64],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::ListPackages { reply } => {
+                let _ = reply.send(exec_list_packages(&conn));
+            }
+            DbCmd::UpsertPackage {
+                id,
+                name,
+                output_dir,
+                category,
+                queue_id,
+                auto_extract,
+                reply,
+            } => {
+                let _ = reply.send(exec_upsert_package(
+                    &conn,
+                    id,
+                    &name,
+                    output_dir.as_deref(),
+                    category.as_deref(),
+                    queue_id,
+                    auto_extract,
+                ));
+            }
+            DbCmd::MarkPackageExtracted { id, reply } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE packages SET archive_extracted = 1, updated_at_ms = ?1 WHERE id = ?2",
+                        params![now_ms(), id as i64],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::DeletePackage { id, reply } => {
+                let _ = reply.send(exec_delete_package(&conn, id));
+            }
+            DbCmd::InsertLinkGrabberItem { item, reply } => {
+                let _ = reply.send(exec_insert_grabber_item(&conn, &item));
+            }
+            DbCmd::SetLinkGrabberUrlBlob {
+                id,
+                url_blob,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE link_grabber_items SET url_blob = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![url_blob, now_ms(), id as i64],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::ListLinkGrabberItems { reply } => {
+                let _ = reply.send(exec_list_grabber_items(&conn));
+            }
+            DbCmd::UpdateLinkGrabberProbe {
+                id,
+                availability,
+                total_bytes,
+                mime_type,
+                filename,
+                is_duplicate,
+                duplicate_download_id,
+                error_message,
+                reply,
+            } => {
+                let _ = reply.send(exec_update_grabber_probe(
+                    &conn,
+                    id,
+                    availability,
+                    total_bytes,
+                    mime_type.as_deref(),
+                    filename.as_deref(),
+                    is_duplicate,
+                    duplicate_download_id,
+                    error_message.as_deref(),
+                ));
+            }
+            DbCmd::UpdateLinkGrabberRules {
+                id,
+                package_name,
+                target_category,
+                target_dir,
+                target_queue_id,
+                target_priority,
+                auto_extract,
+                reply,
+            } => {
+                let _ = reply.send(
+                    conn.execute(
+                        "UPDATE link_grabber_items
+                         SET package_name = ?1, target_category = ?2, target_dir = ?3,
+                             target_queue_id = ?4, target_priority = ?5, auto_extract = ?6,
+                             updated_at_ms = ?7
+                         WHERE id = ?8",
+                        params![
+                            package_name,
+                            target_category,
+                            target_dir,
+                            target_queue_id.map(|v| v as i64),
+                            target_priority,
+                            i64::from(auto_extract),
+                            now_ms(),
+                            id as i64
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(CoreError::from),
+                );
+            }
+            DbCmd::SetLinkGrabberSelected {
+                ids,
+                selected,
+                reply,
+            } => {
+                let _ = reply.send(exec_set_grabber_selected(&conn, &ids, selected));
+            }
+            DbCmd::DeleteLinkGrabberItems {
+                ids,
+                offline_only,
+                reply,
+            } => {
+                let _ = reply.send(exec_delete_grabber_items(&conn, &ids, offline_only));
+            }
+            DbCmd::ClearLinkGrabber { reply } => {
+                let _ = reply.send(
+                    conn.execute("DELETE FROM link_grabber_items", [])
+                        .map(|n| n as u64)
+                        .map_err(CoreError::from),
+                );
+            }
+            DbCmd::ListPackagizerRules { reply } => {
+                let _ = reply.send(exec_list_packagizer_rules(&conn));
+            }
+            DbCmd::UpsertPackagizerRule { rule, reply } => {
+                let _ = reply.send(exec_upsert_packagizer_rule(&conn, &rule));
+            }
+            DbCmd::DeletePackagizerRule { id, reply } => {
+                let _ = reply.send(
+                    conn.execute("DELETE FROM packagizer_rules WHERE id = ?1", [id as i64])
+                        .map(|n| n > 0)
+                        .map_err(CoreError::from),
+                );
+            }
             DbCmd::Shutdown => break,
         }
     }
+}
+
+fn exec_list_packages(conn: &Connection) -> Result<Vec<PackageRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, output_dir, category, queue_id, auto_extract, archive_extracted,
+                created_at_ms, updated_at_ms
+         FROM packages ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PackageRecord {
+            id: r.get::<_, i64>(0)? as u64,
+            name: r.get(1)?,
+            output_dir: r.get(2)?,
+            category: r.get(3)?,
+            queue_id: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+            auto_extract: r.get::<_, i64>(5)? != 0,
+            archive_extracted: r.get::<_, i64>(6)? != 0,
+            created_at_ms: r.get(7)?,
+            updated_at_ms: r.get(8)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn exec_upsert_package(
+    conn: &Connection,
+    id: Option<u64>,
+    name: &str,
+    output_dir: Option<&str>,
+    category: Option<&str>,
+    queue_id: Option<u64>,
+    auto_extract: bool,
+) -> Result<PackageRecord, CoreError> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidRequest("package name is required".into()));
+    }
+    let ts = now_ms();
+    let pkg_id = if let Some(existing_id) = id {
+        let updated = conn.execute(
+            "UPDATE packages SET name = ?1, output_dir = ?2, category = ?3, queue_id = ?4,
+                    auto_extract = ?5, updated_at_ms = ?6
+             WHERE id = ?7",
+            params![
+                clean_name,
+                output_dir,
+                category,
+                queue_id.map(|v| v as i64),
+                i64::from(auto_extract),
+                ts,
+                existing_id as i64
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(existing_id));
+        }
+        existing_id
+    } else {
+        conn.execute(
+            "INSERT INTO packages (name, output_dir, category, queue_id, auto_extract, archive_extracted,
+                                   created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+            params![
+                clean_name,
+                output_dir,
+                category,
+                queue_id.map(|v| v as i64),
+                i64::from(auto_extract),
+                ts
+            ],
+        )?;
+        conn.last_insert_rowid() as u64
+    };
+    exec_list_packages(conn)?
+        .into_iter()
+        .find(|p| p.id == pkg_id)
+        .ok_or(CoreError::NotFound(pkg_id))
+}
+
+fn exec_delete_package(conn: &Connection, id: u64) -> Result<bool, CoreError> {
+    let _ = conn.execute(
+        "UPDATE downloads SET package_id = NULL WHERE package_id = ?1",
+        [id as i64],
+    );
+    Ok(conn.execute("DELETE FROM packages WHERE id = ?1", [id as i64])? > 0)
+}
+
+fn exec_insert_grabber_item(
+    conn: &Connection,
+    item: &LinkGrabberItemRecord,
+) -> Result<u64, CoreError> {
+    let ts = now_ms();
+    conn.execute(
+        "INSERT INTO link_grabber_items (
+            sanitized_url, host, filename, package_name, availability, total_bytes, mime_type,
+            is_duplicate, duplicate_download_id, auto_extract, target_category, target_dir,
+            target_queue_id, target_priority, selected, error_message, url_blob,
+            created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+        params![
+            crate::redact::sanitize_url_for_storage(&item.sanitized_url),
+            item.host,
+            item.filename,
+            item.package_name,
+            item.availability.as_str(),
+            item.total_bytes.map(|v| v as i64),
+            item.mime_type,
+            i64::from(item.is_duplicate),
+            item.duplicate_download_id.map(|v| v as i64),
+            i64::from(item.auto_extract),
+            item.target_category,
+            item.target_dir,
+            item.target_queue_id.map(|v| v as i64),
+            item.target_priority,
+            i64::from(item.selected),
+            item.error_message,
+            item.url_blob,
+            ts
+        ],
+    )?;
+    Ok(conn.last_insert_rowid() as u64)
+}
+
+fn exec_list_grabber_items(conn: &Connection) -> Result<Vec<LinkGrabberItemRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, sanitized_url, host, filename, package_name, availability, total_bytes,
+                mime_type, is_duplicate, duplicate_download_id, auto_extract, target_category,
+                target_dir, target_queue_id, target_priority, selected, error_message, url_blob,
+                created_at_ms, updated_at_ms
+         FROM link_grabber_items ORDER BY package_name ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(LinkGrabberItemRecord {
+            id: r.get::<_, i64>(0)? as u64,
+            sanitized_url: r.get(1)?,
+            host: r.get(2)?,
+            filename: r.get(3)?,
+            package_name: r.get(4)?,
+            availability: crate::linkgrabber::LinkAvailability::parse(&r.get::<_, String>(5)?),
+            total_bytes: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+            mime_type: r.get(7)?,
+            is_duplicate: r.get::<_, i64>(8)? != 0,
+            duplicate_download_id: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+            auto_extract: r.get::<_, i64>(10)? != 0,
+            target_category: r.get(11)?,
+            target_dir: r.get(12)?,
+            target_queue_id: r.get::<_, Option<i64>>(13)?.map(|v| v as u64),
+            target_priority: r.get(14)?,
+            selected: r.get::<_, i64>(15)? != 0,
+            error_message: r.get(16)?,
+            url_blob: r.get(17)?,
+            created_at_ms: r.get(18)?,
+            updated_at_ms: r.get(19)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_update_grabber_probe(
+    conn: &Connection,
+    id: u64,
+    availability: crate::linkgrabber::LinkAvailability,
+    total_bytes: Option<u64>,
+    mime_type: Option<&str>,
+    filename: Option<&str>,
+    is_duplicate: bool,
+    duplicate_download_id: Option<u64>,
+    error_message: Option<&str>,
+) -> Result<(), CoreError> {
+    let ts = now_ms();
+    if availability == crate::linkgrabber::LinkAvailability::Offline {
+        conn.execute(
+            "UPDATE link_grabber_items
+             SET availability = ?1,
+                 total_bytes = NULL,
+                 mime_type = NULL,
+                 is_duplicate = ?2,
+                 duplicate_download_id = ?3,
+                 error_message = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                availability.as_str(),
+                i64::from(is_duplicate),
+                duplicate_download_id.map(|v| v as i64),
+                error_message,
+                ts,
+                id as i64
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE link_grabber_items
+             SET availability = ?1,
+                 total_bytes = ?2,
+                 mime_type = ?3,
+                 filename = COALESCE(?4, filename),
+                 is_duplicate = ?5,
+                 duplicate_download_id = ?6,
+                 error_message = ?7,
+                 updated_at_ms = ?8
+             WHERE id = ?9",
+            params![
+                availability.as_str(),
+                total_bytes.map(|v| v as i64),
+                mime_type,
+                filename,
+                i64::from(is_duplicate),
+                duplicate_download_id.map(|v| v as i64),
+                error_message,
+                ts,
+                id as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn exec_set_grabber_selected(
+    conn: &Connection,
+    ids: &[u64],
+    selected: bool,
+) -> Result<u64, CoreError> {
+    if ids.is_empty() {
+        return Ok(conn.execute(
+            "UPDATE link_grabber_items SET selected = ?1, updated_at_ms = ?2",
+            params![i64::from(selected), now_ms()],
+        )? as u64);
+    }
+    let mut count = 0u64;
+    let ts = now_ms();
+    for id in ids {
+        count += conn.execute(
+            "UPDATE link_grabber_items SET selected = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![i64::from(selected), ts, *id as i64],
+        )? as u64;
+    }
+    Ok(count)
+}
+
+fn exec_delete_grabber_items(
+    conn: &Connection,
+    ids: &[u64],
+    offline_only: bool,
+) -> Result<u64, CoreError> {
+    if offline_only {
+        return Ok(conn.execute(
+            "DELETE FROM link_grabber_items WHERE availability = 'offline'",
+            [],
+        )? as u64);
+    }
+    let mut count = 0u64;
+    for id in ids {
+        count += conn.execute("DELETE FROM link_grabber_items WHERE id = ?1", [*id as i64])? as u64;
+    }
+    Ok(count)
+}
+
+fn exec_list_packagizer_rules(
+    conn: &Connection,
+) -> Result<Vec<crate::packagizer::PackagizerRuleRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, enabled, priority, host_pattern, glob_pattern, extension, mime_prefix,
+                min_size_bytes, target_category, target_dir, target_queue_id, target_priority,
+                auto_extract, package_template, created_at_ms, updated_at_ms
+         FROM packagizer_rules ORDER BY priority DESC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::packagizer::PackagizerRuleRecord {
+            id: r.get::<_, i64>(0)? as u64,
+            name: r.get(1)?,
+            enabled: r.get::<_, i64>(2)? != 0,
+            priority: r.get(3)?,
+            host_pattern: r.get(4)?,
+            glob_pattern: r.get(5)?,
+            extension: r.get(6)?,
+            mime_prefix: r.get(7)?,
+            min_size_bytes: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+            target_category: r.get(9)?,
+            target_dir: r.get(10)?,
+            target_queue_id: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+            target_priority: r.get(12)?,
+            auto_extract: r.get::<_, i64>(13)? != 0,
+            package_template: r.get(14)?,
+            created_at_ms: r.get(15)?,
+            updated_at_ms: r.get(16)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn exec_upsert_packagizer_rule(
+    conn: &Connection,
+    rule: &crate::packagizer::PackagizerRuleRecord,
+) -> Result<crate::packagizer::PackagizerRuleRecord, CoreError> {
+    let clean_name = rule.name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidRequest("rule name is required".into()));
+    }
+    let ts = now_ms();
+    let rule_id = if rule.id > 0 {
+        let updated = conn.execute(
+            "UPDATE packagizer_rules SET
+                name = ?1, enabled = ?2, priority = ?3, host_pattern = ?4, glob_pattern = ?5,
+                extension = ?6, mime_prefix = ?7, min_size_bytes = ?8, target_category = ?9,
+                target_dir = ?10, target_queue_id = ?11, target_priority = ?12, auto_extract = ?13,
+                package_template = ?14, updated_at_ms = ?15
+             WHERE id = ?16",
+            params![
+                clean_name,
+                i64::from(rule.enabled),
+                rule.priority,
+                rule.host_pattern,
+                rule.glob_pattern,
+                rule.extension,
+                rule.mime_prefix,
+                rule.min_size_bytes.map(|v| v as i64),
+                rule.target_category,
+                rule.target_dir,
+                rule.target_queue_id.map(|v| v as i64),
+                rule.target_priority,
+                i64::from(rule.auto_extract),
+                rule.package_template,
+                ts,
+                rule.id as i64
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(rule.id));
+        }
+        rule.id
+    } else {
+        conn.execute(
+            "INSERT INTO packagizer_rules (
+                name, enabled, priority, host_pattern, glob_pattern, extension, mime_prefix,
+                min_size_bytes, target_category, target_dir, target_queue_id, target_priority,
+                auto_extract, package_template, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            params![
+                clean_name,
+                i64::from(rule.enabled),
+                rule.priority,
+                rule.host_pattern,
+                rule.glob_pattern,
+                rule.extension,
+                rule.mime_prefix,
+                rule.min_size_bytes.map(|v| v as i64),
+                rule.target_category,
+                rule.target_dir,
+                rule.target_queue_id.map(|v| v as i64),
+                rule.target_priority,
+                i64::from(rule.auto_extract),
+                rule.package_template,
+                ts
+            ],
+        )?;
+        conn.last_insert_rowid() as u64
+    };
+    exec_list_packagizer_rules(conn)?
+        .into_iter()
+        .find(|r| r.id == rule_id)
+        .ok_or(CoreError::NotFound(rule_id))
 }
 
 fn exec_insert(conn: &Connection, row: &NewDownloadRow) -> Result<u64, CoreError> {
@@ -1479,6 +2453,7 @@ fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         overlap_verified: r.get::<_, i64>(26)? != 0,
         queue_id: r.get::<_, i64>(27)?.max(1) as u64,
         post_action: PostAction::from_json_option(r.get::<_, Option<String>>(28)?.as_deref()),
+        package_id: r.get::<_, Option<i64>>(31)?.map(|v| v as u64),
         created_at_ms: r.get(29)?,
         updated_at_ms: r.get(30)?,
         segments: Vec::new(),
@@ -1490,7 +2465,7 @@ const SELECT_DOWNLOAD_COLS: &str =
     category, conflict_mode, state, total_bytes, downloaded_bytes, supports_range, connections,
     priority, etag, last_modified, server_date, expected_checksum, error_code, error_message,
     speed_limit_bps, auth_blob, has_auth_data, source_kind, overlap_verified, queue_id, post_action,
-    created_at_ms, updated_at_ms";
+    created_at_ms, updated_at_ms, package_id";
 
 fn exec_get(conn: &Connection, id: u64) -> Result<Option<DownloadRecord>, CoreError> {
     let sql = format!("SELECT {SELECT_DOWNLOAD_COLS} FROM downloads WHERE id = ?1");
@@ -2532,6 +3507,142 @@ mod tests {
             .unwrap()
             .expect("should match sanitized URL");
         assert_eq!(dup.id, 1);
+        db.shutdown();
+    }
+
+    #[tokio::test]
+    async fn migrates_v5_to_v6_and_manages_packages_grabber_and_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("afflux.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_locked INTEGER NOT NULL DEFAULT 0,
+                    output_dir TEXT NOT NULL,
+                    final_path TEXT,
+                    part_path TEXT,
+                    category TEXT NOT NULL,
+                    conflict_mode TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    supports_range INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    etag TEXT,
+                    last_modified TEXT,
+                    server_date TEXT,
+                    expected_checksum TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                    auth_blob BLOB,
+                    has_auth_data INTEGER NOT NULL DEFAULT 0,
+                    source_kind TEXT NOT NULL DEFAULT 'http',
+                    overlap_verified INTEGER NOT NULL DEFAULT 0,
+                    queue_id INTEGER NOT NULL DEFAULT 1,
+                    post_action TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                {V5_EXTRA_TABLES_AND_SEEDS}
+                PRAGMA user_version = 5;"
+            ))
+            .unwrap();
+        }
+        let db = Database::open(dir.path(), DbDurability::Normal).unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), 6);
+
+        let pkg = db
+            .upsert_package(
+                None,
+                "Blender Keynote".into(),
+                None,
+                Some("Videos".into()),
+                Some(1),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(pkg.auto_extract);
+        db.mark_package_extracted(pkg.id).await.unwrap();
+        let pkgs = db.list_packages().await.unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert!(pkgs[0].archive_extracted);
+
+        let item_id = db
+            .insert_link_grabber_item(LinkGrabberItemRecord {
+                id: 0,
+                sanitized_url: "https://example.org/demo.zip".into(),
+                host: "example.org".into(),
+                filename: "demo.zip".into(),
+                package_name: "demo".into(),
+                availability: crate::linkgrabber::LinkAvailability::Unknown,
+                total_bytes: None,
+                mime_type: None,
+                is_duplicate: false,
+                duplicate_download_id: None,
+                auto_extract: true,
+                target_category: Some("Compressed".into()),
+                target_dir: None,
+                target_queue_id: Some(1),
+                target_priority: None,
+                selected: true,
+                error_message: None,
+                url_blob: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        db.update_link_grabber_probe(
+            item_id,
+            crate::linkgrabber::LinkAvailability::Online,
+            Some(4096),
+            Some("application/zip".into()),
+            Some("demo-real.zip".into()),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let items = db.list_link_grabber_items().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].filename, "demo-real.zip");
+        assert_eq!(items[0].total_bytes, Some(4096));
+        assert_eq!(db.clear_link_grabber().await.unwrap(), 1);
+
+        let rule = db
+            .upsert_packagizer_rule(crate::packagizer::PackagizerRuleRecord {
+                id: 0,
+                name: "Auto-extract zips".into(),
+                enabled: true,
+                priority: 10,
+                host_pattern: None,
+                glob_pattern: None,
+                extension: Some("zip,7z".into()),
+                mime_prefix: None,
+                min_size_bytes: None,
+                target_category: Some("Compressed".into()),
+                target_dir: None,
+                target_queue_id: None,
+                target_priority: None,
+                auto_extract: true,
+                package_template: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(db.list_packagizer_rules().await.unwrap().len(), 1);
+        assert!(db.delete_packagizer_rule(rule.id).await.unwrap());
+        assert!(db.delete_package(pkg.id).await.unwrap());
         db.shutdown();
     }
 }

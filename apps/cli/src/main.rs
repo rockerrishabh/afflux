@@ -162,6 +162,43 @@ enum Cmd {
     ProxyStatus,
     /// Cancel any active 30s sleep/shutdown post-download countdown.
     CancelPower,
+    /// Add one or more URLs into LinkGrabber with Packagizer-lite evaluation.
+    Grab { urls: Vec<String> },
+    /// List LinkGrabber items.
+    GrabList,
+    /// Probe LinkGrabber items for availability (online/offline/size).
+    GrabProbe {
+        #[arg(long)]
+        ids: Vec<u64>,
+    },
+    /// Start selected (or specified) LinkGrabber items as tracked downloads/packages.
+    GrabStart {
+        #[arg(long)]
+        ids: Vec<u64>,
+    },
+    /// Clear LinkGrabber items.
+    GrabClear,
+    /// List download packages.
+    Packages,
+    /// Safely extract a completed archive download (ZIP, TAR, GZ, XZ, 7z; optional external RAR).
+    ExtractArchive {
+        download_id: u64,
+        #[arg(long)]
+        delete_after: bool,
+        /// Optional explicit absolute path to user-installed 7z/unrar binary.
+        #[arg(long)]
+        external_tool: Option<PathBuf>,
+    },
+    /// Manage Packagizer-lite rules.
+    Rules {
+        #[command(subcommand)]
+        action: RuleAction,
+    },
+    /// Manage encrypted archive passwords in OS keyring.
+    ArchivePasswords {
+        #[command(subcommand)]
+        action: ArchivePasswordAction,
+    },
     /// Gracefully shut down affluxd.
     Shutdown,
     /// Inspect or install SHA-256-verified media sidecars (yt-dlp + yt-dlp-ejs + QuickJS + ffmpeg).
@@ -191,6 +228,20 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum RuleAction {
+    List,
+    Delete { id: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchivePasswordAction {
+    Status,
+    /// Read archive passwords line-by-line from stdin (never passed via argv/command history).
+    Set,
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -817,6 +868,45 @@ async fn main() {
         }
         Cmd::ProxyStatus => Command::GetProxyStatus,
         Cmd::CancelPower => Command::CancelPowerAction,
+        Cmd::Grab { urls } => Command::GrabLinks { urls },
+        Cmd::GrabList => Command::ListLinkGrabber,
+        Cmd::GrabProbe { ids } => Command::ProbeLinkGrabber { ids },
+        Cmd::GrabStart { ids } => Command::StartLinkGrabber { ids },
+        Cmd::GrabClear => Command::ClearLinkGrabber,
+        Cmd::Packages => Command::ListPackages,
+        Cmd::ExtractArchive {
+            download_id,
+            delete_after,
+            external_tool,
+        } => Command::ExtractArchive {
+            download_id,
+            delete_after,
+            external_tool_path: external_tool.map(|p| p.to_string_lossy().into_owned()),
+        },
+        Cmd::Rules { action } => match action {
+            RuleAction::List => Command::ListPackagizerRules,
+            RuleAction::Delete { id } => Command::DeletePackagizerRule { id },
+        },
+        Cmd::ArchivePasswords { action } => match action {
+            ArchivePasswordAction::Status => Command::GetArchivePasswordStatus,
+            ArchivePasswordAction::Set => {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let passwords: Vec<String> = stdin
+                    .lock()
+                    .lines()
+                    .map_while(Result::ok)
+                    .map(|l| l.trim_end_matches(['\r', '\n']).to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if passwords.is_empty() {
+                    eprintln!("no passwords provided on stdin (pipe one password per line)");
+                    std::process::exit(2);
+                }
+                Command::SetArchivePasswords { passwords }
+            }
+            ArchivePasswordAction::Clear => Command::ClearArchivePasswords,
+        },
         Cmd::Shutdown => Command::Shutdown,
         Cmd::Sidecars { action } => match action {
             SidecarAction::Status => Command::GetSidecarStatus,
@@ -978,6 +1068,39 @@ async fn main() {
         }
         ResponsePayload::PlaylistInfo(pl) => {
             println!("{}", serde_json::to_string_pretty(&pl).unwrap_or_default());
+        }
+        ResponsePayload::Package(p) => {
+            println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+        }
+        ResponsePayload::PackageList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::ArchiveExtracted(res) => {
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+        }
+        ResponsePayload::LinkGrabberList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::PackagizerRule(r) => {
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        }
+        ResponsePayload::PackagizerRuleList(list) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).unwrap_or_default()
+            );
+        }
+        ResponsePayload::ArchivePasswordStatus(st) => {
+            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        }
+        ResponsePayload::Count(n) => {
+            println!("{n}");
         }
         ResponsePayload::Error(err) => {
             eprintln!("error ({:?}): {}", err.code, err.message);

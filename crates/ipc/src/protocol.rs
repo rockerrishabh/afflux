@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use url::Url;
 
 /// Current wire protocol version. Bump on breaking envelope/command changes.
-/// Bumped to 7 when `ExtractPlaylist` and bounded `RecordLiveStream` were added.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// Bumped to 8 for LinkGrabber, Packages, Packagizer-lite, archive extraction, and keyring archive passwords.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Default page size for paginated `ListDownloads`.
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -452,9 +452,176 @@ pub enum Command {
         proxy_url: Option<String>,
     },
     GetProxyStatus,
+    ListPackages,
+    UpsertPackage(UpsertPackageRequest),
+    DeletePackage {
+        id: u64,
+    },
+    ExtractArchive {
+        download_id: u64,
+        #[serde(default)]
+        delete_after: bool,
+        /// Optional explicit absolute path to user-installed `7z` or `unrar` binary (never `PATH`).
+        #[serde(default)]
+        external_tool_path: Option<String>,
+    },
+    GrabLinks {
+        urls: Vec<String>,
+    },
+    ListLinkGrabber,
+    ProbeLinkGrabber {
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
+    SetLinkGrabberSelected {
+        #[serde(default)]
+        ids: Vec<u64>,
+        selected: bool,
+    },
+    RemoveLinkGrabber {
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default)]
+        offline_only: bool,
+    },
+    StartLinkGrabber {
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
+    ClearLinkGrabber,
+    ListPackagizerRules,
+    UpsertPackagizerRule(PackagizerRuleInfo),
+    DeletePackagizerRule {
+        id: u64,
+    },
+    GetArchivePasswordStatus,
+    SetArchivePasswords {
+        passwords: Vec<String>,
+    },
+    ClearArchivePasswords,
     CancelPowerAction,
     SubscribeEvents,
     Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageInfo {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
+    #[serde(default)]
+    pub auto_extract: bool,
+    #[serde(default)]
+    pub archive_extracted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertPackageRequest {
+    #[serde(default)]
+    pub id: Option<u64>,
+    pub name: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub queue_id: Option<u64>,
+    #[serde(default)]
+    pub auto_extract: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkAvailabilitySpec {
+    Unknown,
+    Checking,
+    Online,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkGrabberItemInfo {
+    pub id: u64,
+    pub host: String,
+    pub filename: String,
+    pub package_name: String,
+    pub availability: LinkAvailabilitySpec,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub is_duplicate: bool,
+    #[serde(default)]
+    pub duplicate_download_id: Option<u64>,
+    #[serde(default)]
+    pub auto_extract: bool,
+    #[serde(default)]
+    pub target_category: Option<String>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub target_queue_id: Option<u64>,
+    #[serde(default)]
+    pub target_priority: Option<i32>,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagizerRuleInfo {
+    #[serde(default)]
+    pub id: u64,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub host_pattern: Option<String>,
+    #[serde(default)]
+    pub glob_pattern: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+    #[serde(default)]
+    pub mime_prefix: Option<String>,
+    #[serde(default)]
+    pub min_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub target_category: Option<String>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub target_queue_id: Option<u64>,
+    #[serde(default)]
+    pub target_priority: Option<i32>,
+    #[serde(default)]
+    pub auto_extract: bool,
+    #[serde(default)]
+    pub package_template: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivePasswordStatus {
+    pub count: u32,
+    pub storage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveExtractResultInfo {
+    pub output_dir: String,
+    pub extracted_files: usize,
+    pub extracted_bytes: u64,
+    pub format: String,
+    #[serde(default)]
+    pub delete_warning: Option<String>,
 }
 
 /// Runtime status reported by `affluxd` to trusted desktop/CLI clients.
@@ -933,6 +1100,14 @@ pub enum ResponsePayload {
     UpdateCheck(UpdateCheckInfo),
     MediaInfo(MediaInfoView),
     PlaylistInfo(PlaylistInfoView),
+    Package(PackageInfo),
+    PackageList(Vec<PackageInfo>),
+    ArchiveExtracted(ArchiveExtractResultInfo),
+    LinkGrabberList(Vec<LinkGrabberItemInfo>),
+    PackagizerRule(PackagizerRuleInfo),
+    PackagizerRuleList(Vec<PackagizerRuleInfo>),
+    ArchivePasswordStatus(ArchivePasswordStatus),
+    Count(u64),
     Ok,
     Error(ErrorPayload),
 }
@@ -996,7 +1171,15 @@ impl From<&ResponsePayload> for BrowserResponsePayload {
             | ResponsePayload::SidecarStatus(_)
             | ResponsePayload::UpdateCheck(_)
             | ResponsePayload::MediaInfo(_)
-            | ResponsePayload::PlaylistInfo(_) => {
+            | ResponsePayload::PlaylistInfo(_)
+            | ResponsePayload::Package(_)
+            | ResponsePayload::PackageList(_)
+            | ResponsePayload::ArchiveExtracted(_)
+            | ResponsePayload::LinkGrabberList(_)
+            | ResponsePayload::PackagizerRule(_)
+            | ResponsePayload::PackagizerRuleList(_)
+            | ResponsePayload::ArchivePasswordStatus(_)
+            | ResponsePayload::Count(_) => {
                 Self::Error(BrowserErrorPayload::from(ErrorCode::Forbidden))
             }
             ResponsePayload::Ok => Self::Ok,
@@ -1144,6 +1327,19 @@ mod tests {
                 thumbnail_url: None,
             }
         )));
+        assert!(!is_allowed_for_nmh(&Command::ListPackages));
+        assert!(!is_allowed_for_nmh(&Command::ListLinkGrabber));
+        assert!(!is_allowed_for_nmh(&Command::GrabLinks {
+            urls: vec!["https://example.com/a.zip".into()]
+        }));
+        assert!(!is_allowed_for_nmh(&Command::ExtractArchive {
+            download_id: 1,
+            delete_after: false,
+            external_tool_path: None,
+        }));
+        assert!(!is_allowed_for_nmh(&Command::ListPackagizerRules));
+        assert!(!is_allowed_for_nmh(&Command::GetArchivePasswordStatus));
+        assert!(!is_allowed_for_nmh(&Command::ClearArchivePasswords));
         assert!(!is_allowed_for_nmh(&Command::PauseAll));
         assert!(!is_allowed_for_nmh(&Command::ResumeAll));
         assert!(!is_allowed_for_nmh(&Command::PauseDownload { id: 1 }));

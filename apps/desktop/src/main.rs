@@ -2163,7 +2163,15 @@ async fn ipc_worker(
                                 | ResponsePayload::Schedule(_)
                                 | ResponsePayload::ScheduleList(_)
                                 | ResponsePayload::Category(_)
-                                | ResponsePayload::CategoryList(_) => {}
+                                | ResponsePayload::CategoryList(_)
+                                | ResponsePayload::Package(_)
+                                | ResponsePayload::PackageList(_)
+                                | ResponsePayload::ArchiveExtracted(_)
+                                | ResponsePayload::LinkGrabberList(_)
+                                | ResponsePayload::PackagizerRule(_)
+                                | ResponsePayload::PackagizerRuleList(_)
+                                | ResponsePayload::ArchivePasswordStatus(_)
+                                | ResponsePayload::Count(_) => {}
                             }
                         }
                         Envelope::Event { event, .. } => match event {
