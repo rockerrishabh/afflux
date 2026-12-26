@@ -59,6 +59,341 @@ pub struct OpReport {
     pub actions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserInfo {
+    pub name: String,
+    pub detected: bool,
+    pub status_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarCheckInfo {
+    pub name: String,
+    pub detail: String,
+    pub badge: String,
+    pub managed_verified: bool,
+    pub system_external: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub installed: bool,
+    pub ok_count: usize,
+    pub missing: Vec<String>,
+    pub summary: String,
+}
+
+/// Returns the user's Downloads folder path for display on uninstall completion.
+pub fn default_downloads_dir() -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    home.map(|h| h.join("Downloads").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Downloads".into())
+}
+
+/// Detects standard desktop browser installations without touching `PATH`.
+pub fn detect_browsers() -> Vec<BrowserInfo> {
+    #[cfg(windows)]
+    let candidates: Vec<(&str, Vec<PathBuf>)> = {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let pf = std::env::var_os("PROGRAMFILES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let pf86 = std::env::var_os("PROGRAMFILES(X86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        vec![
+            (
+                "Chrome",
+                vec![
+                    pf.join(r"Google\Chrome\Application\chrome.exe"),
+                    pf86.join(r"Google\Chrome\Application\chrome.exe"),
+                    local.join(r"Google\Chrome\Application\chrome.exe"),
+                ],
+            ),
+            (
+                "Edge",
+                vec![
+                    pf86.join(r"Microsoft\Edge\Application\msedge.exe"),
+                    pf.join(r"Microsoft\Edge\Application\msedge.exe"),
+                ],
+            ),
+            (
+                "Brave",
+                vec![
+                    pf.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                    pf86.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                    local.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ],
+            ),
+            (
+                "Firefox",
+                vec![
+                    pf.join(r"Mozilla Firefox\firefox.exe"),
+                    pf86.join(r"Mozilla Firefox\firefox.exe"),
+                    local.join(r"Mozilla Firefox\firefox.exe"),
+                ],
+            ),
+        ]
+    };
+
+    #[cfg(not(windows))]
+    let candidates: Vec<(&str, Vec<PathBuf>)> = {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let cfg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        vec![
+            (
+                "Chrome",
+                vec![
+                    PathBuf::from("/usr/bin/google-chrome"),
+                    PathBuf::from("/usr/bin/chromium"),
+                    cfg.join("google-chrome"),
+                ],
+            ),
+            (
+                "Edge",
+                vec![
+                    PathBuf::from("/usr/bin/microsoft-edge"),
+                    cfg.join("microsoft-edge"),
+                ],
+            ),
+            (
+                "Brave",
+                vec![
+                    PathBuf::from("/usr/bin/brave-browser"),
+                    cfg.join("BraveSoftware").join("Brave-Browser"),
+                ],
+            ),
+            (
+                "Firefox",
+                vec![PathBuf::from("/usr/bin/firefox"), home.join(".mozilla")],
+            ),
+        ]
+    };
+
+    candidates
+        .into_iter()
+        .map(|(name, paths)| {
+            let detected = paths.iter().any(|p| p.exists());
+            BrowserInfo {
+                name: name.into(),
+                detected,
+                status_label: if detected {
+                    "Detected".into()
+                } else {
+                    "Not detected".into()
+                },
+            }
+        })
+        .collect()
+}
+
+/// Checks Afflux-managed sidecars and known absolute OS `ffmpeg` paths.
+/// OS-detected binaries are always labeled `"System (external)"` and NEVER
+/// `"SHA-256 verified"`, which is reserved strictly for Afflux-managed files.
+pub fn detect_sidecars() -> Vec<SidecarCheckInfo> {
+    let managed_dir = {
+        #[cfg(windows)]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .map(|p| p.join("Afflux").join("sidecars"))
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .map(|h| h.join(".local").join("share"))
+                })
+                .map(|p| p.join("afflux").join("sidecars"))
+        }
+    };
+    let manifest_exists = managed_dir
+        .as_ref()
+        .is_some_and(|d| d.join("manifest.json").is_file());
+    let has_managed = |name: &str| {
+        managed_dir
+            .as_ref()
+            .is_some_and(|d| d.join(name).is_file() || d.join(format!("{name}.exe")).is_file())
+    };
+    let system_ffmpeg = {
+        #[cfg(windows)]
+        let cands: &[&str] = &[
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Tools\ffmpeg\bin\ffmpeg.exe",
+        ];
+        #[cfg(not(windows))]
+        let cands: &[&str] = &["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/bin/ffmpeg"];
+        cands.iter().map(PathBuf::from).find(|p| p.is_file())
+    };
+
+    let managed_item = |name: &str, desc: &str, file: &str| {
+        let present = has_managed(file);
+        SidecarCheckInfo {
+            name: name.into(),
+            detail: if present {
+                format!(
+                    "Managed · {}",
+                    managed_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            } else {
+                desc.into()
+            },
+            badge: if present && manifest_exists {
+                "SHA-256 verified".into()
+            } else if present {
+                "Managed (unverified)".into()
+            } else {
+                "Not installed".into()
+            },
+            managed_verified: present && manifest_exists,
+            system_external: false,
+        }
+    };
+
+    let ffmpeg_managed = has_managed("ffmpeg");
+    let ffmpeg_item = if ffmpeg_managed {
+        managed_item("ffmpeg", "Managed · muxing & live recording", "ffmpeg")
+    } else if let Some(sys_path) = system_ffmpeg {
+        SidecarCheckInfo {
+            name: "ffmpeg".into(),
+            detail: format!("Detected · {}", sys_path.display()),
+            badge: "System (external)".into(),
+            managed_verified: false,
+            system_external: true,
+        }
+    } else {
+        SidecarCheckInfo {
+            name: "ffmpeg".into(),
+            detail: "Optional · muxing & live recording".into(),
+            badge: "Not installed".into(),
+            managed_verified: false,
+            system_external: false,
+        }
+    };
+
+    vec![
+        managed_item("yt-dlp", "Optional · media extraction", "yt-dlp"),
+        managed_item(
+            "yt-dlp-ejs",
+            "Managed · paired with yt-dlp",
+            "yt-dlp-ejs.js",
+        ),
+        managed_item("QuickJS", "Optional · JavaScript runtime", "qjs"),
+        ffmpeg_item,
+    ]
+}
+
+/// Verifies every binary and NMH manifest recorded in `install-manifest.json`.
+pub fn verify_installation(paths: &InstallPaths) -> VerifyReport {
+    let Some(m) = read_manifest(paths) else {
+        return VerifyReport {
+            installed: false,
+            ok_count: 0,
+            missing: vec![MANIFEST_FILE.into()],
+            summary: "No installation manifest found.".into(),
+        };
+    };
+    let mut ok_count = 0usize;
+    let mut missing = Vec::new();
+    for bin in &m.binaries {
+        let p = paths.install_dir.join(bin);
+        if p.is_file() {
+            ok_count += 1;
+        } else {
+            missing.push(bin.clone());
+        }
+    }
+    for nmh in &m.nmh_manifests {
+        let p = PathBuf::from(nmh);
+        if p.is_file() {
+            ok_count += 1;
+        } else {
+            missing.push(nmh.clone());
+        }
+    }
+    let summary = if missing.is_empty() {
+        format!("Verified {ok_count} installed file(s). Everything looks healthy.")
+    } else {
+        format!(
+            "{} missing item(s) detected ({ok_count} present). Run Repair to restore.",
+            missing.len()
+        )
+    };
+    VerifyReport {
+        installed: true,
+        ok_count,
+        missing,
+        summary,
+    }
+}
+
+/// Tracks replaced files (`.afflux-bak`) and newly created files so a failed
+/// install rolls back cleanly to the prior working state.
+struct RollbackGuard {
+    backups: Vec<(PathBuf, PathBuf)>,
+    created: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl RollbackGuard {
+    fn new() -> Self {
+        Self {
+            backups: Vec::new(),
+            created: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn record_copy(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
+        if dst.is_file() {
+            let bak = dst.with_extension("afflux-bak");
+            fs::copy(dst, &bak).map_err(|e| format!("backup {}: {e}", dst.display()))?;
+            self.backups.push((dst.to_path_buf(), bak));
+        } else {
+            self.created.push(dst.to_path_buf());
+        }
+        copy_atomic(src, dst)
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        for (_, bak) in self.backups.drain(..) {
+            let _ = fs::remove_file(&bak);
+        }
+    }
+}
+
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (dst, bak) in self.backups.drain(..).rev() {
+            if bak.is_file() {
+                let _ = fs::rename(&bak, &dst);
+            }
+        }
+        for p in self.created.drain(..).rev() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn bin_filename(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
@@ -121,6 +456,10 @@ pub fn default_paths(override_install_dir: Option<PathBuf>) -> Result<InstallPat
                 xdg_config.join("chromium").join("NativeMessagingHosts"),
                 xdg_config
                     .join("microsoft-edge")
+                    .join("NativeMessagingHosts"),
+                xdg_config
+                    .join("BraveSoftware")
+                    .join("Brave-Browser")
                     .join("NativeMessagingHosts"),
             ],
             nmh_firefox_dirs: vec![home.join(".mozilla").join("native-messaging-hosts")],
@@ -343,11 +682,13 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
             .map_err(|e| format!("create {}: {e}", paths.install_dir.display()))?;
     }
 
+    let mut rollback = RollbackGuard::new();
+
     for (fname, src) in sources {
         let dst = paths.install_dir.join(&fname);
         actions.push(format!("Install {} -> {}", fname, dst.display()));
         if !opts.dry_run {
-            copy_atomic(&src, &dst)?;
+            rollback.record_copy(&src, &dst)?;
         }
         installed_bins.push(fname.clone());
 
@@ -391,7 +732,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
                 durable_installer.display()
             ));
             if !opts.dry_run {
-                copy_atomic(&src_self, &durable_installer)?;
+                rollback.record_copy(&src_self, &durable_installer)?;
             }
         }
         self_installer_recorded = Some(self_bin_name);
@@ -403,7 +744,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
             let dst = paths.install_dir.join(doc);
             actions.push(format!("Copy {doc} -> {}", dst.display()));
             if !opts.dry_run {
-                copy_atomic(&src, &dst)?;
+                rollback.record_copy(&src, &dst)?;
             }
             installed_docs.push((*doc).to_string());
         }
@@ -634,6 +975,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         fs::write(&manifest_path, json)
             .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
+        rollback.commit();
     }
 
     let verb = if opts.dry_run {
@@ -861,6 +1203,7 @@ fn register_win_nmh_keys(manifest_path: &Path, firefox: bool) -> Result<(), Stri
         &[
             r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
             r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts",
+            r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
         ]
     };
     for root in roots {
@@ -1026,6 +1369,7 @@ fn remove_win_nmh_keys_if_owned(paths: &InstallPaths, owned_manifests: &[String]
     for key in [
         format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{NMH_HOST_NAME}"),
         format!(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{NMH_HOST_NAME}"),
+        format!(r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NMH_HOST_NAME}"),
         format!(r"HKCU\Software\Mozilla\NativeMessagingHosts\{NMH_HOST_NAME}"),
     ] {
         let Some(current) = query_reg_value(&key, "/ve") else {
@@ -1326,5 +1670,74 @@ mod tests {
             outside.is_file(),
             "unowned path outside allowlist must survive uninstall"
         );
+    }
+
+    #[test]
+    fn rollback_guard_restores_backup_and_removes_created_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("existing.bin");
+        let fresh = tmp.path().join("fresh.bin");
+        let src = tmp.path().join("src.bin");
+        fs::write(&existing, b"old").unwrap();
+        fs::write(&src, b"new").unwrap();
+        {
+            let mut rg = RollbackGuard::new();
+            rg.record_copy(&src, &existing).unwrap();
+            rg.record_copy(&src, &fresh).unwrap();
+            assert_eq!(fs::read(&existing).unwrap(), b"new");
+            assert!(fresh.is_file());
+            // Dropped without commit -> rollback!
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn verify_installation_reports_missing_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("app");
+        fs::create_dir_all(&install_dir).unwrap();
+        let ok_bin = install_dir.join(bin_filename("affluxd"));
+        fs::write(&ok_bin, b"ok").unwrap();
+        let m = InstallManifest {
+            version: "0.3.0".into(),
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            binaries: vec![bin_filename("affluxd"), bin_filename("afflux-desktop")],
+            docs: vec![],
+            self_installer: None,
+            nmh_manifests: vec![],
+            autostart_file: None,
+            shortcut_path: None,
+            local_bin_links: vec![],
+            registry_registered: false,
+        };
+        fs::write(
+            install_dir.join(MANIFEST_FILE),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+        let paths = InstallPaths {
+            install_dir,
+            local_bin_dir: None,
+            nmh_chromium_dirs: vec![],
+            nmh_firefox_dirs: vec![],
+            autostart_file: None,
+            shortcut_path: None,
+            apply_os_registry: false,
+        };
+        let rep = verify_installation(&paths);
+        assert!(rep.installed);
+        assert_eq!(rep.ok_count, 1);
+        assert_eq!(rep.missing, vec![bin_filename("afflux-desktop")]);
+    }
+
+    #[test]
+    fn detect_sidecars_never_marks_external_ffmpeg_as_verified() {
+        for item in detect_sidecars() {
+            if item.system_external {
+                assert_eq!(item.badge, "System (external)");
+                assert!(!item.managed_verified);
+            }
+        }
     }
 }

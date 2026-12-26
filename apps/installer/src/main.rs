@@ -2,19 +2,25 @@
 
 mod bundle;
 mod ops;
+mod updater;
 
 use bundle::{extract_bundle_if_present, pack_bundle};
 use clap::Parser;
-use ops::{InstallOptions, default_paths, install, is_installed, uninstall};
-use slint::ComponentHandle;
+use ops::{
+    InstallOptions, bin_filename, default_downloads_dir, default_paths, detect_browsers,
+    detect_sidecars, install, is_installed, read_manifest, uninstall, verify_installation,
+};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::rc::Rc;
 
 #[allow(clippy::todo)]
 mod ui {
     slint::include_modules!();
 }
 
-use ui::InstallerWindow;
+use ui::{BrowserStatusRow, InstallerWindow, SidecarCheckRow};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,6 +36,10 @@ struct Args {
     /// Uninstall Afflux (keeps downloads and user history intact).
     #[arg(long)]
     uninstall: bool,
+
+    /// Verify installed files and NMH manifests, then exit.
+    #[arg(long)]
+    verify: bool,
 
     /// Print installation status and exit.
     #[arg(long)]
@@ -70,6 +80,18 @@ struct Args {
     /// Skip creating an application menu shortcut.
     #[arg(long)]
     no_shortcut: bool,
+
+    /// Verify a signed update manifest (requires --update-sig and --update-key).
+    #[arg(long)]
+    verify_update: Option<PathBuf>,
+
+    /// Detached 64-byte Ed25519 signature file for --verify-update.
+    #[arg(long)]
+    update_sig: Option<PathBuf>,
+
+    /// 32-byte raw Ed25519 public key file for --verify-update.
+    #[arg(long)]
+    update_key: Option<PathBuf>,
 }
 
 fn default_source_dir() -> PathBuf {
@@ -96,9 +118,72 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+fn populate_checks(win: &InstallerWindow) {
+    let browsers: Vec<BrowserStatusRow> = detect_browsers()
+        .into_iter()
+        .map(|b| BrowserStatusRow {
+            name: b.name.into(),
+            status: b.status_label.into(),
+            detected: b.detected,
+        })
+        .collect();
+    win.set_browsers(ModelRc::from(Rc::new(VecModel::from(browsers))));
+
+    let sidecars: Vec<SidecarCheckRow> = detect_sidecars()
+        .into_iter()
+        .map(|s| SidecarCheckRow {
+            name: s.name.into(),
+            detail: s.detail.into(),
+            badge: s.badge.into(),
+            verified: s.managed_verified,
+            external: s.system_external,
+        })
+        .collect();
+    win.set_sidecars(ModelRc::from(Rc::new(VecModel::from(sidecars))));
+}
+
+fn populate_verify(win: &InstallerWindow, paths: &ops::InstallPaths) {
+    let rep = verify_installation(paths);
+    win.set_verify_missing_count(rep.missing.len() as i32);
+    win.set_verify_summary(rep.summary.into());
+}
+
 fn main() {
     attach_parent_console();
     let args = Args::parse();
+    if let Some(manifest_path) = &args.verify_update {
+        let (Some(sig_path), Some(key_path)) = (&args.update_sig, &args.update_key) else {
+            eprintln!("--verify-update requires --update-sig <path> and --update-key <path>");
+            std::process::exit(1);
+        };
+        let manifest_bytes = std::fs::read(manifest_path).unwrap_or_else(|e| {
+            eprintln!("read {}: {e}", manifest_path.display());
+            std::process::exit(1);
+        });
+        let sig_bytes = std::fs::read(sig_path).unwrap_or_else(|e| {
+            eprintln!("read {}: {e}", sig_path.display());
+            std::process::exit(1);
+        });
+        let key_bytes = std::fs::read(key_path).unwrap_or_else(|e| {
+            eprintln!("read {}: {e}", key_path.display());
+            std::process::exit(1);
+        });
+        match updater::verify_update_manifest(&manifest_bytes, &sig_bytes, &key_bytes) {
+            Ok(m) => {
+                println!(
+                    "Ed25519 verified update manifest v{} ({}, {} file(s))",
+                    m.version,
+                    m.channel,
+                    m.files.len()
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(bundle_dir) = &args.pack_bundle {
         let Some(out_path) = &args.output else {
             eprintln!("--pack-bundle requires --output <path>");
@@ -162,6 +247,18 @@ fn main() {
         return;
     }
 
+    if args.verify {
+        let rep = verify_installation(&paths);
+        println!("{}", rep.summary);
+        for m in &rep.missing {
+            println!("  missing: {m}");
+        }
+        if !rep.missing.is_empty() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.uninstall {
         match uninstall(&paths, args.dry_run) {
             Ok(report) => {
@@ -204,14 +301,46 @@ fn main() {
         }
     }
 
-    // Launch Slint GUI wizard.
+    // Launch 12-screen Signal Mint Slint GUI wizard.
     let window = InstallerWindow::new().expect("create InstallerWindow");
+    let installed = is_installed(&paths);
+    let prev_ver = read_manifest(&paths).map(|m| m.version).unwrap_or_default();
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     window.set_install_dir(paths.install_dir.to_string_lossy().as_ref().into());
-    window.set_already_installed(is_installed(&paths));
+    window.set_downloads_dir(default_downloads_dir().into());
+    window.set_already_installed(installed);
+    window.set_installed_version(prev_ver.clone().into());
     window.set_register_nmh(!args.no_nmh);
     window.set_register_autostart(!args.no_autostart);
     window.set_create_shortcut(!args.no_shortcut);
+    populate_checks(&window);
+    if installed {
+        populate_verify(&window, &paths);
+        if !prev_ver.is_empty() && prev_ver != env!("CARGO_PKG_VERSION") {
+            window.set_screen(9); // Update screen
+        }
+    }
+
+    {
+        let w = window.as_weak();
+        let p = paths.clone();
+        window.on_refresh_checks(move || {
+            if let Some(win) = w.upgrade() {
+                populate_checks(&win);
+                populate_verify(&win, &p);
+            }
+        });
+    }
+
+    {
+        let w = window.as_weak();
+        let p = paths.clone();
+        window.on_verify_clicked(move || {
+            if let Some(win) = w.upgrade() {
+                populate_verify(&win, &p);
+            }
+        });
+    }
 
     {
         let w = window.as_weak();
@@ -219,11 +348,16 @@ fn main() {
         let src = source_dir.clone();
         window.on_install_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            win.set_uninstalling(false);
+            let target_dir = PathBuf::from(win.get_install_dir().as_str());
+            let mut p_bg = p.clone();
+            if !target_dir.as_os_str().is_empty() {
+                p_bg.install_dir = target_dir;
+            }
+            win.set_screen(7);
             win.set_busy(true);
             win.set_progress(0.25);
             win.set_is_error(false);
-            win.set_status_text("Installing binaries and updating integrations…".into());
+            win.set_status_text("Installing binaries and registering browsers…".into());
             let opts = InstallOptions {
                 source_dir: src.clone(),
                 register_nmh: win.get_register_nmh(),
@@ -231,7 +365,6 @@ fn main() {
                 create_shortcut: win.get_create_shortcut(),
                 dry_run: false,
             };
-            let p_bg = p.clone();
             let w_bg = w.clone();
             std::thread::spawn(move || {
                 let result = install(&p_bg, &opts);
@@ -240,9 +373,9 @@ fn main() {
                         Ok(report) => {
                             win.set_progress(1.0);
                             win.set_already_installed(true);
-                            win.set_finished(true);
                             win.set_is_error(false);
                             win.set_status_text(report.summary.into());
+                            win.set_screen(8);
                         }
                         Err(err) => {
                             win.set_is_error(true);
@@ -260,9 +393,7 @@ fn main() {
         let p = paths.clone();
         window.on_uninstall_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            win.set_uninstalling(true);
             win.set_busy(true);
-            win.set_progress(0.35);
             win.set_is_error(false);
             win.set_status_text("Removing Afflux binaries and integrations…".into());
             let p_bg = p.clone();
@@ -273,9 +404,9 @@ fn main() {
                     match result {
                         Ok(report) => {
                             win.set_already_installed(false);
-                            win.set_finished(true);
                             win.set_is_error(false);
                             win.set_status_text(report.summary.into());
+                            win.set_screen(12);
                         }
                         Err(err) => {
                             win.set_is_error(true);
@@ -285,6 +416,27 @@ fn main() {
                     win.set_busy(false);
                 });
             });
+        });
+    }
+
+    {
+        let w = window.as_weak();
+        let p = paths.clone();
+        window.on_launch_clicked(move || {
+            let target_dir = w
+                .upgrade()
+                .map(|win| PathBuf::from(win.get_install_dir().as_str()))
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| p.install_dir.clone());
+            let desktop = target_dir.join(bin_filename("afflux-desktop"));
+            let _ = std::process::Command::new(desktop)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Some(win) = w.upgrade() {
+                let _ = win.hide();
+            }
         });
     }
 
