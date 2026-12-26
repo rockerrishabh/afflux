@@ -43,6 +43,7 @@ body:
     attributes:
       label: Security and privacy
       description: Trust boundaries, sensitive data, authorization, filesystem/network/process impact.
+      placeholder: Do NOT paste cookies, Authorization headers, passwords, or signed URL tokens.
   - type: textarea
     id: acceptance
     attributes:
