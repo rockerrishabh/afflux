@@ -278,6 +278,15 @@ fn add_url_command(url: String) -> Command {
     })
 }
 
+#[cfg(windows)]
+fn tray_tooltip(clipboard_watching: bool) -> &'static str {
+    if clipboard_watching {
+        "Afflux — Clipboard monitor active"
+    } else {
+        "Afflux Download Manager"
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_tray {
     use super::*;
@@ -351,7 +360,7 @@ mod linux_tray {
             let ep_resume = self.endpoint.clone();
             vec![
                 StandardItem {
-                    label: "Open Afflux".into(),
+                    label: "Open Desktop".into(),
                     activate: Box::new(|_, _| launch_desktop()),
                     ..Default::default()
                 }
@@ -394,7 +403,7 @@ mod linux_tray {
                 }
                 .into(),
                 StandardItem {
-                    label: "Quit".into(),
+                    label: "Quit Tray".into(),
                     activate: Box::new(|_, _| std::process::exit(0)),
                     ..Default::default()
                 }
@@ -475,12 +484,12 @@ mod win_tray {
     #[allow(unsafe_code)]
     pub async fn run(endpoint: String, start_watching: bool) {
         let menu = Menu::new();
-        let open_item = MenuItem::new("Open Afflux", true, None);
+        let open_item = MenuItem::new("Open Desktop", true, None);
         let add_clip_item = MenuItem::new("Add URL from Clipboard", true, None);
-        let watch_item = CheckMenuItem::new("Watch Clipboard (Opt-in)", true, start_watching, None);
+        let watch_item = CheckMenuItem::new("Clipboard monitor", true, start_watching, None);
         let pause_item = MenuItem::new("Pause All", true, None);
         let resume_item = MenuItem::new("Resume All", true, None);
-        let quit_item = MenuItem::new("Quit", true, None);
+        let quit_item = MenuItem::new("Quit Tray", true, None);
         let _ = menu.append(&open_item);
         let _ = menu.append(&add_clip_item);
         let _ = menu.append(&watch_item);
@@ -490,7 +499,7 @@ mod win_tray {
 
         let _tray = match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Afflux Download Manager")
+            .with_tooltip(tray_tooltip(start_watching))
             .with_icon(make_icon())
             .build()
         {
@@ -533,6 +542,7 @@ mod win_tray {
                     }
                 } else if ev.id == watch_item.id() {
                     watching = watch_item.is_checked();
+                    let _ = _tray.set_tooltip(Some(tray_tooltip(watching)));
                     last_seq = watching.then(clipboard_sequence_number);
                 } else if ev.id == pause_item.id() {
                     let ep = endpoint.clone();
