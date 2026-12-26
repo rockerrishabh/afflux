@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-android"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-core",
  "jni",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-ipc",
  "clap",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "cbc",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-ipc",
  "directories",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-installer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "directories",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-nmh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-ipc",
  "clap",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "afflux-tray"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-ipc",
  "clap",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "affluxd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "afflux-core",
  "afflux-ipc",
