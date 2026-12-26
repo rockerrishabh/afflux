@@ -358,6 +358,7 @@ mod linux_tray {
             let ep_clip = self.endpoint.clone();
             let ep_pause = self.endpoint.clone();
             let ep_resume = self.endpoint.clone();
+            let ep_quit = self.endpoint.clone();
             vec![
                 StandardItem {
                     label: "Open Desktop".into(),
@@ -397,6 +398,18 @@ mod linux_tray {
                         let ep = ep_resume.clone();
                         tokio::spawn(async move {
                             send_daemon_command(&ep, Command::ResumeAll).await;
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Quit Afflux (stop daemon)".into(),
+                    activate: Box::new(move |_, _| {
+                        let ep = ep_quit.clone();
+                        tokio::spawn(async move {
+                            send_daemon_command(&ep, Command::Shutdown).await;
+                            std::process::exit(0);
                         });
                     }),
                     ..Default::default()
@@ -489,12 +502,14 @@ mod win_tray {
         let watch_item = CheckMenuItem::new("Clipboard monitor", true, start_watching, None);
         let pause_item = MenuItem::new("Pause All", true, None);
         let resume_item = MenuItem::new("Resume All", true, None);
+        let quit_all_item = MenuItem::new("Quit Afflux (stop daemon)", true, None);
         let quit_item = MenuItem::new("Quit Tray", true, None);
         let _ = menu.append(&open_item);
         let _ = menu.append(&add_clip_item);
         let _ = menu.append(&watch_item);
         let _ = menu.append(&pause_item);
         let _ = menu.append(&resume_item);
+        let _ = menu.append(&quit_all_item);
         let _ = menu.append(&quit_item);
 
         let _tray = match TrayIconBuilder::new()
@@ -554,6 +569,9 @@ mod win_tray {
                     tokio::spawn(async move {
                         send_daemon_command(&ep, Command::ResumeAll).await;
                     });
+                } else if ev.id == quit_all_item.id() {
+                    send_daemon_command(&endpoint, Command::Shutdown).await;
+                    return;
                 } else if ev.id == quit_item.id() {
                     return;
                 }

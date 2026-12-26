@@ -187,6 +187,7 @@ enum UiCmd {
     ClearArchivePasswords,
     UpsertPackagizerRule(PackagizerRuleInfo),
     DeletePackagizerRule(u64),
+    ShutdownAndQuit,
 }
 
 #[derive(Clone)]
@@ -1924,6 +1925,22 @@ fn main() {
         );
     }
 
+    {
+        let w = window.as_weak();
+        let tx = cmd_tx.clone();
+        window.on_quit_app(move || {
+            if let Some(win) = w.upgrade() {
+                if !win.get_connected() {
+                    let _ = win.hide();
+                    return;
+                }
+                if !enqueue(&tx, UiCmd::ShutdownAndQuit, Some(&win)) {
+                    let _ = win.hide();
+                }
+            }
+        });
+    }
+
     window.run().expect("run Slint event loop");
 }
 
@@ -3418,6 +3435,15 @@ async fn ipc_worker(
                             )
                             .await;
                             let _ = send_req(&mut writer, &mut next_id, Command::ListPackagizerRules).await;
+                        }
+                        UiCmd::ShutdownAndQuit => {
+                            let _ = send_req(&mut writer, &mut next_id, Command::Shutdown).await;
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            update_ui(&weak, |win| {
+                                let _ = win.hide();
+                            });
+                            reader_task.abort();
+                            return;
                         }
                     }
                 }

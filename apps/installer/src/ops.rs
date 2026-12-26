@@ -547,6 +547,71 @@ pub fn build_uninstall_command(installer_exe: &Path, install_dir: &Path) -> Stri
     )
 }
 
+#[cfg(any(windows, test))]
+pub fn build_gui_uninstall_command(installer_exe: &Path, install_dir: &Path) -> String {
+    format!(
+        "\"{}\" --uninstall-gui --install-dir \"{}\"",
+        installer_exe.to_string_lossy(),
+        install_dir.to_string_lossy()
+    )
+}
+
+/// Best-effort graceful shutdown of a running `affluxd` using the sibling `afflux-cli`
+/// so Windows releases `.exe` file locks before update/repair/uninstall.
+fn stop_running_daemon(install_dir: &Path) {
+    let cli = install_dir.join(bin_filename("afflux-cli"));
+    if !cli.is_file() {
+        return;
+    }
+    let Ok(mut child) = std::process::Command::new(cli)
+        .arg("shutdown")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    // Brief pause for Windows to release executable image locks after exit.
+    #[cfg(windows)]
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+/// Removes Afflux per-user app config/history/logs/sidecars (`ProjectDirs`), never Downloads.
+fn purge_user_data_dirs(dry_run: bool, actions: &mut Vec<String>, failures: &mut Vec<String>) {
+    let Some(proj) = directories::ProjectDirs::from("io", "afflux", "afflux") else {
+        return;
+    };
+    let mut dirs = vec![
+        proj.config_dir().to_path_buf(),
+        proj.data_local_dir().to_path_buf(),
+    ];
+    dirs.dedup();
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        actions.push(format!("Purge app data {}", dir.display()));
+        if !dry_run && let Err(e) = fs::remove_dir_all(&dir) {
+            failures.push(format!("purge {}: {e}", dir.display()));
+        }
+    }
+}
+
 fn is_allowed_binary_name(name: &str) -> bool {
     DESKTOP_BINARIES.iter().any(|b| bin_filename(b) == name)
         || name == bin_filename("afflux-installer")
@@ -737,6 +802,9 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
     }
 
     if !opts.dry_run {
+        if prev_manifest.is_some() {
+            stop_running_daemon(&paths.install_dir);
+        }
         fs::create_dir_all(&paths.install_dir)
             .map_err(|e| format!("create {}: {e}", paths.install_dir.display()))?;
     }
@@ -1026,6 +1094,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         local_bin_links,
         registry_registered: cfg!(windows) && paths.apply_os_registry,
     };
+
     let manifest_path = paths.install_dir.join(MANIFEST_FILE);
     actions.push(format!("Write manifest {}", manifest_path.display()));
     if !opts.dry_run {
@@ -1063,7 +1132,19 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
     })
 }
 
+#[cfg(test)]
 pub fn uninstall(paths: &InstallPaths, dry_run: bool) -> Result<OpReport, String> {
+    uninstall_with_options(paths, dry_run, false)
+}
+
+pub fn uninstall_with_options(
+    paths: &InstallPaths,
+    dry_run: bool,
+    purge_data: bool,
+) -> Result<OpReport, String> {
+    if !dry_run {
+        stop_running_daemon(&paths.install_dir);
+    }
     let manifest = read_manifest(paths);
     let mut actions = Vec::new();
     let mut failures = Vec::new();
@@ -1191,6 +1272,10 @@ pub fn uninstall(paths: &InstallPaths, dry_run: bool) -> Result<OpReport, String
         }
     }
 
+    if purge_data {
+        purge_user_data_dirs(dry_run, &mut actions, &mut failures);
+    }
+
     let manifest_path = paths.install_dir.join(MANIFEST_FILE);
     if !failures.is_empty() {
         if let Some(mut updated) = manifest
@@ -1306,7 +1391,8 @@ fn register_win_uninstall_entry(
     version: &str,
 ) -> Result<(), String> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Afflux";
-    let uninstall_cmd = build_uninstall_command(installer_exe, install_dir);
+    let gui_uninstall_cmd = build_gui_uninstall_command(installer_exe, install_dir);
+    let quiet_uninstall_cmd = build_uninstall_command(installer_exe, install_dir);
     let loc = install_dir.to_string_lossy();
     run_reg(&[
         "add",
@@ -1360,7 +1446,18 @@ fn register_win_uninstall_entry(
         "/t",
         "REG_SZ",
         "/d",
-        &uninstall_cmd,
+        &gui_uninstall_cmd,
+        "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        key,
+        "/v",
+        "QuietUninstallString",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &quiet_uninstall_cmd,
         "/f",
     ])?;
     run_reg(&[
@@ -1648,6 +1745,12 @@ mod tests {
         );
         assert!(cmd.contains(r#"--install-dir "C:\Custom Path\Afflux""#));
         assert!(cmd.contains("--uninstall --silent"));
+        let gui_cmd = build_gui_uninstall_command(
+            Path::new(r"C:\Users\Me\AppData\Local\Programs\Afflux\afflux-installer.exe"),
+            Path::new(r"C:\Custom Path\Afflux"),
+        );
+        assert!(gui_cmd.contains(r#"--install-dir "C:\Custom Path\Afflux""#));
+        assert!(gui_cmd.contains("--uninstall-gui"));
     }
 
     #[test]
