@@ -8,6 +8,7 @@ import {
     LinkGrabberGroupRow,
     LinkGrabberItemRow,
     MediaTrackRow,
+    ModalHeader,
     PackageFileRow,
     PackageRow,
     PackagizerRuleRow,
@@ -17,6 +18,8 @@ import {
     SegmentBar,
     SidecarRow,
     SidebarItem,
+    SignalCheckBox,
+    SignalToggle,
     SortHeader,
     StateBadge,
     SubtitleOptionRow,
@@ -232,6 +235,11 @@ export component MainWindow inherits Window {
     in-out property <string> settings-max-per-host: "4";
     in-out property <string> settings-connections: "4";
     in-out property <bool> settings-check-updates: true;
+    in-out property <string> settings-conflict-mode: "auto_rename";
+    in-out property <string> settings-post-action: "none";
+    in-out property <bool> settings-launch-on-login: false;
+    in-out property <bool> settings-minimize-to-tray: false;
+    in property <string> diagnostics-export-status: "";
     in property <string> settings-keyring-status: "";
     in property <string> settings-note: "";
     in property <string> settings-update-status: "";
@@ -311,7 +319,11 @@ export component MainWindow inherits Window {
     callback dismiss-event-lagged();
     callback quit-app();
     callback open-settings-dialog();
-    callback save-settings(string, string, string, string, string, string, bool);
+    callback save-settings(string, string, string, string, string, string, bool, string, string);
+    callback browse-download-dir();
+    callback toggle-launch-on-login(bool);
+    callback toggle-minimize-to-tray(bool);
+    callback export-diagnostics();
     callback save-proxy-secret(string);
     callback clear-proxy-secret();
     callback create-queue(string);
@@ -632,7 +644,7 @@ export component MainWindow inherits Window {
                     }
 
                     SidebarItem {
-                        label: "Quit Afflux (stop daemon)";
+                        label: "Quit Afflux";
                         dark: root.dark-mode;
                         clicked => { root.quit-app(); }
                     }
@@ -1807,8 +1819,8 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
 
-                    CheckBox {
-                        text: "Also delete downloaded file from disk";
+                    SignalCheckBox {
+                        label: "Also delete downloaded file from disk";
                         checked <=> root.remove-delete-file;
                     }
 
@@ -2454,8 +2466,8 @@ export component MainWindow inherits Window {
             TouchArea { }
 
             Rectangle {
-                width: 760px;
-                height: 520px;
+                width: 790px;
+                height: 550px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -2463,25 +2475,33 @@ export component MainWindow inherits Window {
                 border-color: root.border;
                 background: root.surface-elevated;
 
-                HorizontalLayout {
-                    // Left Settings Nav
-                    Rectangle {
-                        width: 170px;
-                        background: root.surface-subtle;
-                        border-top-left-radius: 10px;
-                        border-bottom-left-radius: 10px;
+                VerticalLayout {
+                    ModalHeader {
+                        title: "Settings";
+                        eyebrow: "AFFLUX / PREFERENCES";
+                        close-clicked => { root.show-settings-dialog = false; }
+                    }
 
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
+                    Rectangle { height: 1px; background: root.border; }
 
-                            Text {
-                                text: "SETTINGS";
-                                font-size: 10px;
-                                font-weight: 700;
-                                letter-spacing: 0.8px;
-                                color: root.fg-muted;
-                            }
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        // Left Settings Nav
+                        Rectangle {
+                            width: 174px;
+                            background: root.surface-subtle;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: "PREFERENCES";
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.8px;
+                                    color: root.fg-muted;
+                                }
 
                             SidebarItem {
                                 label: "General";
@@ -2557,57 +2577,130 @@ export component MainWindow inherits Window {
                                 spacing: 10px;
 
                                 if root.settings-tab == "general": VerticalLayout {
-                                    spacing: 8px;
+                                    spacing: 10px;
 
-                                    Text {
-                                        text: "General";
-                                        font-size: 16px;
-                                        font-weight: 600;
-                                        color: root.fg;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "General"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                        Text { text: "Defaults for new downloads and how Afflux starts."; font-size: 11px; color: root.fg-muted; }
                                     }
 
-                                    Text {
-                                        text: "Default download directory";
-                                        font-size: 11px;
-                                        color: root.fg-muted;
-                                    }
-
-                                    LineEdit {
-                                        text <=> root.settings-download-dir;
-                                    }
-
-                                    Text {
-                                        text: "Global speed limit (KB/s, 0 = unlimited)";
-                                        font-size: 11px;
-                                        color: root.fg-muted;
-                                    }
-
-                                    LineEdit {
-                                        text <=> root.settings-speed-kbps;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-
-                                        CheckBox {
-                                            text: "Check GitHub Releases for updates (no telemetry)";
-                                            checked <=> root.settings-check-updates;
-                                            horizontal-stretch: 1;
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: root.border;
+                                        background: root.surface;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+                                            Text { text: "Download defaults"; font-size: 12px; font-weight: 600; color: root.fg; }
+                                            Text { text: "Default folder"; font-size: 11px; color: root.fg-muted; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                LineEdit { text <=> root.settings-download-dir; horizontal-stretch: 1; }
+                                                ActionButton {
+                                                    label: "Browse…";
+                                                    dark: root.dark-mode;
+                                                    clicked => { root.browse-download-dir(); }
+                                                }
+                                            }
+                                            Text { text: "Global speed limit (KB/s, 0 = unlimited)"; font-size: 11px; color: root.fg-muted; }
+                                            LineEdit { text <=> root.settings-speed-kbps; }
+                                            HorizontalLayout {
+                                                spacing: 12px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 4px;
+                                                    Text { text: "Name conflict"; font-size: 11px; color: root.fg-muted; }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        ActionButton { label: "Keep both"; primary: root.settings-conflict-mode == "auto_rename"; dark: root.dark-mode; clicked => { root.settings-conflict-mode = "auto_rename"; } }
+                                                        ActionButton { label: "Overwrite"; primary: root.settings-conflict-mode == "overwrite"; dark: root.dark-mode; clicked => { root.settings-conflict-mode = "overwrite"; } }
+                                                        ActionButton { label: "Skip"; primary: root.settings-conflict-mode == "skip"; dark: root.dark-mode; clicked => { root.settings-conflict-mode = "skip"; } }
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                Text { text: "After download"; font-size: 11px; color: root.fg-muted; }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    ActionButton { label: "None"; primary: root.settings-post-action == "none"; dark: root.dark-mode; clicked => { root.settings-post-action = "none"; } }
+                                                    ActionButton { label: "Open file"; primary: root.settings-post-action == "open_file"; dark: root.dark-mode; clicked => { root.settings-post-action = "open_file"; } }
+                                                    ActionButton { label: "Open folder"; primary: root.settings-post-action == "open_folder"; dark: root.dark-mode; clicked => { root.settings-post-action = "open_folder"; } }
+                                                    ActionButton { label: "Notify"; primary: root.settings-post-action == "notify"; dark: root.dark-mode; clicked => { root.settings-post-action = "notify"; } }
+                                                }
+                                            }
                                         }
-
-                                        ActionButton {
-                                            label: "Check Now";
-                                            dark: root.dark-mode;
-                                            enabled: root.connected;
-                                            clicked => { root.check-for-updates(); }
-                                        }
                                     }
 
-                                    if root.settings-update-status != "": Text {
-                                        text: root.settings-update-status;
-                                        font-size: 11px;
-                                        color: root.accent;
-                                        wrap: word-wrap;
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: root.border;
+                                        background: root.surface;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            Text { text: "Startup & updates"; font-size: 12px; font-weight: 600; color: root.fg; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 1px;
+                                                    Text { text: "Launch Afflux when I sign in"; font-size: 12px; color: root.fg; }
+                                                    Text { text: "Start afflux-tray in the background at login."; font-size: 10px; color: root.fg-muted; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    SignalToggle {
+                                                        checked <=> root.settings-launch-on-login;
+                                                        toggled(v) => { root.toggle-launch-on-login(v); }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 1px;
+                                                    Text { text: "Minimize to the system tray"; font-size: 12px; color: root.fg; }
+                                                    Text { text: "Keep downloads running when the window closes."; font-size: 10px; color: root.fg-muted; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    SignalToggle {
+                                                        checked <=> root.settings-minimize-to-tray;
+                                                        toggled(v) => { root.toggle-minimize-to-tray(v); }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 1px;
+                                                    Text { text: "Check GitHub Releases for updates"; font-size: 12px; color: root.fg; }
+                                                    Text { text: "Opt-outable, no telemetry."; font-size: 10px; color: root.fg-muted; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    SignalToggle { checked <=> root.settings-check-updates; }
+                                                }
+                                                ActionButton {
+                                                    label: "Check Now";
+                                                    dark: root.dark-mode;
+                                                    enabled: root.connected;
+                                                    clicked => { root.check-for-updates(); }
+                                                }
+                                            }
+                                            if root.settings-update-status != "": Text {
+                                                text: root.settings-update-status;
+                                                font-size: 11px;
+                                                color: root.accent;
+                                                wrap: word-wrap;
+                                            }
+                                        }
                                     }
                                 }
 
@@ -3002,8 +3095,8 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
 
-                                        CheckBox {
-                                            text: "Auto-extract matching archives";
+                                        SignalCheckBox {
+                                            label: "Auto-extract matching archives";
                                             checked <=> root.rule-auto-extract-input;
                                             horizontal-stretch: 1;
                                         }
@@ -3083,50 +3176,51 @@ export component MainWindow inherits Window {
                                 }
 
                                 if root.settings-tab == "diagnostics": VerticalLayout {
-                                    spacing: 8px;
+                                    spacing: 10px;
 
-                                    Text {
-                                        text: "Diagnostics";
-                                        font-size: 16px;
-                                        font-weight: 600;
-                                        color: root.fg;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Text { text: "Diagnostics"; font-size: 16px; font-weight: 600; color: root.fg; }
+                                            Text { text: "Redacted connection health summary (never includes tokens or cookies)."; font-size: 11px; color: root.fg-muted; }
+                                        }
+                                        ActionButton {
+                                            label: "Export Diagnostics";
+                                            dark: root.dark-mode;
+                                            clicked => { root.export-diagnostics(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        StateBadge { label: root.protocol-version-label; state-key: root.connected ? "completed" : "offline"; dark: root.dark-mode; }
+                                        StateBadge { label: "App v" + root.app-version; state-key: "queued"; dark: root.dark-mode; }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
 
                                     Rectangle {
                                         border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: root.border;
                                         background: root.surface-subtle;
 
                                         VerticalLayout {
                                             padding: 12px;
                                             spacing: 6px;
 
-                                            Text {
-                                                text: "Keyring: " + root.settings-keyring-status;
-                                                font-size: 11px;
-                                                color: root.fg;
-                                                wrap: word-wrap;
-                                            }
-
-                                            Text {
-                                                text: "Proxy: " + root.settings-proxy-status;
-                                                font-size: 11px;
-                                                color: root.fg;
-                                                wrap: word-wrap;
-                                            }
-
-                                            Text {
-                                                text: "Protocol: " + root.protocol-version-label + " · App v" + root.app-version;
-                                                font-size: 11px;
-                                                color: root.fg-muted;
-                                            }
-
-                                            Text {
-                                                text: root.diagnostics-text;
-                                                font-size: 11px;
-                                                color: root.fg-muted;
-                                                wrap: word-wrap;
-                                            }
+                                            Text { text: "Keyring: " + root.settings-keyring-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
+                                            Text { text: "Proxy: " + root.settings-proxy-status; font-size: 11px; color: root.fg; wrap: word-wrap; }
+                                            Text { text: root.diagnostics-text; font-size: 11px; color: root.fg-muted; wrap: word-wrap; }
                                         }
+                                    }
+
+                                    if root.diagnostics-export-status != "": Text {
+                                        text: root.diagnostics-export-status;
+                                        font-size: 11px;
+                                        color: root.accent;
+                                        wrap: word-wrap;
                                     }
 
                                     InfoCard {
@@ -3211,18 +3305,27 @@ export component MainWindow inherits Window {
                             wrap: word-wrap;
                         }
 
+                        Rectangle { height: 1px; background: root.border; }
+
                         HorizontalLayout {
-                            alignment: end;
                             spacing: 8px;
 
+                            Text {
+                                text: "Changes are saved to this Afflux profile.";
+                                font-size: 10px;
+                                color: root.fg-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
                             ActionButton {
-                                label: "Close";
+                                label: "Cancel";
                                 dark: root.dark-mode;
                                 clicked => { root.show-settings-dialog = false; }
                             }
 
                             ActionButton {
-                                label: "Save Settings";
+                                label: "Save Changes";
                                 primary: true;
                                 dark: root.dark-mode;
                                 enabled: root.connected && root.settings-loaded;
@@ -3235,12 +3338,15 @@ export component MainWindow inherits Window {
                                         root.settings-max-per-host,
                                         root.settings-connections,
                                         root.settings-check-updates,
+                                        root.settings-conflict-mode,
+                                        root.settings-post-action,
                                     );
                                 }
                             }
                         }
                     }
                 }
+            }
             }
         }
 
@@ -3251,8 +3357,8 @@ export component MainWindow inherits Window {
             TouchArea { }
 
             Rectangle {
-                width: 460px;
-                height: 290px;
+                width: 470px;
+                height: 320px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 10px;
@@ -3261,11 +3367,21 @@ export component MainWindow inherits Window {
                 background: root.surface-elevated;
 
                 VerticalLayout {
-                    padding: 20px;
-                    spacing: 10px;
+                    ModalHeader {
+                        title: "About Afflux";
+                        eyebrow: "INFORMATION";
+                        close-clicked => { root.show-about-dialog = false; }
+                    }
 
-                    HorizontalLayout {
-                        spacing: 12px;
+                    Rectangle { height: 1px; background: root.border; }
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 10px;
+                        vertical-stretch: 1;
+
+                        HorizontalLayout {
+                            spacing: 12px;
 
                         Image {
                             source: @image-url("../../../assets/icons/afflux-48.png");
@@ -3338,6 +3454,7 @@ export component MainWindow inherits Window {
                             dark: root.dark-mode;
                             clicked => { root.show-about-dialog = false; }
                         }
+                    }
                     }
                 }
             }

@@ -16,6 +16,10 @@ pub(crate) struct UiPrefs {
     pub(crate) external_archive_tool_path: String,
     #[serde(default = "default_true")]
     pub(crate) keep_original_archive: bool,
+    #[serde(default)]
+    pub(crate) minimize_to_tray: bool,
+    #[serde(default)]
+    pub(crate) launch_on_login: bool,
 }
 
 pub(crate) fn default_true() -> bool {
@@ -31,6 +35,8 @@ impl Default for UiPrefs {
             show_details: true,
             external_archive_tool_path: String::new(),
             keep_original_archive: true,
+            minimize_to_tray: false,
+            launch_on_login: false,
         }
     }
 }
@@ -74,4 +80,160 @@ pub(crate) fn save_prefs(prefs: &UiPrefs) {
             let _ = fs::rename(&tmp, &path);
         }
     }
+}
+
+/// Zero-dependency native OS folder picker (no console flash on Windows).
+pub(crate) fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Select download folder'
+$dlg.ShowNewFolderButton = $true
+if ($env:AFFLUX_PICK_INITIAL_DIR -and (Test-Path $env:AFFLUX_PICK_INITIAL_DIR)) {
+    $dlg.SelectedPath = $env:AFFLUX_PICK_INITIAL_DIR
+}
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.SelectedPath)
+}
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .env("AFFLUX_PICK_INITIAL_DIR", initial_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Select download folder",
+            ])
+            .env("GTK_THEME", "Adwaita:dark")
+            .arg(format!("--filename={}/", initial_dir.trim_end_matches('/')))
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", initial_dir])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// Registers or removes per-user login autostart for `afflux-tray` (no elevation required).
+pub(crate) fn set_launch_on_login(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if enabled {
+            let tray_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("afflux-tray.exe")))
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "afflux-tray.exe not found beside afflux-desktop.exe".to_string())?;
+            let val = format!("\"{}\"", tray_exe.to_string_lossy());
+            let status = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "AffluxTray",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
+            if !status.success() {
+                return Err(format!("reg.exe add exited with {status}"));
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "AffluxTray",
+                    "/f",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME not set".to_string())?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let entry = xdg.join("autostart").join("afflux-tray.desktop");
+        if enabled {
+            let tray = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("afflux-tray")))
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "afflux-tray not found beside afflux-desktop".to_string())?;
+            if let Some(parent) = entry.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let body = format!(
+                "[Desktop Entry]\nType=Application\nName=Afflux Tray\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                tray.to_string_lossy()
+            );
+            fs::write(&entry, body).map_err(|e| e.to_string())?;
+        } else if entry.exists() {
+            let _ = fs::remove_file(&entry);
+        }
+        Ok(())
+    }
+}
+
+/// Writes a redacted diagnostics report to the user's Downloads/data folder (never includes secrets).
+pub(crate) fn export_diagnostics_file(report: &str) -> Result<PathBuf, String> {
+    let base = directories::UserDirs::new()
+        .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
+        .or_else(|| {
+            ProjectDirs::from("io", "afflux", "afflux").map(|p| p.data_local_dir().to_path_buf())
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
+    let path = base.join("afflux-diagnostics.txt");
+    fs::write(&path, report).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
 }

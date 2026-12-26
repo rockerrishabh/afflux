@@ -118,6 +118,23 @@ pub(crate) async fn handle_response(
                 win.set_settings_max_per_host(cfg.max_per_host.to_string().into());
                 win.set_settings_connections(cfg.default_connections.to_string().into());
                 win.set_settings_check_updates(cfg.check_updates_enabled);
+                win.set_settings_conflict_mode(
+                    match cfg.default_conflict_mode {
+                        afflux_ipc::OverwriteMode::Overwrite => "overwrite",
+                        afflux_ipc::OverwriteMode::Skip => "skip",
+                        afflux_ipc::OverwriteMode::AutoRename => "auto_rename",
+                    }
+                    .into(),
+                );
+                win.set_settings_post_action(
+                    match cfg.default_post_action {
+                        afflux_ipc::PostActionSpec::OpenFile => "open_file",
+                        afflux_ipc::PostActionSpec::OpenFolder => "open_folder",
+                        afflux_ipc::PostActionSpec::Notify => "notify",
+                        _ => "none",
+                    }
+                    .into(),
+                );
                 win.set_diagnostics_text(
                     format!("Download dir: {}", cfg.default_download_dir).into(),
                 );

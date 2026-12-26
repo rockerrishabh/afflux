@@ -408,6 +408,13 @@ impl SettingsState {
             max_per_host: next.max_per_host.max(1),
             default_connections: next.default_connections.clamp(1, 16),
             check_updates_enabled: next.check_updates_enabled,
+            default_conflict_mode: next.default_conflict_mode,
+            default_post_action: match next.default_post_action {
+                PostActionSpec::OpenFile | PostActionSpec::OpenFolder | PostActionSpec::Notify => {
+                    next.default_post_action
+                }
+                _ => PostActionSpec::None,
+            },
         };
         // Reject before persisting: an invalid proxy or download dir saved now
         // would otherwise fail engine construction on the next daemon start.
@@ -479,6 +486,8 @@ async fn main() {
             max_per_host: afflux_core::DEFAULT_MAX_PER_HOST as u32,
             default_connections: 4,
             check_updates_enabled: true,
+            default_conflict_mode: afflux_ipc::OverwriteMode::AutoRename,
+            default_post_action: PostActionSpec::None,
         },
     );
     let active_settings = settings_state.snapshot();
@@ -1171,13 +1180,22 @@ async fn process_envelope(
                     .or_else(|| Some(PathBuf::from(cur_settings.default_download_dir))),
                 filename: req.filename,
                 connections: req.connections.or(Some(cur_settings.default_connections)),
-                conflict_mode: map_conflict_mode(req.overwrite_mode),
+                conflict_mode: map_conflict_mode(
+                    req.overwrite_mode
+                        .or(Some(cur_settings.default_conflict_mode)),
+                ),
                 priority: req.priority,
                 category: req.category,
                 expected_checksum,
                 speed_limit_bps: req.speed_limit_bps,
                 queue_id: req.queue_id.unwrap_or(1),
-                post_action: req.post_action.map(map_post_action_to_core),
+                post_action: req
+                    .post_action
+                    .or_else(|| {
+                        (!matches!(cur_settings.default_post_action, PostActionSpec::None))
+                            .then(|| cur_settings.default_post_action.clone())
+                    })
+                    .map(map_post_action_to_core),
                 headers: req.headers,
                 cookies: req.cookies,
                 referer: req.referer,
@@ -2615,6 +2633,12 @@ async fn process_envelope(
                     .or_else(|| Some(PathBuf::from(&cur_settings.default_download_dir)));
                 opts.filename = Some(it.filename);
                 opts.connections = Some(cur_settings.default_connections);
+                opts.conflict_mode = map_conflict_mode(Some(cur_settings.default_conflict_mode));
+                if !matches!(cur_settings.default_post_action, PostActionSpec::None) {
+                    opts.post_action = Some(map_post_action_to_core(
+                        cur_settings.default_post_action.clone(),
+                    ));
+                }
                 opts.priority = it.target_priority.unwrap_or(0);
                 opts.category = it.target_category;
                 opts.queue_id = it.target_queue_id.unwrap_or(1);

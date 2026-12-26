@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct BrowserStatusRow {
     name: string,
@@ -41,7 +41,7 @@ component SetupButton inherits Rectangle {
                 ? (ta.has-hover ? #7F1D1D : #2C1A1D)
                 : root.ghost
                     ? (ta.has-hover ? #1C2934 : transparent)
-                    : #1C2934;
+                    : (ta.has-hover ? #233341 : #1C2934);
 
     label-txt := Text {
         text: root.label;
@@ -71,6 +71,170 @@ component SetupButton inherits Rectangle {
                 fs.focus();
                 root.clicked();
             }
+        }
+    }
+}
+
+component SignalCheck inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> locked: false;
+
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.checked ? #5DE4C7 : #314558;
+    background: root.checked ? #5DE4C7 : #10161D;
+
+    if root.checked : Text {
+        text: "✓";
+        font-size: 11px;
+        font-weight: 800;
+        color: #0B1F1A;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if !root.locked : TouchArea {
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
+component BadgePill inherits Rectangle {
+    in property <string> label;
+    in property <string> tone: "muted"; // "accent" | "warning" | "danger" | "muted"
+
+    height: 20px;
+    width: txt.preferred-width + 14px;
+    border-radius: 10px;
+    background: root.tone == "accent"
+        ? #14332C
+        : root.tone == "warning"
+            ? #302510
+            : root.tone == "danger"
+                ? #35181B
+                : #1C2934;
+
+    txt := Text {
+        text: root.label;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.tone == "accent"
+            ? #5DE4C7
+            : root.tone == "warning"
+                ? #FBBF24
+                : root.tone == "danger"
+                    ? #F87171
+                    : #8CA0B2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component OptionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> badge: "";
+    in property <bool> locked: false;
+    in-out property <bool> checked: false;
+
+    min-height: 48px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.checked ? #2A524A : #253544;
+    background: ta.has-hover && !root.locked ? #19242E : #141D25;
+
+    ta := TouchArea {
+        enabled: !root.locked;
+        clicked => { root.checked = !root.checked; }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            SignalCheck { checked <=> root.checked; locked: root.locked; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.title; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+            Text { text: root.subtitle; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+        }
+        if root.badge != "" : VerticalLayout {
+            alignment: center;
+            BadgePill { label: root.badge; tone: root.locked ? "accent" : "muted"; }
+        }
+    }
+}
+
+component BrowserCard inherits Rectangle {
+    in property <string> name;
+    in property <string> status;
+    in property <bool> detected: false;
+    in-out property <bool> checked: true;
+
+    horizontal-stretch: 1;
+    height: 58px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.checked ? #2A524A : #253544;
+    background: ta.has-hover ? #19242E : #141D25;
+
+    ta := TouchArea {
+        clicked => { root.checked = !root.checked; }
+    }
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Text { text: root.name; font-size: 12px; font-weight: 700; color: #EEF5F8; }
+            Text { text: root.status; font-size: 10px; color: root.detected ? #5DE4C7 : #8CA0B2; }
+        }
+        VerticalLayout {
+            alignment: center;
+            SignalCheck { checked <=> root.checked; }
+        }
+    }
+}
+
+component StepRow inherits Rectangle {
+    in property <string> label;
+    in property <string> state; // "Done" | "Working" | "Pending" | "Error"
+
+    height: 22px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.state == "Done" ? "✓" : (root.state == "Working" ? "↻" : (root.state == "Error" ? "✕" : "·"));
+            width: 14px;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.state == "Done" ? #5DE4C7 : (root.state == "Error" ? #F87171 : (root.state == "Working" ? #FBBF24 : #6A8093));
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.label;
+            font-size: 11px;
+            color: root.state == "Pending" ? #8CA0B2 : #EEF5F8;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.state;
+            font-size: 10px;
+            font-weight: 600;
+            color: root.state == "Done" ? #5DE4C7 : (root.state == "Error" ? #F87171 : (root.state == "Working" ? #FBBF24 : #6A8093));
+            vertical-alignment: center;
         }
     }
 }
@@ -115,122 +279,115 @@ component NavStep inherits Rectangle {
     }
 }
 
-component BadgePill inherits Rectangle {
-    in property <string> label;
-    in property <string> tone: "muted"; // "accent" | "warning" | "danger" | "muted"
-
-    height: 20px;
-    width: txt.preferred-width + 14px;
-    border-radius: 10px;
-    background: root.tone == "accent"
-        ? #14332C
-        : root.tone == "warning"
-            ? #302510
-            : root.tone == "danger"
-                ? #35181B
-                : #1C2934;
-
-    txt := Text {
-        text: root.label;
-        font-size: 10px;
-        font-weight: 600;
-        color: root.tone == "accent"
-            ? #5DE4C7
-            : root.tone == "warning"
-                ? #FBBF24
-                : root.tone == "danger"
-                    ? #F87171
-                    : #8CA0B2;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
 export component InstallerWindow inherits Window {
     title: "Afflux Setup";
     icon: @image-url("../../../assets/icons/afflux-128.png");
-    preferred-width: 720px;
-    preferred-height: 490px;
-    min-width: 640px;
-    min-height: 440px;
+    preferred-width: 780px;
+    preferred-height: 540px;
+    min-width: 720px;
+    min-height: 500px;
     background: #10161D;
 
-    // Screen index (1..12 matching Figma 04):
     // 1 Welcome, 2 Location, 3 Options, 4 Browsers, 5 Extension setup, 6 Sidecar check,
     // 7 Installing, 8 Complete, 9 Update, 10 Repair, 11 Uninstall confirm, 12 Uninstall complete
     in-out property <int> screen: 1;
-    in property <string> app-version: "0.4.0";
+    in-out property <string> app-version: "0.4.0";
+    in-out property <string> installed-version: "";
     in-out property <string> install-dir: "";
-    in property <string> downloads-dir: "";
-    in property <bool> already-installed: false;
-    in property <string> installed-version: "";
-    in property <bool> busy: false;
-    in property <bool> is-error: false;
-    in property <float> progress: 0.0;
-    in property <string> status-text: "No administrator access needed.";
-    in property <string> verify-summary: "Not verified yet.";
-    in property <int> verify-missing-count: 0;
-    in property <string> update-status-text: "Use --verify-update with a detached Ed25519 signature and pinned release key to verify packages before replacing binaries.";
-
-    in-out property <bool> register-nmh: true;
+    in-out property <string> downloads-dir: "Downloads";
+    in-out property <string> disk-label: "C:";
+    in-out property <string> disk-summary: "Checking disk space…";
+    in-out property <float> disk-used-ratio: 0.4;
+    in-out property <bool> opt-tray: true;
     in-out property <bool> register-autostart: true;
+    in-out property <bool> add-cli-path: false;
+    in-out property <bool> opt-sidecars: false;
+    in-out property <bool> register-nmh: true;
+    in-out property <bool> nmh-chrome: true;
+    in-out property <bool> nmh-edge: true;
+    in-out property <bool> nmh-brave: true;
+    in-out property <bool> nmh-firefox: true;
     in-out property <bool> create-shortcut: true;
+    in-out property <bool> already-installed: false;
     in-out property <bool> purge-data: false;
-
-    in property <[BrowserStatusRow]> browsers: [];
-    in property <[SidecarCheckRow]> sidecars: [];
+    in-out property <bool> preserve-data: true;
+    in-out property <bool> show-live-log: false;
+    in-out property <string> live-log: "";
+    in-out property <float> progress: 0.0;
+    in-out property <bool> busy: false;
+    in-out property <bool> is-error: false;
+    in-out property <string> status-text: "";
+    in-out property <string> step-manifest: "Pending";
+    in-out property <string> step-bins: "Pending";
+    in-out property <string> step-nmh: "Pending";
+    in-out property <string> step-shortcuts: "Pending";
+    in-out property <string> step-verify: "Pending";
+    in-out property <string> step-finalize: "Pending";
+    in-out property <string> verify-summary: "Checking installation…";
+    in-out property <int> verify-missing-count: 0;
+    in-out property <string> update-status-text: "Local signed check pending — use --verify-update for Ed25519 manifests.";
+    in-out property <string> chrome-status: "Not detected";
+    in-out property <bool> chrome-detected: false;
+    in-out property <string> edge-status: "Not detected";
+    in-out property <bool> edge-detected: false;
+    in-out property <string> brave-status: "Not detected";
+    in-out property <bool> brave-detected: false;
+    in-out property <string> firefox-status: "Not detected";
+    in-out property <bool> firefox-detected: false;
+    in-out property <int> browsers-detected-count: 0;
+    in-out property <[BrowserStatusRow]> browsers: [];
+    in-out property <[SidecarCheckRow]> sidecars: [];
 
     callback install-clicked();
     callback uninstall-clicked();
     callback verify-clicked();
+    callback refresh-checks();
+    callback browse-install-dir();
+    callback open-downloads();
+    callback open-extension-guide();
     callback launch-clicked();
     callback close-clicked();
-    callback refresh-checks();
 
     VerticalLayout {
-        // Header bar
+        // Title bar header
         Rectangle {
-            height: 44px;
+            height: 46px;
             background: #0D1218;
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
                 spacing: 10px;
-                Image {
-                    source: @image-url("../../../assets/icons/afflux-48.png");
-                    width: 22px;
-                    height: 22px;
-                    y: (parent.height - 22px) / 2;
-                }
+                Image { source: @image-url("../../../assets/icons/afflux-32.png"); width: 22px; height: 22px; y: (parent.height - self.height) / 2; }
                 Text {
                     text: root.screen >= 9 ? "Afflux Maintenance" : "Afflux Setup";
                     color: #EEF5F8;
-                    font-size: 13px;
+                    font-size: 14px;
                     font-weight: 700;
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Text {
-                    text: "v" + root.app-version + "  ·  PER-USER";
-                    color: #7E92A0;
+                    text: "v" + root.app-version + " · PER-USER";
+                    color: #8CA0B2;
                     font-size: 10px;
+                    font-weight: 600;
                     vertical-alignment: center;
                 }
             }
         }
         Rectangle { height: 1px; background: #1E2A35; }
 
-        // Body with left step rail + content pane
+        // Body
         HorizontalLayout {
             vertical-stretch: 1;
 
-            // Left rail
+            // Left stepper
             Rectangle {
-                width: 176px;
+                width: 192px;
                 background: #0D1218;
                 VerticalLayout {
                     padding: 12px;
-                    spacing: 2px;
+                    spacing: 4px;
 
                     if root.screen <= 8 : Text {
                         text: "INSTALL WIZARD";
@@ -239,12 +396,12 @@ export component InstallerWindow inherits Window {
                         letter-spacing: 0.8px;
                         color: #6A8093;
                     }
-                    if root.screen <= 8 : NavStep { num: "01"; label: "Welcome"; active: root.screen == 1; done: root.screen > 1; clickable: !root.busy; clicked => { root.screen = 1; } }
-                    if root.screen <= 8 : NavStep { num: "02"; label: "Location"; active: root.screen == 2; done: root.screen > 2; clickable: !root.busy; clicked => { root.screen = 2; } }
-                    if root.screen <= 8 : NavStep { num: "03"; label: "Options"; active: root.screen == 3; done: root.screen > 3; clickable: !root.busy; clicked => { root.screen = 3; } }
-                    if root.screen <= 8 : NavStep { num: "04"; label: "Browsers"; active: root.screen == 4; done: root.screen > 4; clickable: !root.busy; clicked => { root.screen = 4; } }
-                    if root.screen <= 8 : NavStep { num: "05"; label: "Extension setup"; active: root.screen == 5; done: root.screen > 5; clickable: !root.busy; clicked => { root.screen = 5; } }
-                    if root.screen <= 8 : NavStep { num: "06"; label: "Sidecar check"; active: root.screen == 6; done: root.screen > 6; clickable: !root.busy; clicked => { root.refresh-checks(); root.screen = 6; } }
+                    if root.screen <= 8 : NavStep { num: "01"; label: "Welcome"; active: root.screen == 1; done: root.screen > 1; clickable: !root.busy && root.screen != 7; clicked => { root.screen = 1; } }
+                    if root.screen <= 8 : NavStep { num: "02"; label: "Location"; active: root.screen == 2; done: root.screen > 2; clickable: !root.busy && root.screen != 7; clicked => { root.screen = 2; } }
+                    if root.screen <= 8 : NavStep { num: "03"; label: "Options"; active: root.screen == 3; done: root.screen > 3; clickable: !root.busy && root.screen != 7; clicked => { root.screen = 3; } }
+                    if root.screen <= 8 : NavStep { num: "04"; label: "Browsers"; active: root.screen == 4; done: root.screen > 4; clickable: !root.busy && root.screen != 7; clicked => { root.screen = 4; } }
+                    if root.screen <= 8 : NavStep { num: "05"; label: "Extension setup"; active: root.screen == 5; done: root.screen > 5; clickable: !root.busy && root.screen != 7; clicked => { root.screen = 5; } }
+                    if root.screen <= 8 : NavStep { num: "06"; label: "Sidecar check"; active: root.screen == 6; done: root.screen > 6; clickable: !root.busy && root.screen != 7; clicked => { root.refresh-checks(); root.screen = 6; } }
                     if root.screen <= 8 : NavStep { num: "07"; label: "Installing"; active: root.screen == 7; done: root.screen > 7; }
                     if root.screen <= 8 : NavStep { num: "08"; label: "Complete"; active: root.screen == 8; }
 
@@ -275,7 +432,7 @@ export component InstallerWindow inherits Window {
             VerticalLayout {
                 horizontal-stretch: 1;
                 padding: 24px;
-                spacing: 14px;
+                spacing: 12px;
 
                 // 01 Welcome
                 if root.screen == 1 : VerticalLayout {
@@ -294,13 +451,30 @@ export component InstallerWindow inherits Window {
                             Image { source: @image-url("../../../assets/icons/afflux-48.png"); width: 38px; height: 38px; }
                             VerticalLayout {
                                 alignment: center;
-                                spacing: 3px;
+                                spacing: 4px;
                                 Text { text: "Afflux Download Manager"; font-size: 14px; font-weight: 700; color: #EEF5F8; }
-                                Text { text: "v" + root.app-version + " · Per-user install · GPL-3.0-only"; font-size: 11px; color: #5DE4C7; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    BadgePill { label: "v" + root.app-version; tone: "accent"; }
+                                    BadgePill { label: "GPL-3.0-only"; }
+                                    BadgePill { label: "Per-user"; }
+                                }
                             }
                         }
                     }
                     BadgePill { label: "✓ No administrator access needed"; tone: "accent"; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 12px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "Click Next to customize location, browser hosts, and options — or Quick Install for defaults."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; }
                 }
 
@@ -309,211 +483,7 @@ export component InstallerWindow inherits Window {
                     spacing: 12px;
                     Text { text: "SETUP / 02 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
                     Text { text: "Choose an install folder"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Text { text: "Afflux installs into a folder your user account owns. Downloads and history are stored separately."; font-size: 12px; color: #8CA0B2; wrap: word-wrap; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "Install location"; font-size: 11px; font-weight: 600; color: #5DE4C7; }
-                            LineEdit { text <=> root.install-dir; }
-                        }
-                    }
-                    Text { text: "Your downloads stay in " + root.downloads-dir + " and are never removed during updates."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 03 Options
-                if root.screen == 3 : VerticalLayout {
-                    spacing: 12px;
-                    Text { text: "SETUP / 03 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Choose what to install"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                Text { text: "Desktop app & affluxd daemon"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill { label: "Required"; tone: "accent"; }
-                            }
-                            CheckBox { text: "Register browser Native Messaging Host (Chrome, Edge, Brave, Firefox)"; checked <=> root.register-nmh; }
-                            CheckBox { text: "Start Afflux Tray automatically at sign-in"; checked <=> root.register-autostart; }
-                            CheckBox { text: "Create application menu shortcut"; checked <=> root.create-shortcut; }
-                        }
-                    }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 04 Browsers
-                if root.screen == 4 : VerticalLayout {
-                    spacing: 12px;
-                    Text { text: "SETUP / 04 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Connect your browsers"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Text { text: "Afflux registers io.afflux.nmh for Chrome, Edge, Brave, and Firefox so extensions can talk to affluxd."; font-size: 12px; color: #8CA0B2; wrap: word-wrap; }
-                    for b in root.browsers : Rectangle {
-                        height: 40px;
-                        border-radius: 7px;
-                        border-width: 1px;
-                        border-color: #253544;
-                        background: #141D25;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            Text { text: b.name; font-size: 13px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; vertical-alignment: center; }
-                            BadgePill { label: b.status; tone: b.detected ? "accent" : "muted"; }
-                        }
-                    }
-                    CheckBox { text: "Register Native Messaging host manifests"; checked <=> root.register-nmh; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 05 Extension setup
-                if root.screen == 5 : VerticalLayout {
-                    spacing: 12px;
-                    Text { text: "SETUP / 05 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Set up browser extensions"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
-                            HorizontalLayout {
-                                Text { text: "Chromium (Chrome / Edge / Brave)"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill { label: "Unpacked"; }
-                            }
-                            Text { text: "Open Extensions → Enable Developer mode → Load unpacked from the extracted Chromium bundle."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                        }
-                    }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
-                            HorizontalLayout {
-                                Text { text: "Firefox (self-hosted .xpi)"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill { label: "Signed Unlisted"; tone: "accent"; }
-                            }
-                            Text { text: "Open the signed .xpi in Firefox to install. Updates arrive automatically via updates.json."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                        }
-                    }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 06 Check media sidecars
-                if root.screen == 6 : VerticalLayout {
-                    spacing: 10px;
-                    Text { text: "SETUP / 06 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Check media sidecars"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Text { text: "OS-detected binaries show as System (external). SHA-256 verified is reserved strictly for Afflux-managed copies."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                    ScrollView {
-                        vertical-stretch: 1;
-                        VerticalLayout {
-                            alignment: start;
-                            spacing: 6px;
-                            for sc in root.sidecars : Rectangle {
-                                height: 48px;
-                                border-radius: 7px;
-                                border-width: 1px;
-                                border-color: #253544;
-                                background: #141D25;
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        Text { text: sc.name; font-size: 12px; font-weight: 600; color: #EEF5F8; }
-                                        Text { text: sc.detail; font-size: 10px; color: #8CA0B2; overflow: elide; }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        BadgePill {
-                                            label: sc.badge;
-                                            tone: sc.verified ? "accent" : (sc.external ? "warning" : "muted");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 07 Installing
-                if root.screen == 7 : VerticalLayout {
-                    spacing: 14px;
-                    Text { text: "SETUP / 07 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: root.busy ? "Installing Afflux…" : (root.is-error ? "Install failed (rolled back)" : "Finalizing…"); font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: root.is-error ? #6E2B2E : #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                Text { text: root.status-text; font-size: 12px; color: root.is-error ? #FCA5A5 : #EEF5F8; horizontal-stretch: 1; wrap: word-wrap; }
-                                Text { text: Math.round(root.progress * 100) + "%"; font-size: 12px; font-weight: 700; color: #5DE4C7; }
-                            }
-                            Rectangle {
-                                height: 8px;
-                                border-radius: 4px;
-                                background: #10161D;
-                                Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    height: 8px;
-                                    width: parent.width * Math.clamp(root.progress, 0.05, 1.0);
-                                    border-radius: 4px;
-                                    background: root.is-error ? #F87171 : #5DE4C7;
-                                }
-                            }
-                        }
-                    }
-                    Text { text: "If setup fails, replaced binaries are restored from backup and newly created files are removed automatically."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 08 Complete
-                if root.screen == 8 : VerticalLayout {
-                    spacing: 14px;
-                    Text { text: "SETUP / 08 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Afflux is ready"; font-size: 24px; font-weight: 700; color: #EEF5F8; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #2A5B4E;
-                        background: #14332C;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 4px;
-                            Text { text: "✓ Installation complete"; font-size: 13px; font-weight: 700; color: #5DE4C7; }
-                            Text { text: "Afflux v" + root.app-version + " installed to " + root.install-dir; font-size: 11px; color: #EEF5F8; wrap: word-wrap; }
-                        }
-                    }
-                    Text { text: "Open your browser popup to confirm Native Messaging is connected. Downloads and history are preserved across updates."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 09 Update
-                if root.screen == 9 : VerticalLayout {
-                    spacing: 14px;
-                    Text { text: "MAINTENANCE / 09"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Update Afflux"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Afflux installs into a folder your user account owns. No elevation is required."; font-size: 12px; color: #8CA0B2; wrap: word-wrap; }
                     Rectangle {
                         border-radius: 8px;
                         border-width: 1px;
@@ -522,64 +492,466 @@ export component InstallerWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 8px;
+                            Text { text: "Install location"; font-size: 11px; font-weight: 600; color: #5DE4C7; }
                             HorizontalLayout {
-                                Text { text: "Installed: v" + (root.installed-version != "" ? root.installed-version : root.app-version) + "  →  Package: v" + root.app-version; font-size: 13px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill { label: "Upgrade ready"; tone: "warning"; }
+                                spacing: 8px;
+                                LineEdit { text <=> root.install-dir; horizontal-stretch: 1; }
+                                SetupButton { label: "Browse…"; clicked => { root.browse-install-dir(); } }
                             }
-                            Text { text: root.update-status-text; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
                         }
                     }
-                    Text { text: "Your settings, transfer history, and downloads stay intact during updates."; font-size: 11px; color: #8CA0B2; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 10 Repair
-                if root.screen == 10 : VerticalLayout {
-                    spacing: 14px;
-                    Text { text: "MAINTENANCE / 10"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
-                    Text { text: "Repair Afflux"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: root.verify-missing-count > 0 ? #6E2B2E : #253544;
-                        background: #141D25;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                Text { text: "Installation health"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill {
-                                    label: root.verify-missing-count > 0 ? root.verify-missing-count + " missing" : "Healthy";
-                                    tone: root.verify-missing-count > 0 ? "warning" : "accent";
-                                }
-                            }
-                            Text { text: root.verify-summary; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                        }
-                    }
-                    Text { text: "Repair restores missing binaries, re-registers Chrome / Edge / Brave / Firefox NMH manifests, and preserves all user data."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-
-                // 11 Uninstall confirmation
-                if root.screen == 11 : VerticalLayout {
-                    spacing: 14px;
-                    Text { text: "MAINTENANCE / 11"; font-size: 10px; font-weight: 700; color: #F87171; letter-spacing: 0.8px; }
-                    Text { text: "Remove Afflux?"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
                     Rectangle {
                         border-radius: 8px;
                         border-width: 1px;
                         border-color: #253544;
                         background: #141D25;
                         VerticalLayout {
-                            padding: 14px;
+                            padding: 12px;
                             spacing: 6px;
-                            Text { text: "✓ Downloads folder is always preserved"; font-size: 12px; font-weight: 600; color: #5DE4C7; }
-                            Text { text: "Only files listed in install-manifest.json are removed. Your files in " + root.downloads-dir + " are left untouched."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
+                            HorizontalLayout {
+                                Text { text: "Disk space on " + root.disk-label; font-size: 11px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
+                                Text { text: root.disk-summary; font-size: 10px; color: #5DE4C7; }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #1C2934;
+                                Rectangle {
+                                    x: 0;
+                                    width: parent.width * Math.max(0.02, Math.min(1.0, root.disk-used-ratio));
+                                    height: parent.height;
+                                    border-radius: 3px;
+                                    background: #5DE4C7;
+                                }
+                            }
+                            Text { text: "~80 MB core binaries (~220 MB with optional media sidecars)"; font-size: 10px; color: #8CA0B2; }
                         }
                     }
-                    CheckBox {
-                        text: "Also remove app config, SQLite history, logs, and managed sidecars (Downloads folder is always kept)";
-                        checked <=> root.purge-data;
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 11px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "Downloads stay in " + root.downloads-dir + " and are never removed during updates."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 03 Options
+                if root.screen == 3 : VerticalLayout {
+                    spacing: 8px;
+                    Text { text: "SETUP / 03 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Choose what to install"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Select which integrations Afflux should set up for this account."; font-size: 11px; color: #8CA0B2; }
+                    OptionCard { title: "Desktop app"; subtitle: "Main window, CLI, NMH host, and affluxd service"; badge: "Required"; checked: true; locked: true; }
+                    OptionCard { title: "Tray helper"; subtitle: "Quick Add, clipboard monitor, and drop target"; checked <=> root.opt-tray; }
+                    OptionCard { title: "Start with OS"; subtitle: "Launch Afflux Tray when you sign in"; checked <=> root.register-autostart; }
+                    OptionCard { title: "CLI on PATH"; subtitle: "Add Afflux install folder to your user PATH"; checked <=> root.add-cli-path; }
+                    OptionCard { title: "Application shortcut"; subtitle: "Create a Start Menu / application launcher entry"; checked <=> root.create-shortcut; }
+                    OptionCard { title: "Media sidecars (in-app)"; subtitle: "Opt in to managed yt-dlp, QuickJS & FFmpeg later via Settings"; badge: "Optional"; checked <=> root.opt-sidecars; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 04 Browsers (2x2 grid matching design)
+                if root.screen == 4 : VerticalLayout {
+                    spacing: 12px;
+                    Text { text: "SETUP / 04 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Connect your browsers"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Choose where Afflux should register its io.afflux.nmh native messaging host."; font-size: 12px; color: #8CA0B2; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        BrowserCard { name: "Chrome"; status: root.chrome-status; detected: root.chrome-detected; checked <=> root.nmh-chrome; }
+                        BrowserCard { name: "Edge"; status: root.edge-status; detected: root.edge-detected; checked <=> root.nmh-edge; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        BrowserCard { name: "Brave"; status: root.brave-status; detected: root.brave-detected; checked <=> root.nmh-brave; }
+                        BrowserCard { name: "Firefox"; status: root.firefox-status; detected: root.firefox-detected; checked <=> root.nmh-firefox; }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 11px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "Selections control native host registration only. The browser extension is installed separately."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 05 Extension setup
+                if root.screen == 5 : VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "SETUP / 05 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Set up browser extensions"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Register the host, then add the extension in each supported browser."; font-size: 11px; color: #8CA0B2; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            Text { text: "✓"; font-size: 12px; font-weight: 700; color: #5DE4C7; vertical-alignment: center; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Afflux native host"; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                                Text { text: "Will register io.afflux.nmh for your selected browsers."; font-size: 10px; color: #8CA0B2; }
+                            }
+                            BadgePill { label: (root.nmh-chrome || root.nmh-edge || root.nmh-brave || root.nmh-firefox) ? "Enabled" : "Skipped"; tone: (root.nmh-chrome || root.nmh-edge || root.nmh-brave || root.nmh-firefox) ? "accent" : "muted"; }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                Text { text: "Chromium · unpacked"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
+                                BadgePill { label: "Unpacked"; }
+                            }
+                            Text { text: "Extract the Chromium bundle. In Extensions, enable Developer mode and choose Load unpacked."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                Text { text: "Firefox · self-hosted .xpi"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
+                                BadgePill { label: "Unlisted · AMO"; tone: "accent"; }
+                            }
+                            Text { text: "Open the signed .xpi in Firefox to install; updates arrive automatically via updates.json."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 11px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "After installing, open the extension popup to verify native messaging connectivity."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 06 Sidecar check
+                if root.screen == 6 : VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "SETUP / 06 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Check media sidecars"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Existing tools are detected first; managed sidecars can be installed in Settings → Media Sidecars."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        BadgePill { label: "System-detected"; }
+                        BadgePill { label: "Managed / verified"; tone: "accent"; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    for s in root.sidecars : Rectangle {
+                        height: 46px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: s.name; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                                Text { text: s.detail; font-size: 10px; color: #8CA0B2; overflow: elide; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                BadgePill {
+                                    label: s.badge;
+                                    tone: s.verified ? "accent" : (s.badge == "Checksum mismatch" ? "danger" : (s.external ? "warning" : "muted"));
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 07 Installing
+                if root.screen == 7 : VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "SETUP / 07 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: root.is-error ? "Installation failed" : "Installing Afflux"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Keep this window open while setup writes and verifies its files."; font-size: 11px; color: #8CA0B2; }
+                    HorizontalLayout {
+                        Text { text: root.status-text; font-size: 11px; color: root.is-error ? #FCA5A5 : #EEF5F8; horizontal-stretch: 1; overflow: elide; }
+                        Text { text: Math.round(root.progress * 100) + "%"; font-size: 11px; font-weight: 700; color: #5DE4C7; }
+                    }
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: #1C2934;
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * Math.min(1.0, Math.max(0.0, root.progress));
+                            height: parent.height;
+                            border-radius: 4px;
+                            background: root.is-error ? #F87171 : #5DE4C7;
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            StepRow { label: "Validate install manifest"; state: root.step-manifest; }
+                            StepRow { label: "Copy app and tray binaries"; state: root.step-bins; }
+                            StepRow { label: "Register native messaging hosts"; state: root.step-nmh; }
+                            StepRow { label: "Create shortcuts & autostart"; state: root.step-shortcuts; }
+                            StepRow { label: "Verify installed files"; state: root.step-verify; }
+                            StepRow { label: "Finalize installation"; state: root.step-finalize; }
+                        }
+                    }
+                    if root.show-live-log : Rectangle {
+                        height: 86px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #0B1016;
+                        ScrollView {
+                            Text { text: root.live-log; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                        }
+                    }
+                    if !root.show-live-log : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #121920;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Text { text: "ⓘ"; font-size: 11px; color: #8CA0B2; vertical-alignment: center; }
+                            Text { text: "If setup fails, this run's changes are rolled back automatically."; font-size: 10px; color: #8CA0B2; horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 08 Complete
+                if root.screen == 8 : VerticalLayout {
+                    spacing: 12px;
+                    Text { text: "SETUP / 08 OF 08"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Afflux is ready"; font-size: 24px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Launch the desktop app or finish connecting your browser."; font-size: 12px; color: #8CA0B2; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2A524A;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: #14332C;
+                                Text { text: "✓"; font-size: 15px; font-weight: 700; color: #5DE4C7; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Installation complete"; font-size: 13px; font-weight: 700; color: #EEF5F8; }
+                                Text { text: "Afflux v" + root.app-version + " · Installed for this account"; font-size: 11px; color: #8CA0B2; }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Browser handoff"; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                                Text { text: "Open the extension guide to load Chromium unpacked or install Firefox .xpi."; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                    Text { text: "UI built with Slint · GPL-3.0-only"; font-size: 10px; color: #7E92A0; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 09 Update
+                if root.screen == 9 : VerticalLayout {
+                    spacing: 12px;
+                    Text { text: "MAINTENANCE / 09"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Update available"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Install the latest stable release for this account."; font-size: 12px; color: #8CA0B2; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: (root.installed-version != "" ? root.installed-version : "Installed") + " → " + root.app-version; font-size: 14px; font-weight: 700; color: #EEF5F8; }
+                                Text { text: "Installed → Available"; font-size: 10px; color: #8CA0B2; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                BadgePill { label: "Local package"; tone: "warning"; }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            Text { text: "✓"; font-size: 12px; color: #5DE4C7; vertical-alignment: center; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Keep your data"; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                                Text { text: "Settings, history, and downloads stay in place."; font-size: 10px; color: #8CA0B2; }
+                            }
+                        }
+                    }
+                    Text { text: root.update-status-text; font-size: 10px; color: root.is-error ? #FCA5A5 : #8CA0B2; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 10 Repair
+                if root.screen == 10 : VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "MAINTENANCE / 10"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
+                    Text { text: "Repair Afflux"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Restore the app and browser integration without resetting your data."; font-size: 11px; color: #8CA0B2; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 2px;
+                            Text { text: "Re-register native messaging"; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                            Text { text: "Restore host entries for Chrome, Edge, Brave, and Firefox."; font-size: 10px; color: #8CA0B2; }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                Text { text: "Verify application binaries"; font-size: 12px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
+                                BadgePill {
+                                    label: root.verify-missing-count == 0 ? "Healthy" : (root.verify-missing-count + " missing");
+                                    tone: root.verify-missing-count == 0 ? "accent" : "warning";
+                                }
+                            }
+                            Text { text: root.verify-summary; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 2px;
+                            Text { text: "Preserve user data"; font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                            Text { text: "Repair keeps your settings, SQLite history, and downloads untouched."; font-size: 10px; color: #8CA0B2; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // 11 Uninstall confirmation (zero clipping!)
+                if root.screen == 11 : VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "MAINTENANCE / 11"; font-size: 10px; font-weight: 700; color: #F87171; letter-spacing: 0.8px; }
+                    Text { text: "Remove Afflux?"; font-size: 22px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "Afflux will remove the application and its registered integrations."; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
+                    OptionCard {
+                        title: "Preserve downloads and history";
+                        subtitle: "Keep app config, SQLite history, logs, and managed sidecars (Downloads are always kept)";
+                        checked <=> root.preserve-data;
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #5E4518;
+                        background: #271E0E;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "⚠"; font-size: 12px; color: #FBBF24; vertical-alignment: center; }
+                            Text {
+                                text: "Only files listed in install-manifest.json are removed. Files in " + root.downloads-dir + " are always left untouched.";
+                                font-size: 11px;
+                                color: #FCD34D;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #253544;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Afflux v" + (root.installed-version != "" ? root.installed-version : root.app-version); font-size: 12px; font-weight: 600; color: #EEF5F8; }
+                                Text { text: "Per-user app, tray helper, and native messaging host"; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                            }
+                        }
                     }
                     if root.is-error : Text { text: root.status-text; font-size: 11px; color: #FCA5A5; wrap: word-wrap; }
                     Rectangle { vertical-stretch: 1; }
@@ -587,20 +959,43 @@ export component InstallerWindow inherits Window {
 
                 // 12 Uninstall completed
                 if root.screen == 12 : VerticalLayout {
-                    spacing: 14px;
+                    spacing: 12px;
                     Text { text: "MAINTENANCE / 12"; font-size: 10px; font-weight: 700; color: #5DE4C7; letter-spacing: 0.8px; }
                     Text { text: "Afflux was removed"; font-size: 24px; font-weight: 700; color: #EEF5F8; }
+                    Text { text: "The application was removed for this account."; font-size: 12px; color: #8CA0B2; }
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #2A524A;
+                        background: #141D25;
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: #14332C;
+                                Text { text: "✓"; font-size: 15px; font-weight: 700; color: #5DE4C7; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Uninstall complete"; font-size: 13px; font-weight: 700; color: #EEF5F8; }
+                                Text { text: root.status-text; font-size: 10px; color: #8CA0B2; wrap: word-wrap; }
+                            }
+                        }
+                    }
                     Rectangle {
                         border-radius: 8px;
                         border-width: 1px;
                         border-color: #253544;
                         background: #141D25;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "✓ Uninstall complete"; font-size: 13px; font-weight: 700; color: #5DE4C7; }
-                            Text { text: "Application files and browser host registration were removed."; font-size: 11px; color: #8CA0B2; }
-                            Text { text: "Preserved downloads: " + root.downloads-dir; font-size: 11px; color: #EEF5F8; wrap: word-wrap; }
+                            padding: 12px;
+                            spacing: 4px;
+                            Text { text: "Preserved downloads folder"; font-size: 10px; font-weight: 700; color: #8CA0B2; }
+                            Text { text: root.downloads-dir; font-size: 12px; color: #EEF5F8; wrap: word-wrap; }
                         }
                     }
                     Rectangle { vertical-stretch: 1; }
@@ -615,40 +1010,53 @@ export component InstallerWindow inherits Window {
             height: 54px;
             background: #0D1218;
             HorizontalLayout {
-                padding-left: 18px;
-                padding-right: 18px;
+                padding-left: 16px;
+                padding-right: 16px;
                 spacing: 8px;
 
                 Text {
-                    text: "UI built with Slint · GPL-3.0-only";
+                    text: root.screen == 1 ? "ⓘ Setup ready · UI built with Slint · GPL-3.0-only"
+                        : root.screen == 2 ? "ⓘ Per-user install · No admin required"
+                        : root.screen == 3 ? "ⓘ Select integrations to configure"
+                        : root.screen == 4 ? "ⓘ " + root.browsers-detected-count + " browser(s) detected"
+                        : root.screen == 5 ? "ⓘ Native messaging · Current user"
+                        : root.screen == 6 ? "ⓘ Media sidecars check"
+                        : root.screen == 7 ? (root.busy ? "↻ Installing…" : (root.is-error ? "✕ Setup failed" : "✓ Complete"))
+                        : root.screen == 8 ? "ⓘ Afflux v" + root.app-version
+                        : root.screen == 9 ? "ⓘ Update check"
+                        : root.screen == 10 ? "ⓘ Installed v" + root.installed-version
+                        : root.screen == 11 ? "ⓘ Manifest-guided removal"
+                        : "ⓘ Downloads preserved";
                     color: #7E92A0;
                     font-size: 10px;
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
 
-                if root.screen == 1 : SetupButton { label: "Customize"; clicked => { root.screen = 2; } }
-                if root.screen == 1 : SetupButton { label: "Install"; primary: true; clicked => { root.install-clicked(); } }
+                if root.screen == 1 : SetupButton { label: "Quick Install"; clicked => { root.install-clicked(); } }
+                if root.screen == 1 : SetupButton { label: "Next"; primary: true; clicked => { root.screen = 2; } }
 
                 if root.screen >= 2 && root.screen <= 6 : SetupButton { label: "Back"; ghost: true; clicked => { root.screen = root.screen - 1; } }
                 if root.screen >= 2 && root.screen <= 5 : SetupButton { label: "Next"; primary: true; clicked => { if (root.screen == 5) { root.refresh-checks(); } root.screen = root.screen + 1; } }
                 if root.screen == 6 : SetupButton { label: "Install"; primary: true; clicked => { root.install-clicked(); } }
 
+                if root.screen == 7 : SetupButton { label: root.show-live-log ? "Hide log" : "Show live log"; ghost: true; clicked => { root.show-live-log = !root.show-live-log; } }
                 if root.screen == 7 && root.is-error : SetupButton { label: "Back"; ghost: true; clicked => { root.screen = 6; } }
                 if root.screen == 7 && root.is-error : SetupButton { label: "Retry"; primary: true; clicked => { root.install-clicked(); } }
 
-                if root.screen == 8 : SetupButton { label: "Close"; ghost: true; clicked => { root.close-clicked(); } }
+                if root.screen == 8 : SetupButton { label: "Open Extension Guide"; ghost: true; clicked => { root.open-extension-guide(); } }
                 if root.screen == 8 : SetupButton { label: "Launch Afflux"; primary: true; clicked => { root.launch-clicked(); } }
 
                 if root.screen == 9 : SetupButton { label: "Later"; ghost: true; clicked => { root.close-clicked(); } }
                 if root.screen == 9 : SetupButton { label: "Install update"; primary: true; clicked => { root.install-clicked(); } }
 
-                if root.screen == 10 : SetupButton { label: "Re-check"; ghost: true; clicked => { root.verify-clicked(); } }
+                if root.screen == 10 : SetupButton { label: "Cancel"; ghost: true; clicked => { root.close-clicked(); } }
                 if root.screen == 10 : SetupButton { label: "Repair Afflux"; primary: true; enabled: !root.busy; clicked => { root.install-clicked(); } }
 
                 if root.screen == 11 : SetupButton { label: "Keep Afflux"; ghost: true; enabled: !root.busy; clicked => { root.close-clicked(); } }
                 if root.screen == 11 : SetupButton { label: "Uninstall"; danger: true; enabled: !root.busy; clicked => { root.uninstall-clicked(); } }
 
+                if root.screen == 12 : SetupButton { label: "Open Downloads"; ghost: true; clicked => { root.open-downloads(); } }
                 if root.screen == 12 : SetupButton { label: "Close"; primary: true; clicked => { root.close-clicked(); } }
             }
         }

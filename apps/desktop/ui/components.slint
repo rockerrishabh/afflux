@@ -465,3 +465,143 @@ export component InfoCard inherits Rectangle {
         }
     }
 }
+
+export component SignalToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : Theme.border;
+    background: root.checked
+        ? (Theme.dark ? #14332c : #d9f2ee)
+        : Theme.surface-subtle;
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.checked ? Theme.accent : Theme.fg-muted;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component SignalCheckBox inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    spacing: 8px;
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.checked ? Theme.accent : Theme.border;
+        background: root.checked ? Theme.accent : Theme.bg;
+
+        if root.checked : Text {
+            text: "✓";
+            font-size: 10px;
+            font-weight: 800;
+            color: Theme.dark ? #0b1f1a : #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+
+    Text {
+        text: root.label;
+        font-size: 12px;
+        color: Theme.fg;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+
+        TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+}
+
+export component ModalHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> eyebrow: "";
+    callback close-clicked();
+
+    height: 44px;
+    background: Theme.surface-subtle;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.fg;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.eyebrow != "" : Text {
+            text: root.eyebrow;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.8px;
+            color: Theme.fg-muted;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: close-ta.has-hover ? Theme.surface-elevated : transparent;
+
+            Text {
+                text: "×";
+                font-size: 15px;
+                color: close-ta.has-hover ? Theme.fg : Theme.fg-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            close-ta := TouchArea {
+                clicked => { root.close-clicked(); }
+            }
+        }
+    }
+}

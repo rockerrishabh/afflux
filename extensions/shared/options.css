@@ -411,3 +411,51 @@ input[type="text"]:focus {
     grid-template-columns: 1fr;
   }
 }
+
+.dash-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.dash-head h1 {
+  margin: 0 0 2px;
+  font-size: 20px;
+}
+
+.dash-head .muted {
+  margin: 0;
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.content h2 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+
+.browser-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.two-col-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 820px) {
+  .browser-strip,
+  .two-col-cards {
+    grid-template-columns: 1fr;
+  }
+}

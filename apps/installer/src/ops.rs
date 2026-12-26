@@ -21,9 +21,31 @@ pub const EXTRA_DOCS: &[&str] = &["LICENSE", "THIRD-PARTY-NOTICES.md"];
 pub struct InstallOptions {
     pub source_dir: PathBuf,
     pub register_nmh: bool,
+    pub nmh_chrome: bool,
+    pub nmh_edge: bool,
+    pub nmh_brave: bool,
+    pub nmh_firefox: bool,
     pub register_autostart: bool,
     pub create_shortcut: bool,
+    pub add_cli_to_path: bool,
     pub dry_run: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            source_dir: PathBuf::from("."),
+            register_nmh: true,
+            nmh_chrome: true,
+            nmh_edge: true,
+            nmh_brave: true,
+            nmh_firefox: true,
+            register_autostart: true,
+            create_shortcut: true,
+            add_cli_to_path: false,
+            dry_run: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +73,8 @@ pub struct InstallManifest {
     pub shortcut_path: Option<String>,
     pub local_bin_links: Vec<String>,
     pub registry_registered: bool,
+    #[serde(default)]
+    pub cli_path_added: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +391,22 @@ pub fn verify_installation(paths: &InstallPaths) -> VerifyReport {
             missing.push(bin.clone());
         }
     }
+    if let Some(self_bin) = &m.self_installer {
+        let p = paths.install_dir.join(self_bin);
+        if p.is_file() {
+            ok_count += 1;
+        } else {
+            missing.push(self_bin.clone());
+        }
+    }
+    for doc in &m.docs {
+        let p = paths.install_dir.join(doc);
+        if p.is_file() {
+            ok_count += 1;
+        } else {
+            missing.push(doc.clone());
+        }
+    }
     for nmh in &m.nmh_manifests {
         let p = PathBuf::from(nmh);
         if p.is_file() {
@@ -615,7 +655,31 @@ fn stop_running_daemon(install_dir: &Path) {
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 
-/// Removes Afflux per-user app config/history/logs/sidecars (`ProjectDirs`), never Downloads.
+/// Best-effort removal of `start` and up to `levels` ancestors, stopping at the
+/// first directory that is missing or non-empty (`remove_dir` semantics).
+fn prune_empty_chain(start: &Path, levels: usize) {
+    let mut cur = Some(start);
+    for _ in 0..levels {
+        let Some(dir) = cur else { break };
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// `%LOCALAPPDATA%\Afflux` — installer-owned NMH manifest tree (Windows only;
+/// Linux manifests live inside each browser's own config dir).
+#[cfg(windows)]
+fn local_afflux_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|local| local.join("Afflux"))
+}
+
+/// Removes Afflux per-user app config/history/logs/sidecars (`ProjectDirs`) and
+/// the installer NMH tree, then prunes the now-empty parent skeletons that
+/// `remove_dir_all` on the leaf dirs would otherwise leave behind. Never Downloads.
 fn purge_user_data_dirs(dry_run: bool, actions: &mut Vec<String>, failures: &mut Vec<String>) {
     let Some(proj) = directories::ProjectDirs::from("io", "afflux", "afflux") else {
         return;
@@ -623,16 +687,34 @@ fn purge_user_data_dirs(dry_run: bool, actions: &mut Vec<String>, failures: &mut
     let mut dirs = vec![
         proj.config_dir().to_path_buf(),
         proj.data_local_dir().to_path_buf(),
+        proj.data_dir().to_path_buf(),
+        proj.cache_dir().to_path_buf(),
+        proj.config_local_dir().to_path_buf(),
     ];
+    dirs.sort();
     dirs.dedup();
-    for dir in dirs {
+    for dir in &dirs {
         if !dir.exists() {
             continue;
         }
         actions.push(format!("Purge app data {}", dir.display()));
-        if !dry_run && let Err(e) = fs::remove_dir_all(&dir) {
+        if !dry_run && let Err(e) = fs::remove_dir_all(dir) {
             failures.push(format!("purge {}: {e}", dir.display()));
         }
+    }
+    #[cfg(windows)]
+    if let Some(nmh_root) = local_afflux_dir()
+        && nmh_root.exists()
+    {
+        actions.push(format!("Purge app data {}", nmh_root.display()));
+        if !dry_run && let Err(e) = fs::remove_dir_all(&nmh_root) {
+            failures.push(format!("purge {}: {e}", nmh_root.display()));
+        }
+    }
+    // Prune `…\afflux\afflux` and `…\afflux` skeletons (only succeed when empty,
+    // so preserved user data on a non-purge uninstall is never touched).
+    if !dry_run {
+        prune_empty_chain(proj.project_path(), 2);
     }
 }
 
@@ -865,13 +947,15 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
     let self_bin_name = bin_filename("afflux-installer");
     let durable_installer = paths.install_dir.join(&self_bin_name);
     let mut self_installer_recorded = None;
-    let candidate_self = std::env::current_exe()
-        .ok()
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let s = opts.source_dir.join(&self_bin_name);
-            s.is_file().then_some(s)
-        });
+    // Prefer the lean standalone installer from the extracted bundle over the packed self-extractor.
+    let candidate_self = {
+        let bundled = opts.source_dir.join(&self_bin_name);
+        if bundled.is_file() {
+            Some(bundled)
+        } else {
+            std::env::current_exe().ok().filter(|p| p.is_file())
+        }
+    };
     if let Some(src_self) = candidate_self {
         let same_file = fs::canonicalize(&src_self).ok()
             == fs::canonicalize(&durable_installer).ok()
@@ -902,34 +986,60 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
     }
 
     let nmh_bin = paths.install_dir.join(bin_filename("afflux-nmh"));
-    if opts.register_nmh {
+    let any_chromium = opts.nmh_chrome || opts.nmh_edge || opts.nmh_brave;
+    if opts.register_nmh && (any_chromium || opts.nmh_firefox) {
         let chromium_json = build_nmh_json(&nmh_bin, false)?;
         let firefox_json = build_nmh_json(&nmh_bin, true)?;
-        for dir in &paths.nmh_chromium_dirs {
-            let target = dir.join(format!("{NMH_HOST_NAME}.json"));
-            actions.push(format!("Write Chromium NMH manifest {}", target.display()));
-            if !opts.dry_run {
-                fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-                rollback.record_write(&target, chromium_json.as_bytes())?;
-                #[cfg(windows)]
-                if paths.apply_os_registry {
-                    register_win_nmh_keys(&target, false)?;
+        if any_chromium {
+            for dir in &paths.nmh_chromium_dirs {
+                let d_low = dir.to_string_lossy().to_ascii_lowercase();
+                let wanted = if d_low.contains("brave") {
+                    opts.nmh_brave
+                } else if d_low.contains("edge") {
+                    opts.nmh_edge
+                } else if d_low.contains("chrome") || d_low.contains("chromium") {
+                    opts.nmh_chrome
+                } else {
+                    true
+                };
+                if !wanted {
+                    continue;
                 }
+                let target = dir.join(format!("{NMH_HOST_NAME}.json"));
+                actions.push(format!("Write Chromium NMH manifest {}", target.display()));
+                if !opts.dry_run {
+                    fs::create_dir_all(dir)
+                        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+                    rollback.record_write(&target, chromium_json.as_bytes())?;
+                    #[cfg(windows)]
+                    if paths.apply_os_registry {
+                        register_win_nmh_keys_selected(
+                            &target,
+                            opts.nmh_chrome,
+                            opts.nmh_edge,
+                            opts.nmh_brave,
+                            false,
+                        )?;
+                    }
+                }
+                nmh_manifests.push(target.to_string_lossy().into_owned());
             }
-            nmh_manifests.push(target.to_string_lossy().into_owned());
         }
-        for dir in &paths.nmh_firefox_dirs {
-            let target = dir.join(format!("{NMH_HOST_NAME}.json"));
-            actions.push(format!("Write Firefox NMH manifest {}", target.display()));
-            if !opts.dry_run {
-                fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-                rollback.record_write(&target, firefox_json.as_bytes())?;
-                #[cfg(windows)]
-                if paths.apply_os_registry {
-                    register_win_nmh_keys(&target, true)?;
+        if opts.nmh_firefox {
+            for dir in &paths.nmh_firefox_dirs {
+                let target = dir.join(format!("{NMH_HOST_NAME}.json"));
+                actions.push(format!("Write Firefox NMH manifest {}", target.display()));
+                if !opts.dry_run {
+                    fs::create_dir_all(dir)
+                        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+                    rollback.record_write(&target, firefox_json.as_bytes())?;
+                    #[cfg(windows)]
+                    if paths.apply_os_registry {
+                        register_win_nmh_keys_selected(&target, false, false, false, true)?;
+                    }
                 }
+                nmh_manifests.push(target.to_string_lossy().into_owned());
             }
-            nmh_manifests.push(target.to_string_lossy().into_owned());
         }
     }
 
@@ -1106,6 +1216,19 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         }
     }
 
+    let mut cli_path_added = false;
+    #[cfg(windows)]
+    if opts.add_cli_to_path && paths.apply_os_registry {
+        actions.push(format!(
+            "Add {} to per-user PATH",
+            paths.install_dir.display()
+        ));
+        if !opts.dry_run {
+            set_win_user_path_entry(&paths.install_dir, true)?;
+            cli_path_added = true;
+        }
+    }
+
     let manifest = InstallManifest {
         version: env!("CARGO_PKG_VERSION").into(),
         install_dir: paths.install_dir.to_string_lossy().into_owned(),
@@ -1117,6 +1240,7 @@ pub fn install(paths: &InstallPaths, opts: &InstallOptions) -> Result<OpReport, 
         shortcut_path: shortcut_recorded,
         local_bin_links,
         registry_registered: cfg!(windows) && paths.apply_os_registry,
+        cli_path_added,
     };
 
     let manifest_path = paths.install_dir.join(MANIFEST_FILE);
@@ -1285,6 +1409,19 @@ pub fn uninstall_with_options(
         }
     }
 
+    // Prune empty NMH directory skeletons (`…\Afflux\nmh\chromium` etc.) left
+    // behind by removing only the manifest files above. `remove_dir` fails
+    // harmlessly on non-empty dirs, so this is safe with preserved manifests.
+    if !dry_run {
+        for dir in paths
+            .nmh_chromium_dirs
+            .iter()
+            .chain(paths.nmh_firefox_dirs.iter())
+        {
+            prune_empty_chain(dir, 3);
+        }
+    }
+
     #[cfg(windows)]
     if paths.apply_os_registry
         && let Some(m) = &manifest
@@ -1293,6 +1430,11 @@ pub fn uninstall_with_options(
         if !dry_run {
             let reg_errors = remove_win_registry_entries_if_owned(paths, m);
             failures.extend(reg_errors);
+            if m.cli_path_added
+                && let Err(e) = set_win_user_path_entry(&paths.install_dir, false)
+            {
+                failures.push(format!("remove PATH entry: {e}"));
+            }
         }
     }
 
@@ -1372,6 +1514,8 @@ fn run_reg(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let status = std::process::Command::new("reg")
         .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
@@ -1382,23 +1526,211 @@ fn run_reg(args: &[&str]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn register_win_nmh_keys(manifest_path: &Path, firefox: bool) -> Result<(), String> {
+fn register_win_nmh_keys_selected(
+    manifest_path: &Path,
+    chrome: bool,
+    edge: bool,
+    brave: bool,
+    firefox: bool,
+) -> Result<(), String> {
     let abs = fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
     let abs_str = abs.to_string_lossy();
-    let roots: &[&str] = if firefox {
-        &[r"HKCU\Software\Mozilla\NativeMessagingHosts"]
-    } else {
-        &[
-            r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
-            r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts",
-            r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
-        ]
-    };
+    let mut roots: Vec<&str> = Vec::new();
+    if chrome {
+        roots.push(r"HKCU\Software\Google\Chrome\NativeMessagingHosts");
+    }
+    if edge {
+        roots.push(r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts");
+    }
+    if brave {
+        roots.push(r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts");
+    }
+    if firefox {
+        roots.push(r"HKCU\Software\Mozilla\NativeMessagingHosts");
+    }
     for root in roots {
         let key = format!(r"{root}\{NMH_HOST_NAME}");
         run_reg(&["add", &key, "/ve", "/t", "REG_SZ", "/d", &abs_str, "/f"])?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn set_win_user_path_entry(dir: &Path, add: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let dir_str = dir.to_string_lossy().to_string();
+    let script = if add {
+        r#"
+$target = $env:AFFLUX_PATH_ENTRY
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+$parts = @()
+if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' } }
+if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $target.TrimEnd('\') })) {
+    $parts += $target
+    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+}
+"#
+    } else {
+        r#"
+$target = $env:AFFLUX_PATH_ENTRY
+$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($cur) {
+    $parts = $cur -split ';' | Where-Object { $_ -ne '' -and ($_.TrimEnd('\') -ine $target.TrimEnd('\')) }
+    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+}
+"#
+    };
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("AFFLUX_PATH_ENTRY", &dir_str)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("failed to update user PATH: {e}"))?;
+    if !status.success() {
+        return Err(format!("PATH update exited with {status}"));
+    }
+    Ok(())
+}
+
+/// Zero-dependency native OS folder picker (no console flash on Windows).
+pub fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Select Afflux install folder'
+$dlg.ShowNewFolderButton = $true
+if ($env:AFFLUX_PICK_INITIAL_DIR -and (Test-Path $env:AFFLUX_PICK_INITIAL_DIR)) {
+    $dlg.SelectedPath = $env:AFFLUX_PICK_INITIAL_DIR
+}
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.SelectedPath)
+}
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .env("AFFLUX_PICK_INITIAL_DIR", initial_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Select Afflux install folder",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", initial_dir])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// Returns `(label, free_gib, total_gib, used_ratio)` for the drive containing `path`.
+pub fn disk_space_info(path: &Path) -> Option<(String, f32, f32, f32)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let s = path.to_string_lossy();
+        let drive = s.chars().next()?.to_ascii_uppercase();
+        if !drive.is_ascii_alphabetic() {
+            return None;
+        }
+        let script = format!(
+            "$d = Get-PSDrive -Name '{}' -ErrorAction SilentlyContinue; if ($d) {{ \"{{0}}|{{1}}\" -f $d.Free, ($d.Free + $d.Used) }}",
+            drive
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let (free_s, total_s) = txt.trim().split_once('|')?;
+        let free = free_s.parse::<f64>().ok()?;
+        let total = total_s.parse::<f64>().ok()?;
+        if total <= 0.0 {
+            return None;
+        }
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let used = ((total - free) / total).clamp(0.0, 1.0) as f32;
+        Some((
+            format!("{drive}:"),
+            (free / gib) as f32,
+            (total / gib) as f32,
+            used,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or_else(|| Path::new("/"))
+        };
+        let out = std::process::Command::new("df")
+            .args(["-B1", "--output=avail,size"])
+            .arg(probe)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let line = txt.lines().nth(1)?;
+        let mut cols = line.split_whitespace();
+        let free = cols.next()?.parse::<f64>().ok()?;
+        let total = cols.next()?.parse::<f64>().ok()?;
+        if total <= 0.0 {
+            return None;
+        }
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let used = ((total - free) / total).clamp(0.0, 1.0) as f32;
+        Some(("/".into(), (free / gib) as f32, (total / gib) as f32, used))
+    }
+}
+
+/// Opens a folder or URL in the default desktop handler (no shell injection).
+pub fn open_target(target: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 #[cfg(windows)]
@@ -1632,7 +1964,13 @@ fn schedule_win_self_delete(self_exe: &Path, install_dir: &Path) {
     use std::os::windows::process::CommandExt;
     let exe = self_exe.to_string_lossy().replace('"', "");
     let dir = install_dir.to_string_lossy().replace('"', "");
-    let cmd = format!("ping -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" & rmdir \"{dir}\"");
+    // The uninstaller exe is still locked while this process (and, in GUI mode,
+    // the wizard window showing the done screen) is alive, so a single del
+    // attempt loses the race. Retry for ~60s: exit unlocks the image, then a
+    // later attempt deletes the exe and finally the (then empty) install dir.
+    let cmd = format!(
+        "ping -n 2 127.0.0.1 >nul & for /L %i in (1,1,60) do (del /f /q \"{exe}\" >nul 2>&1 & rmdir \"{dir}\" >nul 2>&1 & ping -n 2 127.0.0.1 >nul)"
+    );
     let _ = std::process::Command::new("cmd")
         .args(["/C", &cmd])
         .creation_flags(CREATE_NO_WINDOW)
@@ -1701,6 +2039,7 @@ mod tests {
                 register_autostart: true,
                 create_shortcut: false,
                 dry_run: false,
+                ..Default::default()
             },
         )
         .expect("install should succeed");
@@ -1738,6 +2077,10 @@ mod tests {
         assert!(!un.actions.is_empty());
         assert!(!is_installed(&paths));
         assert!(!install_dir.join(bin_filename("affluxd")).exists());
+        assert!(
+            !tmp.path().join("nmh-chrome").exists(),
+            "empty NMH skeleton must be pruned on uninstall"
+        );
         assert!(sentinel.is_file(), "user downloads must never be deleted");
     }
 
@@ -1763,6 +2106,7 @@ mod tests {
                 register_autostart: false,
                 create_shortcut: false,
                 dry_run: false,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1813,6 +2157,7 @@ mod tests {
                 register_autostart: false,
                 create_shortcut: false,
                 dry_run: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1827,6 +2172,7 @@ mod tests {
                 register_autostart: false,
                 create_shortcut: false,
                 dry_run: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1855,6 +2201,7 @@ mod tests {
             shortcut_path: None,
             local_bin_links: vec![],
             registry_registered: false,
+            cli_path_added: false,
         };
         fs::write(
             install_dir.join(MANIFEST_FILE),
@@ -1916,6 +2263,7 @@ mod tests {
             shortcut_path: None,
             local_bin_links: vec![],
             registry_registered: false,
+            cli_path_added: false,
         };
         fs::write(
             install_dir.join(MANIFEST_FILE),
