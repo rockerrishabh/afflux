@@ -142,6 +142,24 @@ fn populate_checks(win: &InstallerWindow) {
     win.set_sidecars(ModelRc::from(Rc::new(VecModel::from(sidecars))));
 }
 
+fn resolve_wizard_paths(
+    win: &InstallerWindow,
+    fallback: &ops::InstallPaths,
+) -> Result<ops::InstallPaths, String> {
+    let raw = win.get_install_dir();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Install location cannot be empty.".into());
+    }
+    let dir = PathBuf::from(trimmed);
+    if !dir.is_absolute() {
+        return Err("Install location must be an absolute path.".into());
+    }
+    let mut p = fallback.clone();
+    p.install_dir = dir;
+    Ok(p)
+}
+
 fn populate_verify(win: &InstallerWindow, paths: &ops::InstallPaths) {
     let rep = verify_installation(paths);
     win.set_verify_missing_count(rep.missing.len() as i32);
@@ -316,8 +334,8 @@ fn main() {
     populate_checks(&window);
     if installed {
         populate_verify(&window, &paths);
-        if !prev_ver.is_empty() && prev_ver != env!("CARGO_PKG_VERSION") {
-            window.set_screen(9); // Update screen
+        if !prev_ver.is_empty() && updater::is_newer_version(env!("CARGO_PKG_VERSION"), &prev_ver) {
+            window.set_screen(9); // Update screen (strictly newer package only)
         }
     }
 
@@ -327,7 +345,9 @@ fn main() {
         window.on_refresh_checks(move || {
             if let Some(win) = w.upgrade() {
                 populate_checks(&win);
-                populate_verify(&win, &p);
+                if let Ok(resolved) = resolve_wizard_paths(&win, &p) {
+                    populate_verify(&win, &resolved);
+                }
             }
         });
     }
@@ -337,7 +357,13 @@ fn main() {
         let p = paths.clone();
         window.on_verify_clicked(move || {
             if let Some(win) = w.upgrade() {
-                populate_verify(&win, &p);
+                match resolve_wizard_paths(&win, &p) {
+                    Ok(resolved) => populate_verify(&win, &resolved),
+                    Err(err) => {
+                        win.set_verify_missing_count(1);
+                        win.set_verify_summary(err.into());
+                    }
+                }
             }
         });
     }
@@ -348,10 +374,29 @@ fn main() {
         let src = source_dir.clone();
         window.on_install_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            let target_dir = PathBuf::from(win.get_install_dir().as_str());
-            let mut p_bg = p.clone();
-            if !target_dir.as_os_str().is_empty() {
-                p_bg.install_dir = target_dir;
+            let p_bg = match resolve_wizard_paths(&win, &p) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    win.set_screen(7);
+                    win.set_is_error(true);
+                    win.set_status_text(err.into());
+                    return;
+                }
+            };
+            if win.get_screen() == 9
+                && let Some(existing) = read_manifest(&p_bg)
+                && !updater::is_newer_version(env!("CARGO_PKG_VERSION"), &existing.version)
+            {
+                win.set_is_error(true);
+                win.set_update_status_text(
+                    format!(
+                        "Refusing downgrade: package v{} is not newer than installed v{}.",
+                        env!("CARGO_PKG_VERSION"),
+                        existing.version
+                    )
+                    .into(),
+                );
+                return;
             }
             win.set_screen(7);
             win.set_busy(true);
@@ -373,8 +418,10 @@ fn main() {
                         Ok(report) => {
                             win.set_progress(1.0);
                             win.set_already_installed(true);
+                            win.set_installed_version(env!("CARGO_PKG_VERSION").into());
                             win.set_is_error(false);
                             win.set_status_text(report.summary.into());
+                            populate_verify(&win, &p_bg);
                             win.set_screen(8);
                         }
                         Err(err) => {
@@ -393,10 +440,24 @@ fn main() {
         let p = paths.clone();
         window.on_uninstall_clicked(move || {
             let Some(win) = w.upgrade() else { return };
+            let p_bg = match resolve_wizard_paths(&win, &p) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    win.set_is_error(true);
+                    win.set_status_text(err.into());
+                    return;
+                }
+            };
+            if !is_installed(&p_bg) {
+                win.set_is_error(true);
+                win.set_status_text(
+                    "No Afflux installation manifest found at that location.".into(),
+                );
+                return;
+            }
             win.set_busy(true);
             win.set_is_error(false);
             win.set_status_text("Removing Afflux binaries and integrations…".into());
-            let p_bg = p.clone();
             let w_bg = w.clone();
             std::thread::spawn(move || {
                 let result = uninstall(&p_bg, false);

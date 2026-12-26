@@ -278,6 +278,7 @@ fn add_url_command(url: String) -> Command {
     })
 }
 
+#[cfg(windows)]
 fn tray_tooltip(clipboard_watching: bool) -> &'static str {
     if clipboard_watching {
         "Afflux — Clipboard monitor active"

@@ -170,7 +170,7 @@ export component InstallerWindow inherits Window {
     in property <string> status-text: "No administrator access needed.";
     in property <string> verify-summary: "Not verified yet.";
     in property <int> verify-missing-count: 0;
-    in property <string> update-status-text: "Ed25519 manifest signature verified before replacing binaries.";
+    in property <string> update-status-text: "Use --verify-update with a detached Ed25519 signature and pinned release key to verify packages before replacing binaries.";
 
     in-out property <bool> register-nmh: true;
     in-out property <bool> register-autostart: true;
@@ -523,7 +523,7 @@ export component InstallerWindow inherits Window {
                             spacing: 8px;
                             HorizontalLayout {
                                 Text { text: "Installed: v" + (root.installed-version != "" ? root.installed-version : root.app-version) + "  →  Package: v" + root.app-version; font-size: 13px; font-weight: 600; color: #EEF5F8; horizontal-stretch: 1; }
-                                BadgePill { label: "Ed25519 verified"; tone: "accent"; }
+                                BadgePill { label: "Upgrade ready"; tone: "warning"; }
                             }
                             Text { text: root.update-status-text; font-size: 11px; color: #8CA0B2; wrap: word-wrap; }
                         }
